@@ -2,6 +2,7 @@
 import http.client
 import json
 import subprocess
+import sys
 import threading
 from http.server import HTTPServer
 from pathlib import Path
@@ -772,3 +773,73 @@ class TestLoadConfigMultiRepo:
         _load_status, load_data = _handle_load_config({}, tmp_path)
         assert load_data["env"]["TARGET_REPOS"] == "frontend=/abs/web,backend=/abs/api"
         assert load_data["env"]["DEFAULT_REPO"] == "backend"
+
+
+class TestCheckDependencies:
+    """Step 1 of the wizard: checks the tools the runner really needs."""
+
+    @pytest.fixture(autouse=True)
+    def _all_tools_found(self, monkeypatch):
+        import sortafit.setup.server as server
+        monkeypatch.setattr(server, "_which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(server, "_get_version", lambda path: "1.0.0")
+
+    def _deps(self, tmp_path):
+        from sortafit.setup.server import _handle_check_dependencies
+        status, data = _handle_check_dependencies({}, tmp_path)
+        assert status == 200
+        return {d["name"]: d for d in data["dependencies"]}
+
+    def test_node_is_not_checked(self, tmp_path):
+        deps = self._deps(tmp_path)
+        assert "node" not in deps
+        for name in ("git", "claude", "gh", "python-packages"):
+            assert name in deps
+
+    def test_python_packages_found_in_test_environment(self, tmp_path):
+        deps = self._deps(tmp_path)
+        assert deps["python-packages"]["found"] is True
+        assert deps["python-packages"]["path"] == sys.executable
+
+    def test_missing_package_reported_by_pip_name(self, tmp_path, monkeypatch):
+        import importlib.util
+        import sortafit.setup.server as server
+
+        real_find_spec = importlib.util.find_spec
+
+        def fake_find_spec(name, *args, **kwargs):
+            if name in ("jwt", "requests"):
+                return None
+            return real_find_spec(name, *args, **kwargs)
+
+        monkeypatch.setattr(server.importlib.util, "find_spec", fake_find_spec)
+        assert server._missing_python_packages() == ["requests", "PyJWT"]
+
+        entry = self._deps(tmp_path)["python-packages"]
+        assert entry["found"] is False
+        assert "requests" in entry["version"] and "PyJWT" in entry["version"]
+        assert entry["install_cmd"].endswith(" -m pip install -e .")
+        assert entry["install_dir"] == str(tmp_path)
+
+    def test_install_cmd_uses_the_wizard_interpreter(self, monkeypatch):
+        import sortafit.setup.server as server
+        monkeypatch.setattr(sys, "executable", "/opt/venv/bin/python")
+        assert server._pip_install_cmd() == "/opt/venv/bin/python -m pip install -e ."
+
+    def test_install_cmd_quotes_paths_with_spaces(self, monkeypatch):
+        import sortafit.setup.server as server
+        monkeypatch.setattr(sys, "executable", "/Users/Jane Doe/venv/bin/python")
+        monkeypatch.setattr(server.platform, "system", lambda: "Darwin")
+        assert server._pip_install_cmd() == (
+            '"/Users/Jane Doe/venv/bin/python" -m pip install -e .'
+        )
+
+    def test_install_cmd_on_windows_is_powershell_safe(self, monkeypatch):
+        import sortafit.setup.server as server
+        monkeypatch.setattr(
+            sys, "executable", r"C:\Program Files\Python313\python.exe",
+        )
+        monkeypatch.setattr(server.platform, "system", lambda: "Windows")
+        assert server._pip_install_cmd() == (
+            r'& "C:\Program Files\Python313\python.exe" -m pip install -e .'
+        )

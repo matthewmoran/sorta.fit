@@ -4,69 +4,69 @@ This guide covers manual setup for technical users who prefer working from the t
 
 ## Prerequisites
 
-You will need the following installed before running Sorta:
-
 | Tool | Version | Purpose | Install |
 |------|---------|---------|---------|
-| Git Bash | (bundled with Git) | Shell environment (required on Windows) | https://git-scm.com/downloads |
-| Node.js | 18+ | Template rendering, JSON parsing | https://nodejs.org |
-| Claude Code CLI | latest | AI-powered code generation | https://claude.ai/code |
-| GitHub CLI (`gh`) | latest | PR creation, reviews | https://cli.github.com |
-| curl | any | API requests to issue board | Included with Git Bash on Windows |
+| Python | 3.10+ | Runs Sorta.Fit | https://python.org |
+| Git | recent | Branches, worktrees, commits | https://git-scm.com/downloads |
+| Claude Code CLI | latest | Refines, plans, codes, and reviews (`claude -p`) | https://claude.ai/code |
+| GitHub CLI (`gh`) | latest | Opens PRs, posts reviews, merges | https://cli.github.com |
 
-Verify everything is available:
+Check everything is installed and signed in:
 
 ```bash
+python --version      # python3 --version on macOS / Linux
 git --version
-node --version
 claude --version
 gh --version
-curl --version
+gh auth status        # if you're not logged in, run: gh auth login
 ```
 
-## Clone and Directory Structure
+Claude Code must be signed in as well — run `claude` once and complete the login. Sorta.Fit uses your Claude subscription by default; see [BYOK](features/byok-api-key.md) to use an Anthropic API key instead.
+
+## Install
 
 ```bash
 git clone https://github.com/matthewmoran/sorta.fit.git
-cd Sorta.Fit
+cd sorta.fit
 ```
 
-The project is organized as follows:
+**Windows** (Python from python.org):
+
+```powershell
+python -m pip install -e .
+```
+
+**macOS / Linux** — most system Pythons refuse a global `pip install` ("externally-managed-environment"), so use a virtual environment:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+Activate the environment (`source .venv/bin/activate`) in every new terminal before running Sorta.Fit.
+
+This installs the runtime dependencies (`requests`, `PyJWT`, `cryptography`, `tzdata`) and the `sortafit`, `sortafit-setup`, and `sortafit-team-server` commands. For development, install the test tools too: `python -m pip install -e ".[dev]"`.
+
+## Directory Structure
 
 ```
-Sorta.Fit/
-  core/
-    config.sh         # Loads .env, validates required vars, sets defaults
-    utils.sh          # Logging, slugify, render_template, find_gh, lock files
-    loop.sh           # Main loop -- polls board, runs enabled runners
-    runner-lib.sh     # Shared functions used across runners
-  adapters/
-    jira.sh           # Jira Cloud adapter (implements board_* interface)
-    jira.config.sh.example  # Status/transition IDs template for Jira
-  prompts/
-    refine.md         # Prompt template for card refinement
-    architect.md      # Prompt template for architecture planning
-    code.md           # Prompt template for implementation
-    review.md         # Prompt template for PR review
-    triage.md         # Prompt template for bug triage
-    documenter.md     # Prompt template for documentation generation
-  runners/
-    refine.sh         # To Do -> Refined
-    architect.sh      # Refined -> Architected
-    code.sh           # Agent -> branch -> PR -> QA
-    review.sh         # QA -> PR review (card stays in QA)
-    triage.sh         # Bug triage -> Refined
-    bounce.sh         # QA -> Agent (rejected PRs)
-    merge.sh          # QA -> Done (approved PRs)
-    documenter.sh     # Generates/updates docs, opens PR
-    release-notes.sh  # Manual: generate changelog from merged commits
-  setup/
-    server.js         # Setup wizard HTTP server (port 3456)
-    index.html        # Setup wizard GUI
-  docs/               # Documentation
-    features/         # Auto-generated feature docs
-  .env                # Your configuration (not committed)
-  .env.example        # Template with all variables documented
+sorta.fit/
+  sortafit/                 # The Python package
+    loop.py                 # Main polling loop
+    config.py               # Loads and validates .env
+    runner_lib.py           # Shared runner helpers (worktrees, transitions, Claude calls)
+    adapters/               # Board adapters: jira.py, linear.py, github_issues.py
+    runners/                # One module per runner: refine, architect, code, review, ...
+    setup/server.py         # Setup wizard + local dashboard server (port 3456)
+    team_server/            # Optional self-hosted team server
+  adapters/                 # Your board's status/transition IDs (<board>.config.sh)
+  prompts/                  # Prompt templates rendered for each runner
+  setup/                    # Wizard and dashboard pages
+  docs/                     # Documentation (and the sorta.fit site)
+  run.py, run.bat, run.sh   # Start the runner
+  setup_wizard.py, setup.bat, setup.sh   # Start the setup wizard
+  .env.example              # Every configuration variable, documented
 ```
 
 ## Creating .env
@@ -93,7 +93,9 @@ Open `.env` in your editor and configure the following variables:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GIT_BASE_BRANCH` | `main` | The base branch for new feature branches |
-| `POLL_INTERVAL` | `3600` | Seconds between polling cycles (3600 = 1 hour) |
+| `POLL_INTERVAL_ACTIVE` | `300` | Seconds to wait after a cycle that found work |
+| `POLL_INTERVAL_IDLE` | `900` | Seconds to wait after a cycle that found nothing |
+| `POLL_INTERVAL` | (empty) | Legacy single interval; used for both of the above when they are unset |
 | `MAX_CARDS_REFINE` | `5` | Maximum cards to refine per cycle |
 | `MAX_CARDS_CODE` | `2` | Maximum cards to implement per cycle |
 | `RUNNERS_ENABLED` | `refine,code` | Comma-separated list of runners to run |
@@ -125,13 +127,12 @@ Each adapter needs a config file containing your board's status IDs and transiti
 
 ### Step 1: Discover Your IDs
 
-Run the board discovery command to list available statuses and transitions:
+The easiest way is the setup wizard's **Connect Board** step, which discovers your statuses and transitions and writes the adapter config for you.
+
+From the terminal, once `.env` has your board settings:
 
 ```bash
-source core/config.sh
-source core/utils.sh
-source adapters/${BOARD_ADAPTER}.sh
-board_discover
+python -c "from sortafit.config import load_config; from sortafit.loop import create_adapter; print(create_adapter(load_config()).discover())"
 ```
 
 This will output something like:
@@ -168,103 +169,47 @@ Edit `adapters/jira.config.sh` with the status and transition IDs matching your 
 
 ### Windows
 
-Sorta must be run in Git Bash, not PowerShell or CMD. All scripts use bash syntax and Unix tools.
-
-Configure Git to handle line endings correctly:
-
-```bash
-git config core.autocrlf input
-```
-
-This ensures files are stored with LF endings in the repository. If you encounter `\r` errors when running scripts, the line endings are wrong. Fix them:
-
-```bash
-git config core.autocrlf input
-git rm --cached -r .
-git reset --hard
-```
-
-The GitHub CLI (`gh`) may not be on the Git Bash PATH. Sorta handles this automatically by checking the default Windows install location (`/c/Program Files/GitHub CLI/gh.exe`).
+- Use Python from python.org. If `python` opens the Microsoft Store, the Store alias is shadowing it: turn it off under *Settings → Apps → Advanced app settings → App execution aliases*.
+- PowerShell and Command Prompt both work; Git Bash is not required by Sorta.Fit itself. Claude Code on Windows needs Git for Windows installed.
+- The `.bat` launchers (`setup.bat`, `run.bat`, `dashboard.bat`) call the `python` on your PATH, so install the dependencies into that Python.
 
 ### macOS / Linux
 
-Make the scripts executable:
+- Activate your virtual environment before `bash setup.sh` or `bash run.sh`; both launchers use the `python3` on your PATH.
+
+## Running
 
 ```bash
-chmod +x core/*.sh adapters/*.sh runners/*.sh setup.sh
+python -m sortafit --validate   # check config, adapter file, and BYOK key, then exit
+python run.py                   # start the polling loop (same as: python -m sortafit, run.bat, bash run.sh)
+python dashboard.py             # local dashboard only, at http://localhost:3456
 ```
 
-No other platform-specific configuration is needed.
+Each cycle the loop:
+1. Checks that `claude`, `git`, and `gh` are available (preflight)
+2. Takes the `.automation.lock` so cycles never overlap
+3. Runs each runner in `RUNNERS_ENABLED`, in order
+4. Sleeps `POLL_INTERVAL_ACTIVE` seconds if any card was processed, `POLL_INTERVAL_IDLE` if not (minus the time the cycle took)
 
-## Running Manually
-
-### Full Runner (Polling Loop)
-
-Start the main loop, which polls the board and runs enabled runners in a loop:
-
-```bash
-bash core/loop.sh
-```
-
-The loop will:
-1. Validate all dependencies (preflight check)
-2. Run each enabled runner once immediately
-3. Sleep for `POLL_INTERVAL` seconds
-4. Repeat
-
-Press Ctrl+C to stop. The loop uses a lock file (`.automation.lock`) to prevent overlapping cycles.
-
-### Single Runner
-
-Run any runner in isolation:
-
-```bash
-bash runners/refine.sh
-bash runners/architect.sh
-bash runners/code.sh
-bash runners/review.sh
-bash runners/triage.sh
-bash runners/bounce.sh
-bash runners/merge.sh
-bash runners/documenter.sh
-bash runners/release-notes.sh v1.0.0
-```
-
-Each runner sources the config, utils, and adapter on its own, so no prior setup is needed beyond a valid `.env` and adapter config.
+Press Ctrl+C to stop. Runners are not started individually — to run just one, list only it in `RUNNERS_ENABLED`.
 
 ## Troubleshooting
 
-### Permission Denied
+### Missing Python Packages
 
 ```
-bash: ./core/runner.sh: Permission denied
+ModuleNotFoundError: No module named 'requests'
 ```
 
-On macOS/Linux, make scripts executable: `chmod +x core/*.sh runners/*.sh adapters/*.sh`. On Windows with Git Bash, use `bash core/loop.sh` (prefix with `bash`) instead of `./core/loop.sh`.
+The dependencies aren't installed in the Python you launched. Run `python -m pip install -e .` with that same Python — on macOS / Linux, activate your virtual environment first. If the runner was started from the setup wizard, check `runner.log`; the wizard starts the runner with the same Python the wizard itself is running under.
 
-### Line Ending Errors
-
-```
-syntax error near unexpected token `$'\r''
-```
-
-Your files have Windows-style (CRLF) line endings. Fix with:
-
-```bash
-git config core.autocrlf input
-git rm --cached -r .
-git reset --hard
-```
-
-Or convert a single file: `sed -i 's/\r$//' core/loop.sh`
-
-### Missing Dependencies
+### Missing Tools
 
 ```
 [ERROR] 'claude' is not installed.
 ```
 
-The preflight check (`preflight_check` in `core/utils.sh`) validates that all required tools are on the PATH. Install whichever tool is reported missing using the URL shown in the error message.
+The preflight check (`preflight_check` in `sortafit/utils.py`) makes sure `claude`, `git`, and `gh` are on your PATH before every run. Install whichever tool is reported missing using the URL shown in the error message.
 
 ### API Token Issues (Jira)
 
@@ -284,17 +229,13 @@ Common causes:
 [WARN] Previous cycle (PID 12345) still running. Skipping.
 ```
 
-If the previous run crashed without cleaning up, a stale lock file remains. Remove it:
-
-```bash
-rm .automation.lock
-```
+The loop clears a lock left by a process that is no longer running on its own. If a lock still won't clear, make sure no other Sorta.Fit runner is running, then delete the `.automation.lock` folder in the sorta.fit directory.
 
 ### No Cards Found
 
 If runners report "No cards in [lane]" but you see cards on your board:
-- Verify the status names in your adapter config match exactly (case-sensitive).
-- Run `board_discover` to confirm the correct status IDs.
+- Verify the `RUNNER_*_FROM` status IDs in `.env` and the IDs in your adapter config.
+- Re-run discovery (the wizard's Connect Board step, or the command in [Step 1](#step-1-discover-your-ids)) to confirm the correct status IDs.
 - Ensure the cards are in the correct project (`BOARD_PROJECT_KEY`).
 
 ### Claude Failures

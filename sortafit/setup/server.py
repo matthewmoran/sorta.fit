@@ -6,6 +6,7 @@ testing, and board discovery.
 """
 import collections
 import http.server
+import importlib.util
 import json
 import os
 import platform
@@ -405,9 +406,58 @@ def _handle_test_repo_connectivity(body: dict, sorta_root: Path) -> tuple[int, d
     return 200, {"success": success, "checks": checks}
 
 
+# Third-party packages the runner imports, as import name -> pip name.
+# Checked in the wizard's own interpreter because "Start Runner" launches
+# the runner with that same interpreter (``sys.executable``).
+RUNNER_PYTHON_PACKAGES: dict[str, str] = {
+    "requests": "requests",
+    "jwt": "PyJWT",
+    "cryptography": "cryptography",
+    "tzdata": "tzdata",
+}
+
+
+def _missing_python_packages() -> list[str]:
+    """Return the pip names of runner dependencies this interpreter can't import."""
+    # Packages installed after the wizard started are only visible once the
+    # import system's directory caches are cleared, so Re-check works
+    # without restarting the wizard.
+    importlib.invalidate_caches()
+    missing = []
+    for module_name, dist_name in RUNNER_PYTHON_PACKAGES.items():
+        try:
+            found = importlib.util.find_spec(module_name) is not None
+        except (ImportError, ValueError):
+            found = False
+        if not found:
+            missing.append(dist_name)
+    return missing
+
+
+def _pip_install_cmd() -> str:
+    """Return the command that installs Sorta.Fit into the wizard's interpreter.
+
+    Uses ``sys.executable`` so packages land in the same Python that runs the
+    wizard and, through it, the runner. Paths containing whitespace are
+    quoted; on Windows the call operator (``&``) is added so the command also
+    works when pasted into PowerShell. Run it from the sorta.fit folder.
+    """
+    python_cmd = sys.executable or "python"
+    if re.search(r"\s", python_cmd):
+        python_cmd = f'"{python_cmd}"'
+        if platform.system() == "Windows":
+            python_cmd = f"& {python_cmd}"
+    return f"{python_cmd} -m pip install -e ."
+
+
 def _handle_check_dependencies(body: dict, sorta_root: Path) -> tuple[int, dict]:
-    """POST /api/check-dependencies — check which CLI tools are installed."""
-    deps_to_check = ["git", "node", "claude", "gh"]
+    """POST /api/check-dependencies — check the tools and packages the runner needs.
+
+    Mirrors the runner's own preflight (``git``, ``claude``, ``gh``) and adds
+    the Python packages, which the runner needs but the wizard itself
+    (stdlib only) does not.
+    """
+    deps_to_check = ["git", "claude", "gh"]
     results = []
 
     for name in deps_to_check:
@@ -438,7 +488,7 @@ def _handle_check_dependencies(body: dict, sorta_root: Path) -> tuple[int, dict]
                 "path": "",
             })
 
-    # Windows: check for git-bash.exe (needed for runner terminal)
+    # Windows: Claude Code needs Git for Windows' bash (git-bash.exe)
     if platform.system() == "Windows":
         git_bash_found = False
         git_bash_path = ""
@@ -456,6 +506,16 @@ def _handle_check_dependencies(body: dict, sorta_root: Path) -> tuple[int, dict]
             "version": "found" if git_bash_found else "not found",
             "path": git_bash_path,
         })
+
+    missing = _missing_python_packages()
+    results.append({
+        "name": "python-packages",
+        "found": not missing,
+        "version": "installed" if not missing else "missing: " + ", ".join(missing),
+        "path": sys.executable,
+        "install_cmd": _pip_install_cmd(),
+        "install_dir": str(sorta_root),
+    })
 
     return 200, {"dependencies": results}
 

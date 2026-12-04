@@ -1084,12 +1084,13 @@ select option:disabled {
   // ---- Step 1: Check Dependencies ----
 
   function renderDeps() {
-    var items = ["git", "node", "claude", "gh"];
+    var items = ["git", "claude", "gh"];
     // git-bash is added by the server on Windows
     if (state.deps && state.deps["git-bash"]) {
       items.push("git-bash");
     }
-    var labels = { git: "Git", node: "Node.js", claude: "Claude CLI", gh: "GitHub CLI", "git-bash": "Git Bash (Windows)" };
+    items.push("python-packages");
+    var labels = { git: "Git", claude: "Claude CLI", gh: "GitHub CLI", "git-bash": "Git Bash (Windows)", "python-packages": "Python packages" };
     var html = '<h2>Check Dependencies</h2>' +
       '<p>Verifying that all required tools are installed on this system.</p>' +
       '<ul class="checklist" id="depList">';
@@ -1109,7 +1110,7 @@ select option:disabled {
         } else {
           icon = "&#10007;";
           iconCls = "status-fail";
-          version = "not found";
+          version = (key === "python-packages" && d && d.version) ? d.version : "not found";
         }
       }
       html += '<li>' +
@@ -1119,10 +1120,22 @@ select option:disabled {
         '</li>';
     }
     html += '</ul>';
+
+    // Missing runner packages: show the exact command for the Python that runs
+    // this wizard, since "Start Runner" launches the runner with it.
+    var pkgs = state.deps && state.deps["python-packages"];
+    if (pkgs && !pkgs.found && pkgs.install_cmd) {
+      html += '<div class="msg visible msg-error">' +
+        'The runner needs Python packages that aren\'t installed in the Python running this wizard. ' +
+        'From <code>' + escHtml(pkgs.install_dir || "the sorta.fit folder") + '</code>, run:' +
+        '<pre style="margin:8px 0 0;white-space:pre-wrap;word-break:break-all"><code>' + escHtml(pkgs.install_cmd) + '</code></pre>' +
+        'Then click Re-check.' +
+        '</div>';
+    }
     html += '<div id="depMsg" class="msg"></div>';
 
     var allOk = state.deps && state.deps.git && state.deps.git.found &&
-                state.deps.node && state.deps.node.found &&
+                state.deps["python-packages"] && state.deps["python-packages"].found &&
                 state.deps.claude && state.deps.claude.found &&
                 state.deps.gh && state.deps.gh.found &&
                 (!state.deps["git-bash"] || state.deps["git-bash"].found);

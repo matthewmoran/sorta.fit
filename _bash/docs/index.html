@@ -307,12 +307,18 @@ nav {
   padding: 100px 24px;
 }
 
+/* Flex + wrap (not grid) so an incomplete last row sits centered. */
 .runners-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 20px;
   max-width: 900px;
   margin: 0 auto;
+}
+
+.runners-grid > .runner-card {
+  flex: 0 1 calc((100% - 40px) / 3);
 }
 
 .runner-card {
@@ -361,11 +367,16 @@ nav {
 }
 
 .safety-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 16px;
   max-width: 740px;
   margin: 0 auto;
+}
+
+.safety-grid > .safety-item {
+  flex: 0 1 calc((100% - 32px) / 3);
 }
 
 .safety-item {
@@ -456,6 +467,30 @@ footer a:hover {
 }
 
 /* ---- Responsive ---- */
+
+@media (max-width: 940px) {
+  .runners-grid > .runner-card {
+    flex-basis: calc((100% - 20px) / 2);
+  }
+}
+
+@media (max-width: 760px) {
+  .safety-grid > .safety-item {
+    flex-basis: calc((100% - 16px) / 2);
+  }
+}
+
+@media (max-width: 640px) {
+  .runners-grid > .runner-card {
+    flex-basis: 100%;
+  }
+}
+
+@media (max-width: 520px) {
+  .safety-grid > .safety-item {
+    flex-basis: 100%;
+  }
+}
 
 @media (max-width: 600px) {
   .flip-container {
@@ -655,7 +690,7 @@ footer a:hover {
     <div class="runner-card" data-reveal>
       <h3>Smart retry</h3>
       <div class="lane">SMART_RETRY</div>
-      <p>Classifies failures &mdash; test failures, syntax errors, timeouts, review rejections &mdash; and retries with guidance targeted at the cause.</p>
+      <p>When a card bounces, Sorta works out why &mdash; failing tests, syntax errors, timeouts, review feedback &mdash; and gives the next attempt guidance aimed at that cause.</p>
     </div>
     <div class="runner-card" data-reveal>
       <h3>Dry-run mode</h3>
@@ -670,7 +705,7 @@ footer a:hover {
     <div class="runner-card" data-reveal>
       <h3>Git safety controls</h3>
       <div class="lane">GIT_PROTECTED_PATHS &middot; MAX_DIFF_*</div>
-      <p>Protect paths Claude must never touch and cap how many files or lines a single card can change.</p>
+      <p>Fail any card that touches paths you've protected, or that changes more files or lines than you allow.</p>
     </div>
     <div class="runner-card" data-reveal>
       <h3>Dependency detection</h3>
@@ -699,18 +734,18 @@ footer a:hover {
     </div>
     <div class="runner-card" data-reveal>
       <h3>Slack &amp; Teams</h3>
-      <div class="lane">SLACK / TEAMS_WEBHOOK_URL</div>
-      <p>Get notified when cards are picked up, PRs open, reviews land, cards bounce, or something breaks.</p>
+      <div class="lane">SLACK_/TEAMS_WEBHOOK_URL</div>
+      <p>Get notified when cards are picked up, PRs open, reviews land, and cards bounce or finish &mdash; and when something breaks.</p>
     </div>
     <div class="runner-card" data-reveal>
       <h3>Approval gates</h3>
       <div class="lane">APPROVAL_GATES</div>
-      <p>Pause before a PR opens or before a merge until a human approves from chat, a card comment, or the CLI.</p>
+      <p>Pause before a PR opens or a merge runs. Sorta posts the request to Slack or Teams; approve or reject with a card comment or the CLI.</p>
     </div>
     <div class="runner-card" data-reveal>
       <h3>Team dashboard</h3>
       <div class="lane">sortafit-team-server</div>
-      <p>Self-host a small server that pulls every teammate's runs into one shared, multi-machine dashboard.</p>
+      <p>Self-host a small server that every teammate's runner reports to, for one shared, multi-machine dashboard.</p>
     </div>
   </div>
 </section>
@@ -718,13 +753,15 @@ footer a:hover {
 <!-- Quick Start -->
 <section class="start-section" id="start">
   <div class="section-label">Quick start</div>
-  <div class="section-title">Up and running in a minute.</div>
+  <div class="section-title">Up and running in minutes.</div>
   <div class="start-box">
-    <code>git clone https://github.com/matthewmoran/sorta.fit.git<br>cd sorta.fit<br>pip install -e .</code>
-    <p><strong>Windows:</strong> Double-click setup.bat</p>
-    <p><strong>Mac / Linux:</strong></p>
-    <code>bash setup.sh</code>
-    <p style="margin-top:16px">The setup wizard walks you through connecting your board, configuring lanes, and choosing runners.</p>
+    <p>You'll need Python 3.10+, Git, the Claude Code CLI (signed in), and the GitHub CLI (signed in with <strong>gh auth login</strong>).</p>
+    <code>git clone https://github.com/matthewmoran/sorta.fit.git<br>cd sorta.fit</code>
+    <p><strong>Windows:</strong> install the dependencies, then double-click <strong>setup.bat</strong>.</p>
+    <code>python -m pip install -e .</code>
+    <p><strong>Mac / Linux:</strong> install into a virtual environment, then start the wizard.</p>
+    <code>python3 -m venv .venv<br>source .venv/bin/activate<br>python -m pip install -e .<br>bash setup.sh</code>
+    <p style="margin-top:16px">The setup wizard opens at localhost:3456 and walks you through connecting your board, choosing the repo to work on, setting up lanes, and picking runners &mdash; then starts the runner for you.</p>
   </div>
 </section>
 

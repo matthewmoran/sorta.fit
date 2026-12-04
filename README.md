@@ -31,16 +31,10 @@ The adapter layer means Sorta.Fit is not tied to any one board. Implement the `B
 
 - **Python 3.10+** ([python.org](https://python.org))
 - **Git** ([git-scm.com](https://git-scm.com/downloads); on Windows, Git for Windows)
-- **Claude Code CLI** ([claude.ai/code](https://claude.ai/code))
-- **GitHub CLI** ([cli.github.com](https://cli.github.com))
+- **Claude Code CLI** ([claude.ai/code](https://claude.ai/code)), signed in — run `claude` once to log in
+- **GitHub CLI** ([cli.github.com](https://cli.github.com)), signed in with `gh auth login`
 
-Install the Python dependencies once from the repo root:
-
-```bash
-pip install -e .
-```
-
-On Windows, the `.bat` launchers (`setup.bat`, `run.bat`, `dashboard.bat`) call Python directly.
+The runner checks for `git`, `claude`, and `gh` every time it starts.
 
 ### Claude Code Permissions
 
@@ -58,25 +52,48 @@ Everything Claude loads comes from the **target repo**, not sorta.fit: its `CLAU
 
 ## Quick Start
 
-### Setup Wizard (recommended)
+```bash
+git clone https://github.com/matthewmoran/sorta.fit.git
+cd sorta.fit
+```
 
-**Windows:** Double-click `setup.bat`
+### 1. Install the Python dependencies
+
+**Windows** (Python from python.org):
+
+```powershell
+python -m pip install -e .
+```
+
+**macOS / Linux** — most system Pythons refuse a global `pip install`, so use a virtual environment:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+Run `source .venv/bin/activate` again in any new terminal before starting Sorta.Fit. The setup wizard starts the runner with the same Python it was launched with, so start the wizard from the environment you installed into.
+
+### 2. Run the setup wizard (recommended)
+
+**Windows:** double-click `setup.bat` (or run `python setup_wizard.py`)
 
 **macOS / Linux:**
 ```bash
 bash setup.sh
 ```
 
-The wizard walks you through:
+The wizard opens at http://localhost:3456 and walks you through:
 1. Checking dependencies
 2. Connecting to your board and discovering statuses/transitions
-3. Selecting which runners to enable
-4. Configuring pickup and result lanes for each runner
-5. Setting git and polling options
+3. Selecting which runners to enable and configuring their pickup and result lanes
+4. Git settings — the target repo, base branch, and polling options
+5. An optional multi-repo registry
+6. Reviewing and saving your `.env` and adapter config
+7. A runner dashboard that shows the `.claude/settings.local.json` your target repo needs and starts or stops the runner
 
-Once complete, it writes your `.env` and adapter config files.
-
-### Manual Setup
+### Or set it up by hand
 
 1. Copy `.env.example` to `.env` and fill in your values.
 2. Copy `adapters/<board>.config.sh.example` (e.g. `adapters/jira.config.sh.example`) to `adapters/<board>.config.sh` and fill in your status and transition IDs. The setup wizard's board-discovery step finds these IDs for you.
