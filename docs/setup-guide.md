@@ -77,7 +77,9 @@ Copy the example file and fill in your values:
 cp .env.example .env
 ```
 
-Open `.env` in your editor and configure the following variables:
+Open `.env` in your editor and configure the following variables.
+
+Each line is `KEY=value`. Values may be wrapped in `"double"` or `'single'` quotes, and anything after ` #` (a space, then a hash) on an unquoted value is treated as a comment — so `POLL_INTERVAL_ACTIVE=300  # 5 minutes` works, and a value that itself contains ` #` must be quoted. A blank value (`KEY=`) means "use the default". Numeric settings must be whole numbers; anything else stops startup with a one-line error naming the setting. Files saved by Windows PowerShell (UTF-8 with BOM, CRLF line endings) are fine.
 
 ### Required Variables
 
@@ -93,9 +95,10 @@ Open `.env` in your editor and configure the following variables:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GIT_BASE_BRANCH` | `main` | The base branch for new feature branches |
-| `POLL_INTERVAL_ACTIVE` | `300` | Seconds to wait after a cycle that found work |
-| `POLL_INTERVAL_IDLE` | `900` | Seconds to wait after a cycle that found nothing |
-| `POLL_INTERVAL` | (empty) | Legacy single interval; used for both of the above when they are unset |
+| `POLL_INTERVAL_ACTIVE` | `300` | Seconds between cycle starts after a cycle that found work (the cycle's own runtime is subtracted) |
+| `POLL_INTERVAL_IDLE` | `900` | Seconds between cycle starts after a cycle that found nothing; also the wait after a rate limit with no known reset time |
+| `POLL_INTERVAL` | (empty) | Legacy single interval; used for both of the above when they are unset, blank, or `0` |
+| `CLAUDE_TIMEOUT_MINUTES` | `60` | Maximum minutes for one Claude Code run before it is stopped and the card fails; `0` = no limit |
 | `MAX_CARDS_REFINE` | `5` | Maximum cards to refine per cycle |
 | `MAX_CARDS_CODE` | `2` | Maximum cards to implement per cycle |
 | `RUNNERS_ENABLED` | `refine,code` | Comma-separated list of runners to run |
@@ -113,7 +116,7 @@ Open `.env` in your editor and configure the following variables:
 | `DOCS_ORGANIZE_BY` | `feature` | How to organize generated doc files |
 | `BOARD_EMAIL` | (empty) | Your board account email (required for Jira) |
 | `DEPS_CHECK_ENABLED` | `false` | Enable [dependency detection](features/dependency-detection.md) for code and architect runners |
-| `DEPS_DONE_STATUSES` | (falls back to `RUNNER_MERGE_TO`) | Comma-separated status IDs considered "done" for dependency resolution |
+| `DEPS_DONE_STATUSES` | (falls back to `RUNNER_MERGE_TO` when missing or blank) | Comma-separated status IDs considered "done" for dependency resolution |
 | `DEPS_COMMENT_MODE` | `first` | Board comment behavior for blocked cards: `first`, `always`, or `never` |
 | `DEPS_CHECK_PARENTS` | `false` | Whether parent links are treated as blocking dependencies |
 
@@ -163,7 +166,7 @@ Copy the example and fill in the IDs from the discovery output:
 cp adapters/jira.config.sh.example adapters/jira.config.sh
 ```
 
-Edit `adapters/jira.config.sh` with the status and transition IDs matching your project. The file contains `STATUS_*` variables (used to query cards in each lane) and `TRANSITION_*` variables (used to move cards between lanes).
+Edit `adapters/jira.config.sh` with the status and transition IDs matching your project. The file contains `STATUS_*` variables (used to query cards in each lane) and `TRANSITION_*` variables (used to move cards between lanes). It uses the same syntax as `.env`: an optional `export ` prefix, single or double quotes, and ` # comments` are all accepted.
 
 ## Platform-Specific Notes
 
@@ -180,16 +183,17 @@ Edit `adapters/jira.config.sh` with the status and transition IDs matching your 
 ## Running
 
 ```bash
-python -m sortafit --validate   # check config, adapter file, and BYOK key, then exit
+python -m sortafit --validate   # check config, adapter file, and BYOK key, then exit (also: python -m sortafit run --validate)
 python run.py                   # start the polling loop (same as: python -m sortafit, run.bat, bash run.sh)
 python dashboard.py             # local dashboard only, at http://localhost:3456
 ```
 
-Each cycle the loop:
-1. Checks that `claude`, `git`, and `gh` are available (preflight)
-2. Takes the `.automation.lock` so cycles never overlap
-3. Runs each runner in `RUNNERS_ENABLED`, in order
-4. Sleeps `POLL_INTERVAL_ACTIVE` seconds if any card was processed, `POLL_INTERVAL_IDLE` if not (minus the time the cycle took)
+A configuration problem (for example a non-numeric `MAX_CARDS_CODE`) stops startup with a single `[ERROR] Configuration error: ...` line naming the setting. With BYOK, only a definite key rejection (HTTP 401/403) stops startup; if the key can't be checked (network error, rate limit, API overload) a warning is logged and the runner continues.
+
+Before the first cycle the loop checks that `claude`, `git`, and `gh` are available (preflight). Then each cycle it:
+1. Takes the `.automation.lock` so cycles never overlap — on every platform it checks whether the process that holds the lock is still running, and it never removes a lock owned by another live runner
+2. Runs each runner in `RUNNERS_ENABLED`, in order
+3. Sleeps `POLL_INTERVAL_ACTIVE` seconds if any card was processed, `POLL_INTERVAL_IDLE` if not (minus the time the cycle took)
 
 Press Ctrl+C to stop. Runners are not started individually — to run just one, list only it in `RUNNERS_ENABLED`.
 
@@ -209,7 +213,7 @@ The dependencies aren't installed in the Python you launched. Run `python -m pip
 [ERROR] 'claude' is not installed.
 ```
 
-The preflight check (`preflight_check` in `sortafit/utils.py`) makes sure `claude`, `git`, and `gh` are on your PATH before every run. Install whichever tool is reported missing using the URL shown in the error message.
+The preflight check (`preflight_check` in `sortafit/utils.py`) makes sure `claude`, `git`, and `gh` are on your PATH when the loop starts. On Windows, `gh` is also found in its standard install folder (`%ProgramFiles%\GitHub CLI\gh.exe`) even if that folder isn't on PATH. Install whichever tool is reported missing using the URL shown in the error message.
 
 ### API Token Issues (Jira)
 
@@ -229,7 +233,7 @@ Common causes:
 [WARN] Previous cycle (PID 12345) still running. Skipping.
 ```
 
-The loop clears a lock left by a process that is no longer running on its own. If a lock still won't clear, make sure no other Sorta.Fit runner is running, then delete the `.automation.lock` folder in the sorta.fit directory.
+This means another Sorta.Fit runner (possibly in a different terminal or started by the setup wizard) is mid-cycle; only one runner can work the board at a time. The loop clears a lock left by a process that is no longer running on its own. If a lock still won't clear, make sure no other Sorta.Fit runner is running, then delete the `.automation.lock` folder in the sorta.fit directory.
 
 ### No Cards Found
 

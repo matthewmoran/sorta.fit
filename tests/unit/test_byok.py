@@ -4,13 +4,126 @@ from __future__ import annotations
 import pytest
 import responses
 
+import json
+
+import requests
+
 from sortafit.byok import (
     ANTHROPIC_API_HOST,
+    DEFAULT_VALIDATION_MODEL,
+    KEY_INVALID,
+    KEY_UNVERIFIED,
+    KEY_VALID,
+    check_anthropic_key,
     validate_anthropic_key,
 )
 
 TEST_KEY = "sk-ant-test-do-not-use"
 ENDPOINT = f"{ANTHROPIC_API_HOST}/v1/messages"
+
+
+class TestCheckAnthropicKeyTriState:
+    """Only a definite 401/403 is ``invalid``; transient trouble is ``unverified``."""
+
+    @responses.activate
+    def test_200_is_valid(self):
+        responses.add(responses.POST, ENDPOINT, json={"id": "msg_1"}, status=200)
+        status, message = check_anthropic_key(TEST_KEY)
+        assert status == KEY_VALID
+        assert message == "ok"
+
+    @pytest.mark.parametrize("code", [401, 403])
+    @responses.activate
+    def test_auth_errors_are_invalid(self, code):
+        responses.add(responses.POST, ENDPOINT, json={"error": {}}, status=code)
+        status, message = check_anthropic_key(TEST_KEY)
+        assert status == KEY_INVALID
+        assert str(code) in message
+        assert TEST_KEY not in message
+
+    @pytest.mark.parametrize("code", [429, 500, 502, 503, 529])
+    @responses.activate
+    def test_transient_http_errors_are_unverified(self, code):
+        responses.add(responses.POST, ENDPOINT, json={"error": {}}, status=code)
+        status, message = check_anthropic_key(TEST_KEY)
+        assert status == KEY_UNVERIFIED
+        assert str(code) in message
+        assert TEST_KEY not in message
+
+    @responses.activate
+    def test_connection_error_is_unverified(self):
+        status, message = check_anthropic_key(TEST_KEY)
+        assert status == KEY_UNVERIFIED
+        assert "Could not reach" in message
+
+    @responses.activate
+    def test_timeout_is_unverified(self):
+        responses.add(responses.POST, ENDPOINT, body=requests.exceptions.ReadTimeout())
+        status, message = check_anthropic_key(TEST_KEY)
+        assert status == KEY_UNVERIFIED
+        assert "timed out" in message
+
+    def test_empty_key_is_invalid(self):
+        status, _ = check_anthropic_key("  ")
+        assert status == KEY_INVALID
+
+    @responses.activate
+    def test_model_alias_error_is_valid(self):
+        responses.add(
+            responses.POST, ENDPOINT,
+            json={"type": "error", "error": {"type": "not_found_error",
+                                             "message": "model: x not found"}},
+            status=404,
+        )
+        status, _ = check_anthropic_key(TEST_KEY)
+        assert status == KEY_VALID
+
+
+class TestValidationModel:
+    def test_default_model_is_current(self):
+        assert DEFAULT_VALIDATION_MODEL == "claude-haiku-4-5"
+        assert "3-5" not in DEFAULT_VALIDATION_MODEL
+
+    @responses.activate
+    def test_default_model_sent(self, monkeypatch):
+        monkeypatch.delenv("ANTHROPIC_VALIDATION_MODEL", raising=False)
+        captured = {}
+
+        def _capture(request):
+            captured["body"] = json.loads(request.body)
+            return (200, {}, '{"id":"msg_1"}')
+
+        responses.add_callback(responses.POST, ENDPOINT, callback=_capture)
+        check_anthropic_key(TEST_KEY)
+        assert captured["body"]["model"] == "claude-haiku-4-5"
+        assert captured["body"]["max_tokens"] == 1
+
+    @responses.activate
+    def test_model_argument_from_dotenv_wins_over_process_env(self, monkeypatch):
+        """``.env`` values never reach os.environ, so config passes the model in."""
+        monkeypatch.setenv("ANTHROPIC_VALIDATION_MODEL", "from-process-env")
+        captured = {}
+
+        def _capture(request):
+            captured["body"] = json.loads(request.body)
+            return (200, {}, '{"id":"msg_1"}')
+
+        responses.add_callback(responses.POST, ENDPOINT, callback=_capture)
+        validate_anthropic_key(TEST_KEY, model="from-dotenv")
+        assert captured["body"]["model"] == "from-dotenv"
+
+    @responses.activate
+    def test_blank_model_argument_falls_back(self, monkeypatch):
+        monkeypatch.delenv("ANTHROPIC_VALIDATION_MODEL", raising=False)
+        captured = {}
+
+        def _capture(request):
+            captured["body"] = json.loads(request.body)
+            return (200, {}, '{"id":"msg_1"}')
+
+        responses.add_callback(responses.POST, ENDPOINT, callback=_capture)
+        check_anthropic_key(TEST_KEY, model="  ")
+        assert captured["body"]["model"] == DEFAULT_VALIDATION_MODEL
 
 
 class TestValidateAnthropicKey:
@@ -145,7 +258,7 @@ class TestValidationModelOverride:
     @responses.activate
     def test_model_not_found_treated_as_success_with_hint(self, caplog):
         """A model-alias rejection proves the key was accepted -- treat as
-        success so a stale ``claude-3-5-haiku-latest`` doesn't masquerade
+        success so a stale/retired validation model doesn't masquerade
         as an invalid-key verdict.
         """
         responses.add(

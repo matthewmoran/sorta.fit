@@ -33,7 +33,9 @@ DEPS_CHECK_ENABLED=true
 DEPS_DONE_STATUSES=10037,10038
 ```
 
-If `DEPS_DONE_STATUSES` is not set, it falls back to the `RUNNER_MERGE_TO` value. If neither is configured, all dependencies are treated as blocking — a startup warning is logged when this misconfiguration is detected.
+If `DEPS_DONE_STATUSES` is missing or blank (the setup wizard writes `DEPS_DONE_STATUSES=` when you leave it empty), it falls back to the `RUNNER_MERGE_TO` value. If neither is configured, all dependencies are treated as blocking — a startup warning naming `DEPS_DONE_STATUSES` is logged when `DEPS_CHECK_ENABLED=true` and this misconfiguration is detected.
+
+If the board API fails while reading a card's links, a warning (`Could not read dependency links for <KEY>: ...`) is logged and the card is treated as unblocked for that cycle — the check runs again next cycle.
 
 ### Enabling Branch Chaining
 
@@ -58,7 +60,7 @@ All configuration is set in `.env`.
 |----------|---------|-------------|
 | `DEPS_CHECK_ENABLED` | `false` | Master toggle. Set to `true` to enable dependency checking |
 | `DEPS_CHAIN_ENABLED` | `false` | Enable branch chaining. When `true` and a dependency has an open PR, runners branch off the dependency's branch instead of `GIT_BASE_BRANCH`. Requires `DEPS_CHECK_ENABLED=true` |
-| `DEPS_DONE_STATUSES` | (falls back to `RUNNER_MERGE_TO`) | Comma-separated status IDs considered "resolved". A blocking card must be in one of these statuses to be considered done |
+| `DEPS_DONE_STATUSES` | (falls back to `RUNNER_MERGE_TO` when missing or blank) | Comma-separated status IDs considered "resolved". A blocking card must be in one of these statuses to be considered done |
 | `DEPS_COMMENT_MODE` | `first` | How to comment on blocked cards: `first` (only on first detection), `always` (every cycle), or `never` |
 | `DEPS_CHECK_PARENTS` | `false` | Whether parent links (e.g., epic to story) are treated as blocking. See [Parent Links](#parent-links) |
 
@@ -288,7 +290,7 @@ Tracks visited keys to detect and skip circular dependencies. Currently used for
 
 #### `parse_done_statuses(config) -> list[str]`
 
-Parses `DEPS_DONE_STATUSES` into a list of status IDs, trimming whitespace. Falls back to `RUNNER_MERGE_TO` if empty.
+Parses `config.deps_done_statuses` into a list of status IDs, trimming whitespace. The `RUNNER_MERGE_TO` fallback for a missing or blank `DEPS_DONE_STATUSES` is applied earlier, by `load_config()`.
 
 #### `is_status_done(status_id, config) -> bool`
 
@@ -371,7 +373,7 @@ If you use the merge runner and don't want to duplicate configuration:
 
 ```bash
 RUNNER_MERGE_TO=10037
-# DEPS_DONE_STATUSES not set — automatically uses RUNNER_MERGE_TO
+DEPS_DONE_STATUSES=   # blank (or absent) — automatically uses RUNNER_MERGE_TO
 ```
 
 ### Silent Mode (No Board Comments)

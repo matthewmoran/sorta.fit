@@ -60,6 +60,258 @@ class TestParseEnvFile:
         f.write_text("# comment\n\nKEY=val\n")
         assert parse_env_file(f) == {"KEY": "val"}
 
+    def test_strips_single_quotes(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_text("KEY='single quoted'\n")
+        assert parse_env_file(f) == {"KEY": "single quoted"}
+
+    def test_inline_comment_stripped_from_unquoted_value(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_text("POLL_INTERVAL_ACTIVE=300  # 5 minutes\n")
+        assert parse_env_file(f) == {"POLL_INTERVAL_ACTIVE": "300"}
+
+    def test_hash_without_leading_space_is_kept(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_text("URL=https://example.com/page#frag\nTAG=#1\n")
+        assert parse_env_file(f) == {"URL": "https://example.com/page#frag", "TAG": "#1"}
+
+    def test_empty_value_followed_by_comment(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_text("DEPS_DONE_STATUSES= # fill me in\n")
+        assert parse_env_file(f) == {"DEPS_DONE_STATUSES": ""}
+
+    def test_quoted_value_keeps_hash_and_drops_trailing_comment(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_text('NAME="Team #1"  # display name\nOTHER=\'a # b\'\n')
+        assert parse_env_file(f) == {"NAME": "Team #1", "OTHER": "a # b"}
+
+    def test_utf8_bom_from_powershell(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_bytes("\ufeffBOARD_ADAPTER=jira\nX=1\n".encode("utf-8"))
+        assert parse_env_file(f) == {"BOARD_ADAPTER": "jira", "X": "1"}
+
+    def test_crlf_line_endings(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_bytes(b"A=1\r\nB=\"two\"\r\nC=3 # c\r\n")
+        assert parse_env_file(f) == {"A": "1", "B": "two", "C": "3"}
+
+    def test_export_prefix(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_text("export KEY=value\n")
+        assert parse_env_file(f) == {"KEY": "value"}
+
+    def test_unbalanced_quote_kept_verbatim(self, tmp_path):
+        f = tmp_path / ".env"
+        f.write_text('KEY="abc\n')
+        assert parse_env_file(f) == {"KEY": '"abc'}
+
+
+class TestParseInt:
+    def test_missing_key_returns_default(self):
+        from sortafit.config import _parse_int
+        assert _parse_int({}, "MAX_CARDS_CODE", 2) == 2
+
+    def test_empty_value_returns_default(self):
+        from sortafit.config import _parse_int
+        assert _parse_int({"MAX_CARDS_CODE": ""}, "MAX_CARDS_CODE", 2) == 2
+        assert _parse_int({"MAX_CARDS_CODE": "   "}, "MAX_CARDS_CODE", 2) == 2
+
+    def test_parses_value(self):
+        from sortafit.config import _parse_int
+        assert _parse_int({"MAX_CARDS_CODE": " 7 "}, "MAX_CARDS_CODE", 2) == 7
+
+    def test_invalid_value_names_the_key(self):
+        from sortafit.config import _parse_int
+        with pytest.raises(ConfigError, match="MAX_CARDS_CODE"):
+            _parse_int({"MAX_CARDS_CODE": "two"}, "MAX_CARDS_CODE", 2)
+
+    def test_below_minimum_names_the_key(self):
+        from sortafit.config import _parse_int
+        with pytest.raises(ConfigError, match="MAX_BOUNCES"):
+            _parse_int({"MAX_BOUNCES": "-1"}, "MAX_BOUNCES", 3, minimum=0)
+
+
+class TestIntegerSettings:
+    """Integer env vars: blank -> default, inline comments OK, junk -> ConfigError."""
+
+    def _load_with(self, test_env, test_git_repo, extra):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\n" + extra)
+        return load_config(env, test_env)
+
+    @pytest.mark.parametrize("key", [
+        "POLL_INTERVAL", "POLL_INTERVAL_ACTIVE", "POLL_INTERVAL_IDLE",
+        "MAX_SKIP_RETRIES", "MAX_CARDS_REFINE", "MAX_CARDS_ARCHITECT",
+        "MAX_CARDS_CODE", "MAX_CARDS_REVIEW", "MAX_CARDS_TRIAGE",
+        "MAX_CARDS_BOUNCE", "MAX_CARDS_MERGE", "MAX_CARDS_DOCUMENTER",
+        "MAX_BOUNCES", "MAX_CONFLICT_BOUNCES", "MAX_DIFF_FILES",
+        "MAX_DIFF_LINES", "REVIEW_MAX_DIFF_CHARS", "CLAUDE_TIMEOUT_MINUTES",
+    ])
+    def test_blank_value_uses_default(self, test_env, test_git_repo, key):
+        baseline = load_config(_write_valid_env(test_env, str(test_git_repo)), test_env)
+        config = self._load_with(test_env, test_git_repo, f"{key}=\n")
+        attr = key.lower()
+        assert getattr(config, attr) == getattr(baseline, attr)
+
+    @pytest.mark.parametrize("key", [
+        "POLL_INTERVAL_ACTIVE", "MAX_CARDS_CODE", "MAX_SKIP_RETRIES",
+        "MAX_BOUNCES", "MAX_DIFF_LINES", "REVIEW_MAX_DIFF_CHARS",
+        "CLAUDE_TIMEOUT_MINUTES",
+    ])
+    def test_invalid_value_raises_config_error_naming_key(self, test_env, test_git_repo, key):
+        with pytest.raises(ConfigError, match=key):
+            self._load_with(test_env, test_git_repo, f"{key}=lots\n")
+
+    def test_negative_value_rejected(self, test_env, test_git_repo):
+        with pytest.raises(ConfigError, match="MAX_CARDS_CODE"):
+            self._load_with(test_env, test_git_repo, "MAX_CARDS_CODE=-2\n")
+
+    def test_inline_comment_after_number(self, test_env, test_git_repo):
+        config = self._load_with(
+            test_env, test_git_repo,
+            "POLL_INTERVAL_ACTIVE=120  # 2 minutes\nMAX_CARDS_CODE=4 # four\n",
+        )
+        assert config.poll_interval_active == 120
+        assert config.max_cards_code == 4
+
+    def test_claude_timeout_default(self, test_env, test_git_repo):
+        config = load_config(_write_valid_env(test_env, str(test_git_repo)), test_env)
+        assert config.claude_timeout_minutes == 60
+
+    def test_claude_timeout_from_env(self, test_env, test_git_repo):
+        config = self._load_with(test_env, test_git_repo, "CLAUDE_TIMEOUT_MINUTES=15\n")
+        assert config.claude_timeout_minutes == 15
+
+    def test_claude_timeout_zero_means_no_limit(self, test_env, test_git_repo):
+        config = self._load_with(test_env, test_git_repo, "CLAUDE_TIMEOUT_MINUTES=0\n")
+        assert config.claude_timeout_minutes == 0
+
+    def test_config_dataclass_default_timeout(self):
+        assert Config().claude_timeout_minutes == 60
+
+
+class TestDepsDoneStatusesFallback:
+    def _load_with(self, test_env, test_git_repo, extra):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\n" + extra)
+        return load_config(env, test_env)
+
+    def test_blank_value_falls_back_to_merge_to(self, test_env, test_git_repo):
+        """The wizard always writes ``DEPS_DONE_STATUSES=``; it must still fall back."""
+        config = self._load_with(
+            test_env, test_git_repo,
+            "RUNNER_MERGE_TO=10002\nDEPS_CHECK_ENABLED=true\nDEPS_DONE_STATUSES=\n",
+        )
+        assert config.deps_done_statuses == "10002"
+
+    def test_absent_value_falls_back_to_merge_to(self, test_env, test_git_repo):
+        config = self._load_with(test_env, test_git_repo, "RUNNER_MERGE_TO=10002\n")
+        assert config.deps_done_statuses == "10002"
+
+    def test_explicit_value_wins(self, test_env, test_git_repo):
+        config = self._load_with(
+            test_env, test_git_repo,
+            "RUNNER_MERGE_TO=10002\nDEPS_DONE_STATUSES=10002,10038\n",
+        )
+        assert config.deps_done_statuses == "10002,10038"
+
+    def test_warns_when_deps_enabled_without_done_list(self, test_env, test_git_repo, capsys):
+        self._load_with(
+            test_env, test_git_repo,
+            "DEPS_CHECK_ENABLED=true\nDEPS_DONE_STATUSES=\nRUNNER_MERGE_TO=\n",
+        )
+        err = capsys.readouterr().err
+        assert "DEPS_DONE_STATUSES" in err
+
+    def test_no_warning_when_deps_disabled(self, test_env, test_git_repo, capsys):
+        self._load_with(test_env, test_git_repo, "DEPS_DONE_STATUSES=\n")
+        assert "DEPS_DONE_STATUSES" not in capsys.readouterr().err
+
+
+class TestGitBashPathConversion:
+    def test_converted_on_windows(self):
+        from sortafit.config import _git_bash_to_windows
+        assert _git_bash_to_windows("/c/Repos/project", is_windows=True) == "C:/Repos/project"
+
+    def test_left_alone_off_windows(self):
+        """``TARGET_REPO=/w/project`` on Linux is a real POSIX path."""
+        from sortafit.config import _git_bash_to_windows
+        assert _git_bash_to_windows("/w/project", is_windows=False) == "/w/project"
+
+    def test_non_bash_paths_untouched(self):
+        from sortafit.config import _git_bash_to_windows
+        assert _git_bash_to_windows("C:/Repos/x", is_windows=True) == "C:/Repos/x"
+        assert _git_bash_to_windows("/home/me/x", is_windows=True) == "/home/me/x"
+
+
+class TestValidationModelSetting:
+    def test_default_empty(self, test_env, test_git_repo):
+        config = load_config(_write_valid_env(test_env, str(test_git_repo)), test_env)
+        assert config.anthropic_validation_model == ""
+
+    def test_read_from_env_file(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text() + "ANTHROPIC_VALIDATION_MODEL=claude-haiku-4-5\n")
+        config = load_config(env, test_env)
+        assert config.anthropic_validation_model == "claude-haiku-4-5"
+
+
+class TestAdapterConfigViaLoadConfig:
+    def test_hand_edited_adapter_config_is_loaded(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        (test_env / "adapters" / "jira.config.sh").write_bytes(
+            b"#!/usr/bin/env bash\r\n"
+            b"export STATUS_10000=\"To Do\"   # first lane\r\n"
+            b"STATUS_10002='Done'\r\n"
+            b"TRANSITION_TO_10002=31 # move to done\r\n"
+        )
+        config = load_config(env, test_env)
+        assert config.adapter_statuses == {"STATUS_10000": "To Do", "STATUS_10002": "Done"}
+        assert config.adapter_transitions == {"TRANSITION_TO_10002": "31"}
+
+    def test_single_loader_implementation(self):
+        from sortafit import config as config_mod
+        from sortafit.adapters import config_loader
+        assert config_mod.load_adapter_config is config_loader.load_adapter_config
+
+
+class TestEnvExample:
+    """.env.example must parse cleanly and agree with the code defaults."""
+
+    def _example(self):
+        from pathlib import Path
+        return parse_env_file(Path(__file__).resolve().parents[2] / ".env.example")
+
+    def test_poll_defaults_match_code(self):
+        env = self._example()
+        assert int(env["POLL_INTERVAL_ACTIVE"]) == Config().poll_interval_active == 300
+        assert int(env["POLL_INTERVAL_IDLE"]) == Config().poll_interval_idle == 900
+
+    def test_claude_timeout_documented(self):
+        assert int(self._example()["CLAUDE_TIMEOUT_MINUTES"]) == Config().claude_timeout_minutes
+
+    def test_lane_ids_are_consistent(self):
+        env = self._example()
+        done = env["RUNNER_MERGE_TO"]
+        assert done != env["RUNNER_REFINE_TO"], "merge must not move cards back to Refined"
+        assert env["RUNNER_DOCUMENTER_FROM"] == done
+        assert env["RUNNER_DOCUMENTER_TO"] == done
+        assert env["RUNNER_ARCHITECT_FROM"] == env["RUNNER_REFINE_TO"]
+        assert env["RUNNER_REVIEW_FROM"] == env["RUNNER_CODE_TO"] == env["RUNNER_MERGE_FROM"]
+
+    def test_integer_settings_parse(self):
+        from sortafit.config import _parse_int
+        env = self._example()
+        for key in ("MAX_CARDS_REFINE", "MAX_CARDS_CODE", "MAX_SKIP_RETRIES",
+                    "MAX_BOUNCES", "MAX_CONFLICT_BOUNCES", "MAX_CARDS_DOCUMENTER"):
+            assert _parse_int(env, key, -1, minimum=0) >= 0, key
+
+
+class TestUnusedConfigRemoved:
+    def test_team_server_port_not_a_runner_setting(self):
+        """The team server reads TEAM_SERVER_PORT from its own environment."""
+        assert not hasattr(Config(), "team_server_port")
+
 
 class TestLoadConfig:
     def test_valid_config_loads(self, test_env, test_git_repo):

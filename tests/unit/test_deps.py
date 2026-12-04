@@ -655,3 +655,69 @@ class TestHasLabelBlockers:
         adapter.get_card_status.return_value = "In Progress|10069"
         result = has_label_blockers("TEST-2", adapter, config)
         assert result is True
+
+
+class TestGetCardLinksFailuresAreLogged:
+    """A board API error while reading links must be visible, not silent."""
+
+    def _failing_adapter(self):
+        adapter = MagicMock()
+        adapter.get_card_links.side_effect = RuntimeError("Jira returned HTTP 503")
+        return adapter
+
+    def test_is_card_blocked_warns_and_fails_open(self, tmp_path, capsys):
+        config = _make_config(tmp_path)
+        blocked, blockers = is_card_blocked("TEST-5", self._failing_adapter(), config)
+        assert (blocked, blockers) == (False, "")
+        err = capsys.readouterr().err
+        assert "TEST-5" in err
+        assert "HTTP 503" in err
+
+    def test_has_label_blockers_warns(self, tmp_path, capsys):
+        config = _make_config(tmp_path)
+        assert has_label_blockers("TEST-6", self._failing_adapter(), config) is False
+        err = capsys.readouterr().err
+        assert "TEST-6" in err and "HTTP 503" in err
+
+    def test_resolve_dependency_branch_warns(self, tmp_path, capsys):
+        config = _make_config(tmp_path, chain_enabled=True)
+        assert resolve_dependency_branch("TEST-7", self._failing_adapter(), config) is None
+        err = capsys.readouterr().err
+        assert "TEST-7" in err and "HTTP 503" in err
+
+    def test_build_dependency_graph_warns(self, tmp_path, capsys):
+        from sortafit.deps import build_dependency_graph
+        config = _make_config(tmp_path)
+        assert build_dependency_graph(["TEST-8"], self._failing_adapter(), config) == []
+        err = capsys.readouterr().err
+        assert "TEST-8" in err and "HTTP 503" in err
+
+
+class TestCrossProjectDetection:
+    """GitHub Issues keys are ``GH-<n>`` while BOARD_PROJECT_KEY is ``owner/repo``.
+
+    Comparing the ``GH`` prefix with ``owner/repo`` marked every GitHub
+    dependency as cross-project, so GitHub blockers never blocked anything.
+    """
+
+    def _gh_config(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.board_adapter = "github-issues"
+        config.board_project_key = "octo/widgets"
+        return config
+
+    def test_github_same_repo_dependency_blocks(self, tmp_path):
+        config = self._gh_config(tmp_path)
+        links = "blocks|inward|GH-12|Agent|status:agent"
+        result = _iter_blocking_deps(links, config)
+        assert [r[0] for r in result] == ["GH-12"]
+
+    def test_jira_other_project_still_skipped(self, tmp_path):
+        config = _make_config(tmp_path)
+        links = "blocks|inward|OTHER-5|In Progress|10069"
+        assert _iter_blocking_deps(links, config) == []
+
+    def test_jira_same_project_blocks(self, tmp_path):
+        config = _make_config(tmp_path)
+        links = "blocks|inward|TEST-5|In Progress|10069"
+        assert [r[0] for r in _iter_blocking_deps(links, config)] == ["TEST-5"]

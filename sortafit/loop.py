@@ -1,4 +1,9 @@
-"""Sorta.Fit main polling loop — port of core/loop.sh"""
+"""Sorta.Fit main polling loop — port of core/loop.sh
+
+``run_loop`` takes an already-loaded ``Config``, validates BYOK and CLI
+dependencies, then runs every enabled runner once per cycle under
+``.automation.lock`` and sleeps adaptively between cycles.
+"""
 import importlib
 import os
 import sys
@@ -7,7 +12,7 @@ from pathlib import Path
 
 from sortafit import team_event_uploader
 from sortafit.adapters import ADAPTER_REGISTRY
-from sortafit.byok import validate_anthropic_key
+from sortafit.byok import KEY_INVALID, KEY_UNVERIFIED, check_anthropic_key
 from sortafit.byok_budget import evaluate_budget
 from sortafit.cloud_config_sync import sync_team_config
 from sortafit.config import Config
@@ -126,12 +131,16 @@ def validate_runners(config: Config) -> None:
     auth_mode = "API key (BYOK)" if config.anthropic_api_key else "subscription"
     log_info(f"Auth mode: {auth_mode}")
     if config.anthropic_api_key:
-        ok, message = validate_anthropic_key(config.anthropic_api_key)
-        if ok:
-            log_info("BYOK validation: ok")
-        else:
+        status, message = check_anthropic_key(
+            config.anthropic_api_key, model=config.anthropic_validation_model,
+        )
+        if status == KEY_INVALID:
             log_error(f"BYOK validation failed: {message}")
             failed = True
+        elif status == KEY_UNVERIFIED:
+            log_warn(f"BYOK key could not be verified right now: {message}")
+        else:
+            log_info("BYOK validation: ok")
 
     if failed:
         log_error("Validation failed.")
@@ -152,8 +161,11 @@ def _sleep_until_reset(config: Config) -> None:
     """
     reset_epoch = get_rate_limit_reset_epoch(config.sorta_root)
     if not reset_epoch:
-        # No parsed reset time — fall back to poll interval
-        log_info(f"No reset time available. Waiting {config.poll_interval // 60} minutes.")
+        # No parsed reset time — wait the idle interval rather than racing
+        # straight into another rate-limited cycle.
+        wait = config.poll_interval_idle if config.poll_interval_idle > 0 else 900
+        log_info(f"No reset time available. Waiting {wait // 60} minutes.")
+        time.sleep(wait)
         return
 
     now = int(time.time())
@@ -217,11 +229,20 @@ def run_loop(config: Config, validate: bool = False) -> None:
     log_event("auth_mode_selected", config, runner_name="loop", auth_mode=auth_mode)
 
     if config.anthropic_api_key:
-        ok, message = validate_anthropic_key(config.anthropic_api_key)
-        if not ok:
+        status, message = check_anthropic_key(
+            config.anthropic_api_key, model=config.anthropic_validation_model,
+        )
+        if status == KEY_INVALID:
+            # Only a definite auth rejection (401/403) is fatal.
             log_error(f"BYOK validation failed: {message}")
             sys.exit(1)
-        log_info("BYOK validation succeeded.")
+        if status == KEY_UNVERIFIED:
+            log_warn(
+                f"BYOK key could not be verified at startup ({message}). "
+                "Continuing; Claude runs will report an auth error if the key is bad."
+            )
+        else:
+            log_info("BYOK validation succeeded.")
         log_event("byok_enabled", config, runner_name="loop")
 
     if not preflight_check():
@@ -307,6 +328,8 @@ def run_loop(config: Config, validate: bool = False) -> None:
 
             return total_cards, rate_limited
         finally:
+            # Events logged between cycles must not inherit this cycle's id.
+            config.current_cycle_id = ""
             lock_release(lock_path)
 
     # Run immediately

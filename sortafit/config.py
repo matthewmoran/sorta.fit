@@ -7,6 +7,10 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sortafit.adapters.config_loader import (  # noqa: F401  (re-exported)
+    load_adapter_config,
+    read_assignments_file,
+)
 from sortafit.machine_id import get_machine_id
 
 
@@ -15,44 +19,39 @@ class ConfigError(Exception):
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
-    """Parse a .env file. Matches the bash loader behavior exactly."""
-    env = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        key, sep, value = line.partition("=")
-        if not sep:
-            continue
-        key = key.strip()
-        value = value.strip()
-        # Strip surrounding quotes (matching bash: value="${value%\"}"; value="${value#\"}")
-        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-            value = value[1:-1]
-        env[key] = value
-    return env
+    """Parse a .env file into a dict.
+
+    Delegates to the shared shell-assignment parser in
+    ``sortafit.adapters.config_loader`` (also used for adapter
+    ``*.config.sh`` files): UTF-8 with or without a BOM, CRLF, ``export``
+    prefixes, single or double quotes, and inline ``# comments`` (after
+    whitespace) are all handled.
+    """
+    return read_assignments_file(path)
 
 
-def load_adapter_config(config_path: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """Parse an adapter .config.sh file for STATUS_* and TRANSITION_TO_* mappings."""
-    statuses = {}
-    transitions = {}
-    if not config_path.exists():
-        return statuses, transitions
-    for line in config_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        key, sep, value = line.partition("=")
-        if not sep:
-            continue
-        key = key.strip()
-        value = value.strip().strip('"')
-        if key.startswith("STATUS_"):
-            statuses[key] = value
-        elif key.startswith("TRANSITION_TO_"):
-            transitions[key] = value
-    return statuses, transitions
+def _parse_int(
+    env: dict[str, str],
+    key: str,
+    default: int,
+    minimum: int | None = None,
+) -> int:
+    """Read an integer setting from the parsed ``.env``.
+
+    A missing or blank value (``KEY=``) yields ``default``. Anything that is
+    not a whole number, or is below ``minimum``, raises ``ConfigError``
+    naming the key so the operator knows exactly which line to fix.
+    """
+    raw = (env.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{key} must be a whole number (got {raw!r})") from None
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{key} must be at least {minimum} (got {value})")
+    return value
 
 
 @dataclass
@@ -167,10 +166,20 @@ class Config:
     # Claude
     claude_agent: str = ""
 
+    # Wall-clock limit for a single ``claude -p`` run, in minutes
+    # (CLAUDE_TIMEOUT_MINUTES). 0 disables the limit. Read by the Claude
+    # CLI wrapper so a hung run cannot hold the automation lock forever.
+    claude_timeout_minutes: int = 60
+
     # Bring-Your-Own-Key (BYOK).
     # When set, the Claude CLI is invoked with this API key
     # via the child process environment instead of using subscription auth.
     anthropic_api_key: str = ""
+
+    # Model used for the 1-token BYOK key check (ANTHROPIC_VALIDATION_MODEL).
+    # Empty = the default in ``sortafit.byok``. Read from ``.env`` here
+    # because ``.env`` values are never exported to ``os.environ``.
+    anthropic_validation_model: str = ""
 
     # BYOK usage and cost tracking.
     # When True (the default), each Claude run emits a
@@ -203,10 +212,11 @@ class Config:
     # Team companion server (self-hosted — see sortafit/team_server).
     # ``team_server_token`` is the shared bearer token the runner sends when
     # uploading events; it must match one of the server's TEAM_SERVER_TOKENS.
+    # (The server's own bind port, TEAM_SERVER_PORT, is read by the server
+    # process from its environment -- it is not a runner setting.)
     team_server_url: str = ""
     team_server_token: str = ""
     team_server_enabled: bool = False
-    team_server_port: int = 8787
 
     # Dependency detection
     deps_check_enabled: bool = False
@@ -282,8 +292,17 @@ class Config:
     explicit_env_keys: frozenset[str] = field(default_factory=frozenset)
 
 
-def _git_bash_to_windows(path: str) -> str:
-    """Convert Git Bash paths (/c/Repos/...) to Windows paths (C:/Repos/...)."""
+def _git_bash_to_windows(path: str, is_windows: bool | None = None) -> str:
+    """Convert Git Bash paths (/c/Repos/...) to Windows paths (C:/Repos/...).
+
+    Only applies on Windows: on Linux/macOS ``/w/project`` is a real POSIX
+    path and must be left alone. ``is_windows`` defaults to ``os.name == "nt"``
+    and exists so tests can exercise both platforms.
+    """
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    if not is_windows:
+        return path
     if len(path) >= 3 and path[0] == "/" and path[1].isalpha() and path[2] == "/":
         return f"{path[1].upper()}:{path[2:]}"
     return path
@@ -607,11 +626,32 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
     statuses, transitions = load_adapter_config(adapter_config_path)
 
     team_server_url = env.get("SORTA_TEAM_SERVER_URL", "").strip()
-    try:
-        team_server_port = int(env.get("TEAM_SERVER_PORT", "8787"))
-    except ValueError:
-        team_server_port = 8787
     team_server_enabled = bool(team_server_url)
+
+    # Dependency "done" lanes. The setup wizard always writes the key, often
+    # blank (``DEPS_DONE_STATUSES=``), so fall back on an *empty* value --
+    # not only a missing one -- or every blocked card stays blocked forever.
+    deps_done_statuses = (
+        env.get("DEPS_DONE_STATUSES", "").strip()
+        or env.get("RUNNER_MERGE_TO", "").strip()
+    )
+    if deps_enabled and not deps_done_statuses:
+        from sortafit.utils import log_warn as _log_warn
+        _log_warn(
+            "DEPS_CHECK_ENABLED=true but neither DEPS_DONE_STATUSES nor "
+            "RUNNER_MERGE_TO is set -- every linked card will be treated as "
+            "blocking. Set DEPS_DONE_STATUSES to your Done status ID(s)."
+        )
+
+    # Integer settings: blank -> default, junk -> ConfigError naming the key.
+    poll_interval = _parse_int(env, "POLL_INTERVAL", 3600, minimum=0)
+    legacy_interval = _parse_int(env, "POLL_INTERVAL", 0, minimum=0)
+    poll_interval_active = (
+        _parse_int(env, "POLL_INTERVAL_ACTIVE", 0, minimum=0) or legacy_interval or 300
+    )
+    poll_interval_idle = (
+        _parse_int(env, "POLL_INTERVAL_IDLE", 0, minimum=0) or legacy_interval or 900
+    )
 
     team_config_enabled = env.get("TEAM_CONFIG_ENABLED", "false").lower() == "true"
     cloud_companion_url = env.get("CLOUD_COMPANION_URL", "").strip()
@@ -688,20 +728,20 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         git_release_branch=env.get("GIT_RELEASE_BRANCH", ""),
         setup_cmd=env.get("SETUP_CMD", "").strip(),
         permission_precheck=env.get("PERMISSION_PRECHECK", "true").lower() == "true",
-        poll_interval=int(env.get("POLL_INTERVAL", "3600")),
-        poll_interval_active=int(env.get("POLL_INTERVAL_ACTIVE", "0")) or int(env.get("POLL_INTERVAL", "0")) or 300,
-        poll_interval_idle=int(env.get("POLL_INTERVAL_IDLE", "0")) or int(env.get("POLL_INTERVAL", "0")) or 900,
+        poll_interval=poll_interval,
+        poll_interval_active=poll_interval_active,
+        poll_interval_idle=poll_interval_idle,
         runners_enabled=runners_enabled,
-        max_skip_retries=int(env.get("MAX_SKIP_RETRIES", "3")),
+        max_skip_retries=_parse_int(env, "MAX_SKIP_RETRIES", 3, minimum=0),
         max_concurrent_cards=parsed_concurrency,
-        max_cards_refine=int(env.get("MAX_CARDS_REFINE", "5")),
-        max_cards_architect=int(env.get("MAX_CARDS_ARCHITECT", "5")),
-        max_cards_code=int(env.get("MAX_CARDS_CODE", "2")),
-        max_cards_review=int(env.get("MAX_CARDS_REVIEW", "10")),
-        max_cards_triage=int(env.get("MAX_CARDS_TRIAGE", "5")),
-        max_cards_bounce=int(env.get("MAX_CARDS_BOUNCE", "10")),
-        max_cards_merge=int(env.get("MAX_CARDS_MERGE", "10")),
-        max_cards_documenter=int(env.get("MAX_CARDS_DOCUMENTER", "5")),
+        max_cards_refine=_parse_int(env, "MAX_CARDS_REFINE", 5, minimum=0),
+        max_cards_architect=_parse_int(env, "MAX_CARDS_ARCHITECT", 5, minimum=0),
+        max_cards_code=_parse_int(env, "MAX_CARDS_CODE", 2, minimum=0),
+        max_cards_review=_parse_int(env, "MAX_CARDS_REVIEW", 10, minimum=0),
+        max_cards_triage=_parse_int(env, "MAX_CARDS_TRIAGE", 5, minimum=0),
+        max_cards_bounce=_parse_int(env, "MAX_CARDS_BOUNCE", 10, minimum=0),
+        max_cards_merge=_parse_int(env, "MAX_CARDS_MERGE", 10, minimum=0),
+        max_cards_documenter=_parse_int(env, "MAX_CARDS_DOCUMENTER", 5, minimum=0),
         runner_refine_from=env.get("RUNNER_REFINE_FROM", ""),
         runner_refine_to=env.get("RUNNER_REFINE_TO", ""),
         runner_refine_filter_type=env.get("RUNNER_REFINE_FILTER_TYPE", ""),
@@ -722,8 +762,8 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         runner_triage_agent=env.get("RUNNER_TRIAGE_AGENT", ""),
         runner_bounce_from=env.get("RUNNER_BOUNCE_FROM", ""),
         runner_bounce_to=env.get("RUNNER_BOUNCE_TO", ""),
-        max_bounces=int(env.get("MAX_BOUNCES", "3")),
-        max_conflict_bounces=int(env.get("MAX_CONFLICT_BOUNCES", "3")),
+        max_bounces=_parse_int(env, "MAX_BOUNCES", 3, minimum=0),
+        max_conflict_bounces=_parse_int(env, "MAX_CONFLICT_BOUNCES", 3, minimum=0),
         runner_bounce_escalate=env.get("RUNNER_BOUNCE_ESCALATE", ""),
         runner_bounce_to_architect=env.get("RUNNER_BOUNCE_TO_ARCHITECT", ""),
         runner_merge_from=env.get("RUNNER_MERGE_FROM", ""),
@@ -735,9 +775,9 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         docs_organize_by=env.get("DOCS_ORGANIZE_BY", "feature"),
         runner_documenter_agent=env.get("RUNNER_DOCUMENTER_AGENT", ""),
         runner_release_notes_agent=env.get("RUNNER_RELEASE_NOTES_AGENT", ""),
-        max_diff_files=int(env.get("MAX_DIFF_FILES", "0")),
-        max_diff_lines=int(env.get("MAX_DIFF_LINES", "0")),
-        review_max_diff_chars=int(env.get("REVIEW_MAX_DIFF_CHARS", "100000")),
+        max_diff_files=_parse_int(env, "MAX_DIFF_FILES", 0, minimum=0),
+        max_diff_lines=_parse_int(env, "MAX_DIFF_LINES", 0, minimum=0),
+        review_max_diff_chars=_parse_int(env, "REVIEW_MAX_DIFF_CHARS", 100000, minimum=1),
         git_protected_paths=[p.strip() for p in env.get("GIT_PROTECTED_PATHS", "").split(",") if p.strip()],
         dashboard_enabled=env.get("DASHBOARD_ENABLED", "true").lower() == "true",
         prompt_versioning=env.get("PROMPT_VERSIONING", "true").lower() == "true",
@@ -760,7 +800,9 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         queue_bounce_penalty=queue_bounce_penalty,
         queue_verbose_logging=queue_verbose_logging,
         claude_agent=env.get("CLAUDE_AGENT", ""),
+        claude_timeout_minutes=_parse_int(env, "CLAUDE_TIMEOUT_MINUTES", 60, minimum=0),
         anthropic_api_key=env.get("ANTHROPIC_API_KEY", "").strip(),
+        anthropic_validation_model=env.get("ANTHROPIC_VALIDATION_MODEL", "").strip(),
         byok_usage_tracking_enabled=byok_usage_tracking,
         byok_budget_usd_monthly=byok_budget_usd_monthly,
         byok_budget_alert_pct=byok_budget_alert_pct,
@@ -774,10 +816,9 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         team_server_url=team_server_url,
         team_server_token=env.get("SORTA_TEAM_SERVER_TOKEN", "").strip(),
         team_server_enabled=team_server_enabled,
-        team_server_port=team_server_port,
         deps_check_enabled=deps_enabled,
         deps_chain_enabled=deps_chain_enabled,
-        deps_done_statuses=env.get("DEPS_DONE_STATUSES", env.get("RUNNER_MERGE_TO", "")),
+        deps_done_statuses=deps_done_statuses,
         deps_comment_mode=env.get("DEPS_COMMENT_MODE", "first"),
         deps_check_parents=deps_parents,
         dry_run=dry_run,

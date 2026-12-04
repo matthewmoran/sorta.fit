@@ -43,7 +43,7 @@ node -e "
 
 ### Correlation with Cycle IDs
 
-Every polling cycle generates a unique `CYCLE_ID` (format: `<pid>-<unix_timestamp>`) that is included in all events emitted during that cycle. Use this to trace the complete history of a single automation run:
+Every polling cycle generates a unique cycle id (format: `<pid>-<unix_timestamp>`, stored on `config.current_cycle_id` while the cycle runs) that is included in all events emitted during that cycle -- cycle, runner, card, PR and Claude events alike. Use this to trace the complete history of a single automation run:
 
 ```bash
 # Find all events from a specific cycle
@@ -60,10 +60,12 @@ node -e "
 
 ### `log_event`
 
-Appends a single JSON event to the JSONL log file.
+Appends a single JSON event to the JSONL log file (`sortafit/events.py`).
 
-```bash
-log_event <event_type> [key=value ...]
+```python
+from sortafit.events import log_event
+
+log_event("card_processed", config, runner_name="refine", card_key="SF-42", outcome="success")
 ```
 
 **Parameters:**
@@ -71,25 +73,20 @@ log_event <event_type> [key=value ...]
 | Parameter | Description |
 |-----------|-------------|
 | `event_type` | Required. The event name (e.g., `runner_started`, `card_processed`) |
-| `key=value` | Optional. One or more data fields included in the event's `data` object |
+| `config` | Required. The loaded `Config` (supplies `sorta_root`, `event_logging`, `machine_id`, `dry_run`, `current_cycle_id`) |
+| `runner_name` | Optional. Included as the `runner` field (default: `unknown`) |
+| `cycle_id` | Optional. Included as `cycle_id`. When omitted it defaults to `config.current_cycle_id`, which the polling loop sets for the duration of each cycle and clears afterwards -- so every runner, card and Claude event emitted during a cycle carries that cycle's id without passing it explicitly. An explicit value always wins |
+| `**data` | Optional. Keyword fields included (as strings) in the event's `data` object |
 
 **Behavior:**
 
-- Creates `$SORTA_ROOT/.sorta/` if it does not exist
-- Generates JSON using `node -e` with `JSON.stringify` for safe escaping
-- Appends atomically via a single `>>` write
+- Creates `<sorta_root>/.sorta/` if it does not exist
+- Serializes with `json.dumps` and appends one line under a process-wide lock, so concurrent parallel-card workers never interleave lines
 - Returns immediately when `EVENT_LOGGING` is not `on`
-- Non-blocking and failure-tolerant -- wrapped in `{ ... } || true` so a write failure never aborts a runner under `set -e`
-- Produces no stdout or stderr output, so it is safe to use inside functions whose return value is captured with `$()`
-
-**Environment variables read:**
-
-| Variable | Description |
-|----------|-------------|
-| `EVENT_LOGGING` | Must be `on` for events to be written (default: `on`) |
-| `RUNNER_NAME` | Included as the `runner` field (default: `unknown`) |
-| `CYCLE_ID` | Included as `cycle_id` when set (exported by `core/loop.sh`) |
-| `SORTA_ROOT` | Base directory for the `.sorta/` event log directory |
+- Adds `"dry_run": "true"` to `data` when `DRY_RUN` is active
+- Forwards the same entry to the [team server](team-dashboard.md) uploader when one is configured
+- Non-blocking and failure-tolerant -- a write failure never aborts a runner
+- Produces no stdout or stderr output
 
 ### Event Schema
 
@@ -116,7 +113,7 @@ Every event contains these fields:
 | `event` | string | Yes | Event type identifier |
 | `runner` | string | Yes | Runner name or `"loop"` for cycle events |
 | `machine_id` | string | Yes | Anonymous machine identifier for the installation (32-char hex from `sortafit/machine_id.py`, stored in `~/.sorta/machine-id`; may be empty if config was constructed without `load_config()`) |
-| `cycle_id` | string | When in a cycle | Correlates events within a single polling cycle |
+| `cycle_id` | string | When in a cycle | Correlates events within a single polling cycle (`<pid>-<unix_timestamp>`); present on every event emitted while a cycle is running |
 | `data` | object | When key-value pairs provided | Event-specific fields |
 
 ## Event Types
@@ -137,7 +134,7 @@ Emitted once by the main loop on each startup (outside `--validate` mode):
 | Event | Data fields | Description |
 |-------|-------------|-------------|
 | `auth_mode_selected` | `auth_mode` | Which Claude auth mode this run uses: `api_key` when [BYOK](byok-api-key.md) is configured in `.env`, otherwise `subscription` |
-| `byok_enabled` | -- | Emitted after the configured `ANTHROPIC_API_KEY` passes startup validation |
+| `byok_enabled` | -- | Emitted when the configured `ANTHROPIC_API_KEY` is used: after it passes the startup check, or when the check was inconclusive (network error, 429, 5xx/529) and the runner continued with a warning |
 
 ### Runner Lifecycle Events
 

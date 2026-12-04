@@ -1,10 +1,22 @@
-"""Sorta.Fit dependency chain detection — port of core/deps.sh"""
+"""Sorta.Fit dependency chain detection — port of core/deps.sh
+
+Decides whether a card is blocked by unresolved board links (blocks,
+parent, ``depends-on`` labels) and resolves dependency branches for
+branch chaining.
+"""
 import json
 import subprocess
 
 from sortafit.config import Config
 from sortafit.events import log_event
 from sortafit.utils import find_gh, log_warn
+
+
+def _warn_links_unavailable(issue_key: str, exc: Exception, consequence: str) -> None:
+    """Report a failed ``get_card_links`` call instead of failing open silently."""
+    log_warn(
+        f"Could not read dependency links for {issue_key}: {exc}. {consequence}"
+    )
 
 
 def parse_done_statuses(config: Config) -> list[str]:
@@ -21,6 +33,22 @@ def is_status_done(status_id: str, config: Config) -> bool:
     if not done:
         return False
     return status_id in done
+
+
+def _is_cross_project(linked_key: str, config: Config) -> bool:
+    """Return True when *linked_key* belongs to a different project.
+
+    Jira and Linear keys carry their project/team key as the prefix
+    (``PROJ-12``). GitHub Issues keys are always ``GH-<n>`` while
+    ``BOARD_PROJECT_KEY`` is ``owner/repo``, and the adapter only resolves
+    links inside the configured repo, so ``GH-`` keys are same-project.
+    """
+    if not linked_key or not config.board_project_key or "-" not in linked_key:
+        return False
+    prefix = linked_key.split("-")[0]
+    if config.board_adapter == "github-issues" and prefix == "GH":
+        return False
+    return prefix != config.board_project_key
 
 
 def _iter_blocking_deps(
@@ -52,15 +80,13 @@ def _iter_blocking_deps(
         if link_type == "label":
             continue
 
-        if linked_key and config.board_project_key:
-            dep_project = linked_key.split("-")[0] if "-" in linked_key else ""
-            if dep_project and dep_project != config.board_project_key:
-                if issue_key:
-                    log_warn(
-                        f"Cross-project dependency: {issue_key} depends on "
-                        f"{linked_key} (different project). Treating as unblocked."
-                    )
-                continue
+        if _is_cross_project(linked_key, config):
+            if issue_key:
+                log_warn(
+                    f"Cross-project dependency: {issue_key} depends on "
+                    f"{linked_key} (different project). Treating as unblocked."
+                )
+            continue
 
         if linked_status_id and is_status_done(linked_status_id, config):
             continue
@@ -82,7 +108,8 @@ def build_dependency_graph(keys: list[str], adapter, config: Config) -> list[str
         visited.append(key)
         try:
             links = adapter.get_card_links(key)
-        except Exception:
+        except Exception as exc:
+            _warn_links_unavailable(key, exc, "Leaving it out of the dependency graph.")
             continue
         if not links:
             continue
@@ -103,7 +130,11 @@ def is_card_blocked(issue_key: str, adapter, config: Config) -> tuple[bool, str]
     """
     try:
         links = adapter.get_card_links(issue_key)
-    except Exception:
+    except Exception as exc:
+        _warn_links_unavailable(
+            issue_key, exc,
+            "Treating it as unblocked for this cycle (blockers cannot be checked).",
+        )
         return False, ""
 
     links = links.rstrip()
@@ -125,11 +156,9 @@ def is_card_blocked(issue_key: str, adapter, config: Config) -> tuple[bool, str]
             continue
         linked_key = parts[2]
 
-        if linked_key and config.board_project_key:
-            dep_project = linked_key.split("-")[0] if "-" in linked_key else ""
-            if dep_project and dep_project != config.board_project_key:
-                log_warn(f"Cross-project dependency: {issue_key} depends on {linked_key} (different project). Treating as unblocked.")
-                continue
+        if _is_cross_project(linked_key, config):
+            log_warn(f"Cross-project dependency: {issue_key} depends on {linked_key} (different project). Treating as unblocked.")
+            continue
             try:
                 label_status = adapter.get_card_status(linked_key)
             except Exception:
@@ -163,7 +192,10 @@ def has_label_blockers(issue_key: str, adapter, config: Config) -> bool:
     """
     try:
         links = adapter.get_card_links(issue_key)
-    except Exception:
+    except Exception as exc:
+        _warn_links_unavailable(
+            issue_key, exc, "Assuming no label blockers for this cycle.",
+        )
         return False
 
     links = links.rstrip()
@@ -182,10 +214,8 @@ def has_label_blockers(issue_key: str, adapter, config: Config) -> bool:
         linked_key = parts[2]
         linked_status_id = parts[4]
 
-        if linked_key and config.board_project_key:
-            dep_project = linked_key.split("-")[0] if "-" in linked_key else ""
-            if dep_project and dep_project != config.board_project_key:
-                continue
+        if _is_cross_project(linked_key, config):
+            continue
 
         if linked_status_id and is_status_done(linked_status_id, config):
             continue
@@ -236,7 +266,10 @@ def resolve_dependency_branch(
 
     try:
         links = adapter.get_card_links(issue_key)
-    except Exception:
+    except Exception as exc:
+        _warn_links_unavailable(
+            issue_key, exc, "Not chaining; branching from the base branch.",
+        )
         return None
 
     links = links.rstrip()

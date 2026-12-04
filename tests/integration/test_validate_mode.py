@@ -97,7 +97,7 @@ class TestValidateModeAuthMode:
         config.anthropic_api_key = "sk-ant-test-do-not-use"
         (tmp_path / "adapters" / "jira.config.sh").write_text("")
         mocker.patch(
-            "sortafit.loop.validate_anthropic_key", return_value=(True, "ok")
+            "sortafit.loop.check_anthropic_key", return_value=("valid", "ok")
         )
         with pytest.raises(SystemExit) as exc_info:
             validate_runners(config)
@@ -111,9 +111,24 @@ class TestValidateModeAuthMode:
         config.anthropic_api_key = "sk-ant-bad-do-not-use"
         (tmp_path / "adapters" / "jira.config.sh").write_text("")
         mocker.patch(
-            "sortafit.loop.validate_anthropic_key",
-            return_value=(False, "Invalid API key (HTTP 401)"),
+            "sortafit.loop.check_anthropic_key",
+            return_value=("invalid", "Invalid API key (HTTP 401)"),
         )
         with pytest.raises(SystemExit) as exc_info:
             validate_runners(config)
         assert exc_info.value.code == 1
+
+    def test_byok_unverified_warns_but_passes(self, tmp_path, mocker, capsys):
+        config = _make_config(tmp_path)
+        config.anthropic_api_key = "sk-ant-test-do-not-use"
+        config.anthropic_validation_model = "claude-from-dotenv"
+        (tmp_path / "adapters" / "jira.config.sh").write_text("")
+        mock_check = mocker.patch(
+            "sortafit.loop.check_anthropic_key",
+            return_value=("unverified", "Anthropic API overloaded (HTTP 529)"),
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            validate_runners(config)
+        assert exc_info.value.code == 0
+        assert "HTTP 529" in capsys.readouterr().err
+        assert mock_check.call_args[1]["model"] == "claude-from-dotenv"

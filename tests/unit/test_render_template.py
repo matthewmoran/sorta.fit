@@ -54,3 +54,27 @@ class TestRenderTemplate:
         tmpl = tmp_path / "tmpl.md"
         tmpl.write_text("{{X}} and {{X}} again")
         assert render_template(tmpl, X="foo") == "foo and foo again"
+
+    def test_placeholders_inside_values_are_not_resubstituted(self, tmp_path):
+        """Card text mentioning ``{{BRANCH_NAME}}`` must reach Claude verbatim."""
+        tmpl = tmp_path / "tmpl.md"
+        tmpl.write_text("Desc: {{CARD_DESCRIPTION}}\nBranch: {{BRANCH_NAME}}")
+        result = render_template(
+            tmpl,
+            CARD_DESCRIPTION="Use {{BRANCH_NAME}} in the docs template",
+            BRANCH_NAME="claude/SF-1-thing",
+        )
+        assert result == (
+            "Desc: Use {{BRANCH_NAME}} in the docs template\n"
+            "Branch: claude/SF-1-thing"
+        )
+
+    def test_substitution_is_independent_of_kwarg_order(self, tmp_path):
+        tmpl = tmp_path / "tmpl.md"
+        tmpl.write_text("{{A}}|{{B}}")
+        assert render_template(tmpl, B="b", A="{{B}}") == "{{B}}|b"
+
+    def test_value_with_backslashes_and_regex_escapes(self, tmp_path):
+        tmpl = tmp_path / "tmpl.md"
+        tmpl.write_text("Path: {{P}}")
+        assert render_template(tmpl, P=r"C:\new\path \1 \g<0>") == r"Path: C:\new\path \1 \g<0>"

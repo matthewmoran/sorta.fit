@@ -1,4 +1,9 @@
-"""Sorta.Fit event logger — port of log_event() from core/utils.sh"""
+"""Sorta.Fit event logger — port of log_event() from core/utils.sh
+
+Appends structured JSON events to ``.sorta/events.jsonl`` (and forwards them
+to the optional team server) plus human-readable ``.sorta/failures.log``
+records.
+"""
 import json
 import threading
 from datetime import datetime, timezone
@@ -24,6 +29,11 @@ def log_event(
 ) -> None:
     """Append a structured JSON event to .sorta/events.jsonl.
 
+    ``cycle_id`` defaults to ``config.current_cycle_id`` (set by the polling
+    loop for the duration of each cycle), so runner and card events are
+    correlated with their cycle without threading the id through every
+    call; an explicitly passed ``cycle_id`` always wins.
+
     Non-blocking, failure-tolerant (matches bash behavior). Safe for use
     from concurrent threads -- writes are serialized via ``_LOG_LOCK`` so
     JSONL stays valid. When the team server uploader is configured the
@@ -33,6 +43,11 @@ def log_event(
     try:
         if config.event_logging != "on":
             return
+
+        if not cycle_id:
+            current = getattr(config, "current_cycle_id", "")
+            if isinstance(current, str):
+                cycle_id = current
 
         entry: dict = {
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),

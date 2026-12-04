@@ -1,5 +1,8 @@
-"""Sorta.Fit GitHub App authentication — port of core/gh-auth.sh + core/gh-token.js"""
-import os
+"""Sorta.Fit GitHub App authentication — port of core/gh-auth.sh + core/gh-token.js
+
+Mints a short-lived GitHub App installation token (JWT -> access token) once
+per polling cycle so the review runner can act as the bot identity.
+"""
 import time
 from pathlib import Path
 
@@ -8,6 +11,10 @@ import requests
 
 from sortafit.config import Config
 from sortafit.utils import log_error, log_info
+
+# The token exchange runs every cycle while the automation lock is held;
+# a hung connection must never stall the loop.
+GITHUB_API_TIMEOUT_SECONDS = 30
 
 
 def generate_github_app_token(app_id: str, installation_id: str, private_key_path: str) -> str:
@@ -37,6 +44,7 @@ def generate_github_app_token(app_id: str, installation_id: str, private_key_pat
             "User-Agent": "sorta-fit-bot",
             "X-GitHub-Api-Version": "2022-11-28",
         },
+        timeout=GITHUB_API_TIMEOUT_SECONDS,
     )
     if resp.status_code != 201:
         raise RuntimeError(f"GitHub API error (HTTP {resp.status_code}): {resp.text}")
@@ -51,11 +59,26 @@ def generate_github_app_token(app_id: str, installation_id: str, private_key_pat
 def refresh_gh_token(config: Config) -> bool:
     """Refresh the GitHub App installation token. Port of refresh_gh_token().
 
-    Sets GH_TOKEN env var so gh CLI and git push use the bot identity.
-    Returns True on success, False on failure. No-op if not configured.
+    Stores the token on ``config.gh_app_token`` for the review runner.
+    Returns True on success, False on failure. No-op (True) when none of
+    GH_APP_ID / GH_APP_INSTALLATION_ID / GH_APP_PRIVATE_KEY_PATH is set;
+    a partial configuration is reported as an error and returns False.
     """
-    if not config.gh_app_id or not config.gh_app_installation_id or not config.gh_app_private_key_path:
+    settings = {
+        "GH_APP_ID": config.gh_app_id,
+        "GH_APP_INSTALLATION_ID": config.gh_app_installation_id,
+        "GH_APP_PRIVATE_KEY_PATH": config.gh_app_private_key_path,
+    }
+    missing = [name for name, value in settings.items() if not (value or "").strip()]
+    if len(missing) == len(settings):
         return True  # Not configured — graceful no-op
+    if missing:
+        log_error(
+            "GitHub App auth is partially configured: missing "
+            f"{', '.join(missing)}. Set all of GH_APP_ID, GH_APP_INSTALLATION_ID "
+            "and GH_APP_PRIVATE_KEY_PATH, or none of them."
+        )
+        return False
 
     try:
         token = generate_github_app_token(

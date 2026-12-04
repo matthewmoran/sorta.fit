@@ -100,6 +100,28 @@ class TestLogEvent:
         event = json.loads(line)
         assert event["cycle_id"] == "12345-1680000000"
 
+    def test_cycle_id_defaults_to_current_cycle(self, tmp_path):
+        """Runner/card events carry the active cycle so dashboards can group them."""
+        config = _make_config(tmp_path)
+        config.current_cycle_id = "4242-1780000000"
+        log_event("card_processed", config, runner_name="refine", card_key="SF-1")
+        event = json.loads((tmp_path / ".sorta" / "events.jsonl").read_text().strip())
+        assert event["cycle_id"] == "4242-1780000000"
+
+    def test_explicit_cycle_id_wins_over_current_cycle(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.current_cycle_id = "current-1"
+        log_event("cycle_completed", config, runner_name="loop", cycle_id="explicit-2")
+        event = json.loads((tmp_path / ".sorta" / "events.jsonl").read_text().strip())
+        assert event["cycle_id"] == "explicit-2"
+
+    def test_no_cycle_id_outside_a_cycle(self, tmp_path):
+        config = _make_config(tmp_path)
+        assert config.current_cycle_id == ""
+        log_event("auth_mode_selected", config, runner_name="loop")
+        event = json.loads((tmp_path / ".sorta" / "events.jsonl").read_text().strip())
+        assert "cycle_id" not in event
+
     def test_includes_failure_category_field(self, tmp_path):
         config = _make_config(tmp_path)
         log_event(

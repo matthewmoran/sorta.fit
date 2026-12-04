@@ -76,8 +76,9 @@ def _patch_loop_dependencies(mocker):
     mocker.patch("sortafit.loop.is_rate_limited", return_value=False)
     mock_runner = MagicMock()
     mock_runner.run.return_value = 0
-    mocker.patch("sortafit.loop.create_runner", return_value=mock_runner)
+    mock_create_runner = mocker.patch("sortafit.loop.create_runner", return_value=mock_runner)
     mocker.patch("time.sleep", side_effect=KeyboardInterrupt)
+    return mock_create_runner, mock_runner
 
 
 class TestBannerAuthMode:
@@ -134,7 +135,7 @@ class TestRunLoopByok:
         config = _byok_config(tmp_path, key="sk-ant-test-do-not-use")
         mock_log_event = mocker.patch("sortafit.loop.log_event")
         _patch_loop_dependencies(mocker)
-        mocker.patch("sortafit.loop.validate_anthropic_key", return_value=(True, "ok"))
+        mocker.patch("sortafit.loop.check_anthropic_key", return_value=("valid", "ok"))
 
         try:
             run_loop(config)
@@ -156,12 +157,39 @@ class TestRunLoopByok:
         config = _byok_config(tmp_path, key="sk-ant-bad-do-not-use")
         mocker.patch("sortafit.loop.log_event")
         mocker.patch("sortafit.loop.print_banner")
-        mocker.patch("sortafit.loop.validate_anthropic_key",
-                     return_value=(False, "Invalid API key (HTTP 401)"))
+        mocker.patch("sortafit.loop.check_anthropic_key",
+                     return_value=("invalid", "Invalid API key (HTTP 401)"))
 
         with pytest.raises(SystemExit) as exc_info:
             run_loop(config)
         assert exc_info.value.code == 1
+
+    @pytest.mark.parametrize("message", [
+        "Anthropic API overloaded (HTTP 529)",
+        "Anthropic API rate limited the check (HTTP 429)",
+        "Could not reach Anthropic API: connection error",
+    ])
+    def test_byok_unverified_key_warns_and_continues(self, tmp_path, mocker, capsys, message):
+        """A transient error during the startup check must not kill the runner."""
+        from sortafit.loop import run_loop
+
+        config = _byok_config(tmp_path, key="sk-ant-test-do-not-use")
+        mock_log_event = mocker.patch("sortafit.loop.log_event")
+        mock_create_runner, _ = _patch_loop_dependencies(mocker)
+        mocker.patch("sortafit.loop.check_anthropic_key", return_value=("unverified", message))
+
+        try:
+            run_loop(config)
+        except KeyboardInterrupt:
+            pass
+
+        err = capsys.readouterr().err
+        assert message in err
+        assert "sk-ant-test-do-not-use" not in err
+        # The cycle still ran.
+        assert mock_create_runner.call_count >= 1
+        events = [c[0][0] for c in mock_log_event.call_args_list]
+        assert "byok_enabled" in events
 
     def test_byok_no_validation_when_key_absent(self, tmp_path, mocker):
         from sortafit.loop import run_loop
@@ -169,7 +197,7 @@ class TestRunLoopByok:
         config = _byok_config(tmp_path, key="")
         mocker.patch("sortafit.loop.log_event")
         _patch_loop_dependencies(mocker)
-        mock_validate = mocker.patch("sortafit.loop.validate_anthropic_key")
+        mock_validate = mocker.patch("sortafit.loop.check_anthropic_key")
 
         try:
             run_loop(config)
@@ -186,7 +214,7 @@ class TestRunLoopByok:
         mocker.patch("sortafit.loop.log_event")
         _patch_loop_dependencies(mocker)
         mock_validate = mocker.patch(
-            "sortafit.loop.validate_anthropic_key", return_value=(True, "ok"),
+            "sortafit.loop.check_anthropic_key", return_value=("valid", "ok"),
         )
 
         try:
@@ -194,8 +222,28 @@ class TestRunLoopByok:
         except KeyboardInterrupt:
             pass
 
-        mock_validate.assert_called_once_with("sk-ant-test-do-not-use")
+        mock_validate.assert_called_once()
+        assert mock_validate.call_args[0][0] == "sk-ant-test-do-not-use"
         assert config.anthropic_api_key == "sk-ant-test-do-not-use"
+
+    def test_validation_model_from_config_is_passed(self, tmp_path, mocker):
+        """ANTHROPIC_VALIDATION_MODEL lives in .env, which never reaches os.environ."""
+        from sortafit.loop import run_loop
+
+        config = _byok_config(tmp_path, key="sk-ant-test-do-not-use")
+        config.anthropic_validation_model = "claude-from-dotenv"
+        mocker.patch("sortafit.loop.log_event")
+        _patch_loop_dependencies(mocker)
+        mock_check = mocker.patch(
+            "sortafit.loop.check_anthropic_key", return_value=("valid", "ok"),
+        )
+
+        try:
+            run_loop(config)
+        except KeyboardInterrupt:
+            pass
+
+        assert mock_check.call_args[1]["model"] == "claude-from-dotenv"
 
 
 class TestPrintBanner:
@@ -350,9 +398,10 @@ class TestSleepUntilReset:
         assert not (tmp_path / ".rate-limited").exists()
 
     def test_no_reset_file_falls_back_to_poll_interval(self, tmp_path, monkeypatch, capsys):
-        """When no `.rate-limited` file exists, the function logs a fallback
-        message and returns without sleeping."""
+        """When rate-limited without a parsed reset time, actually wait the
+        idle interval instead of racing straight into the next cycle."""
         cfg = self._config(tmp_path)
+        cfg.poll_interval_idle = 900
 
         sleeps: list[int] = []
         monkeypatch.setattr("sortafit.loop.time.sleep", lambda s: sleeps.append(s))
@@ -361,7 +410,19 @@ class TestSleepUntilReset:
 
         captured = capsys.readouterr()
         assert "No reset time available" in captured.out
-        assert sleeps == []
+        assert "15 minutes" in captured.out
+        assert sleeps == [900]
+
+    def test_no_reset_file_fallback_never_zero(self, tmp_path, monkeypatch):
+        cfg = self._config(tmp_path)
+        cfg.poll_interval_idle = 0
+
+        sleeps: list[int] = []
+        monkeypatch.setattr("sortafit.loop.time.sleep", lambda s: sleeps.append(s))
+
+        _sleep_until_reset(cfg)
+
+        assert len(sleeps) == 1 and sleeps[0] > 0
 
 
 class TestRunCycleTeamConfigSync:
@@ -402,8 +463,9 @@ class TestRunCycleTeamConfigSync:
         from sortafit.loop import run_loop
 
         config = self._config(tmp_path, enabled=True)
-        mocker.patch("sortafit.loop.log_event")
-        _patch_loop_dependencies(mocker)
+        config.runners_enabled = ["refine"]
+        mock_log_event = mocker.patch("sortafit.loop.log_event")
+        mock_create_runner, mock_runner = _patch_loop_dependencies(mocker)
         mocker.patch(
             "sortafit.loop.sync_team_config",
             side_effect=RuntimeError("boom"),
@@ -416,5 +478,49 @@ class TestRunCycleTeamConfigSync:
 
         err = capsys.readouterr().err
         assert "Team config sync raised" in err
-        # The cycle still ran — runners were created.
-        from sortafit.loop import create_runner  # noqa: F401  (smoke import)
+        # The cycle still ran: the runner was created and run, and the
+        # cycle completed normally.
+        mock_create_runner.assert_called_once()
+        assert mock_create_runner.call_args[0][0] == "refine"
+        mock_runner.run.assert_called_once()
+        events = [c[0][0] for c in mock_log_event.call_args_list]
+        assert "cycle_started" in events
+        assert "cycle_completed" in events
+
+
+class TestRunLoopRateLimitFallback:
+    def test_rate_limited_cycle_without_reset_file_sleeps(self, tmp_path, mocker):
+        """ClaudeRateLimited with no .rate-limited epoch must not spin."""
+        from sortafit.loop import run_loop
+        from sortafit.runners.base import ClaudeRateLimited
+
+        config = _byok_config(tmp_path, key="")
+        config.poll_interval_idle = 600
+        mocker.patch("sortafit.loop.log_event")
+        mock_create_runner, mock_runner = _patch_loop_dependencies(mocker)
+        runs = {"n": 0}
+
+        def _run():
+            runs["n"] += 1
+            if runs["n"] > 1:
+                # A second cycle without any sleep in between is the bug:
+                # stop the loop instead of spinning forever.
+                raise KeyboardInterrupt
+            raise ClaudeRateLimited()
+
+        mock_runner.run.side_effect = _run
+        sleeps: list = []
+
+        def _sleep(seconds):
+            sleeps.append(seconds)
+            raise KeyboardInterrupt
+
+        mocker.patch("time.sleep", side_effect=_sleep)
+
+        try:
+            run_loop(config)
+        except KeyboardInterrupt:
+            pass
+
+        assert sleeps == [600]
+        assert mock_create_runner.call_count == 1
