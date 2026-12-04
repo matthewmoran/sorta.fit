@@ -1,10 +1,17 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="no-js">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sorta — AI-powered sprint automation</title>
-<meta name="description" content="Sorta.Fit connects your issue board to Claude Code. It refines cards, implements features, opens PRs, and reviews code — so you can focus on what matters.">
+<title>Sorta.Fit · AI-powered sprint automation</title>
+<meta name="description" content="Sorta.Fit connects your issue board to Claude Code. It writes specs, implements cards, opens pull requests, and reviews them. Free and open source.">
+<meta name="theme-color" content="#0a0a0b">
+<meta property="og:title" content="Sorta.Fit · AI-powered sprint automation">
+<meta property="og:description" content="Connect your issue board to Claude Code. Free and open source, with every feature included.">
+<meta property="og:url" content="https://sorta.fit/">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230a0a0b'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' dominant-baseline='middle' font-family='Arial,sans-serif' font-weight='800' font-size='38' fill='%23e4e4e7'%3Es%3Ctspan fill='%23a78bfa'%3E.%3C/tspan%3E%3C/text%3E%3C/svg%3E">
+<script>document.documentElement.classList.remove("no-js");</script>
 <style>
 *, *::before, *::after {
   box-sizing: border-box;
@@ -15,12 +22,23 @@
 :root {
   --bg: #0a0a0b;
   --surface: #141416;
+  --surface-2: #18181b;
   --border: #2a2a2e;
+  --border-soft: rgba(255, 255, 255, 0.08);
   --text: #e4e4e7;
-  --text-muted: #71717a;
+  --text-muted: #8b8b94;
   --accent: #a78bfa;
+  --accent-2: #c4b5fd;
+  --accent-strong: #7c3aed;
   --accent-glow: rgba(167, 139, 250, 0.15);
   --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --mono: "SF Mono", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+  --radius: 16px;
+}
+
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: 80px;
 }
 
 body {
@@ -29,6 +47,85 @@ body {
   color: var(--text);
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+::selection {
+  background: rgba(167, 139, 250, 0.35);
+}
+
+a {
+  color: inherit;
+}
+
+/* ---- Shared ---- */
+
+.section {
+  padding: 112px 24px;
+  position: relative;
+}
+
+.section-head {
+  text-align: center;
+  max-width: 640px;
+  margin: 0 auto 56px;
+}
+
+.section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  border-radius: 999px;
+  background: var(--accent-glow);
+  color: var(--accent-2);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  margin-bottom: 20px;
+}
+
+.section-title {
+  font-size: clamp(30px, 4.2vw, 44px);
+  font-weight: 750;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  margin-bottom: 16px;
+  background: linear-gradient(180deg, #ffffff 30%, #a1a1aa);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.section-desc {
+  color: var(--text-muted);
+  font-size: 17px;
+  line-height: 1.7;
+}
+
+.section-desc code,
+.card code,
+.start-box code.inline {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+[data-reveal] {
+  opacity: 0;
+  transform: translateY(16px);
+  transition: opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1), transform 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-reveal].visible,
+.no-js [data-reveal] {
+  opacity: 1;
+  transform: none;
 }
 
 /* ---- Nav ---- */
@@ -39,21 +136,27 @@ nav {
   left: 0;
   right: 0;
   z-index: 100;
-  padding: 16px 24px;
+  background: rgba(10, 10, 11, 0.7);
+  backdrop-filter: saturate(160%) blur(14px);
+  -webkit-backdrop-filter: saturate(160%) blur(14px);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.nav-inner {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 14px 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  background: rgba(10, 10, 11, 0.85);
-  backdrop-filter: blur(12px);
-  border-bottom: 1px solid var(--border);
 }
 
 .nav-logo {
-  font-size: 22px;
-  font-weight: 700;
+  font-size: 21px;
+  font-weight: 750;
   color: var(--text);
   text-decoration: none;
-  letter-spacing: -0.5px;
+  letter-spacing: -0.03em;
 }
 
 .nav-logo span {
@@ -63,10 +166,10 @@ nav {
 .nav-links {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 26px;
 }
 
-.nav-links a {
+.nav-links a:not(.btn) {
   color: var(--text-muted);
   text-decoration: none;
   font-size: 14px;
@@ -74,71 +177,142 @@ nav {
   transition: color 0.2s;
 }
 
-.nav-links a:hover {
+.nav-links a:not(.btn):hover {
   color: var(--text);
 }
 
-.gh-btn {
+/* ---- Buttons ---- */
+
+.btn {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text);
-  text-decoration: none;
-  font-size: 13px;
+  justify-content: center;
+  gap: 9px;
+  padding: 12px 22px;
+  border-radius: 10px;
+  font-size: 15px;
   font-weight: 600;
-  transition: border-color 0.2s, background 0.2s;
+  text-decoration: none;
+  transition: transform 0.2s, box-shadow 0.2s, background 0.2s, border-color 0.2s;
+  white-space: nowrap;
 }
 
-.gh-btn:hover {
-  border-color: var(--accent);
+.btn svg {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+
+.btn-primary {
+  color: #fff;
+  background: linear-gradient(135deg, #8b5cf6, var(--accent-strong));
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset, 0 8px 24px rgba(124, 58, 237, 0.3);
+}
+
+.btn-primary:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset, 0 12px 32px rgba(124, 58, 237, 0.45);
+}
+
+.btn-ghost {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-soft);
+}
+
+.btn-ghost:hover {
+  border-color: rgba(167, 139, 250, 0.5);
   background: var(--accent-glow);
 }
 
-.gh-btn svg {
-  width: 18px;
-  height: 18px;
-  fill: var(--text);
+.btn-ghost svg {
+  fill: currentColor;
+}
+
+.btn-sm {
+  padding: 7px 14px;
+  font-size: 13px;
+  border-radius: 8px;
 }
 
 /* ---- Hero ---- */
 
 .hero {
+  position: relative;
   min-height: 100vh;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 120px 24px 80px;
+  padding: 140px 24px 96px;
+  isolation: isolate;
 }
 
-.hero-tagline {
-  font-size: clamp(18px, 2.5vw, 24px);
-  color: var(--accent);
+.hero::before {
+  /* violet glow */
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  background:
+    radial-gradient(ellipse 55% 45% at 50% 18%, rgba(139, 92, 246, 0.28), transparent 70%),
+    radial-gradient(ellipse 35% 30% at 78% 60%, rgba(167, 139, 250, 0.08), transparent 70%);
+}
+
+.hero::after {
+  /* faint grid that fades out toward the edges */
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  background-size: 56px 56px;
+  -webkit-mask-image: radial-gradient(ellipse 70% 60% at 50% 30%, #000 30%, transparent 75%);
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 30%, #000 30%, transparent 75%);
+}
+
+.hero-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px 6px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-soft);
+  background: rgba(20, 20, 22, 0.7);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-bottom: 32px;
+}
+
+.hero-badge .pill {
+  white-space: nowrap;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent-glow);
+  color: var(--accent-2);
   font-weight: 600;
-  letter-spacing: 2px;
-  text-transform: uppercase;
-  margin-bottom: 24px;
+  font-size: 12px;
 }
 
 .flip-container {
   width: 100%;
-  height: 80px;
+  height: 84px;
   overflow: hidden;
   position: relative;
-  margin-bottom: 32px;
+  margin-bottom: 24px;
+  perspective: 600px;
 }
 
 .flip-text {
-  font-size: clamp(36px, 6vw, 64px);
+  font-size: clamp(38px, 6.4vw, 70px);
   font-weight: 800;
   color: #ffffff;
-  letter-spacing: -1.5px;
-  line-height: 80px;
+  letter-spacing: -0.045em;
+  line-height: 84px;
   white-space: nowrap;
   position: absolute;
   width: 100%;
@@ -147,7 +321,10 @@ nav {
 }
 
 .flip-text .accent {
-  color: var(--accent);
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .flip-enter {
@@ -159,93 +336,101 @@ nav {
 }
 
 @keyframes flipIn {
-  from {
-    transform: translateY(100%) rotateX(-45deg);
-    opacity: 0;
-  }
-  to {
-    transform: translateY(0) rotateX(0);
-    opacity: 1;
-  }
+  from { transform: translateY(100%) rotateX(-45deg); opacity: 0; }
+  to { transform: translateY(0) rotateX(0); opacity: 1; }
 }
 
 @keyframes flipOut {
-  from {
-    transform: translateY(0) rotateX(0);
-    opacity: 1;
-  }
-  to {
-    transform: translateY(-100%) rotateX(45deg);
-    opacity: 0;
-  }
+  from { transform: translateY(0) rotateX(0); opacity: 1; }
+  to { transform: translateY(-100%) rotateX(45deg); opacity: 0; }
 }
 
 .hero-sub {
-  font-size: clamp(16px, 2.5vw, 20px);
+  font-size: clamp(17px, 2.2vw, 20px);
   color: var(--text-muted);
-  max-width: 560px;
+  max-width: 600px;
   line-height: 1.7;
-  margin-bottom: 48px;
+  margin-bottom: 40px;
 }
 
-.hero-cta {
-  display: inline-flex;
+.hero-actions {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-bottom: 72px;
+}
+
+/* Pipeline strip: the board lanes a card moves through */
+.pipeline {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 14px 32px;
-  background: var(--accent);
-  color: #fff;
-  text-decoration: none;
-  font-size: 16px;
-  font-weight: 600;
-  border-radius: 8px;
-  transition: transform 0.2s, box-shadow 0.2s;
+  justify-content: center;
+  gap: 6px 4px;
+  max-width: 980px;
+  padding: 18px 22px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-soft);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.01));
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
 }
 
-.hero-cta:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 32px rgba(167, 139, 250, 0.3);
-}
-
-/* ---- Flow ---- */
-
-.flow-section {
-  padding: 100px 24px;
-  text-align: center;
-}
-
-.section-label {
+.lane-chip {
+  padding: 7px 13px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
   font-size: 13px;
-  color: var(--accent);
   font-weight: 600;
-  letter-spacing: 2px;
-  text-transform: uppercase;
-  margin-bottom: 16px;
+  color: var(--text);
+  white-space: nowrap;
 }
 
-.section-title {
-  font-size: clamp(28px, 4vw, 40px);
-  font-weight: 700;
-  letter-spacing: -0.5px;
-  margin-bottom: 16px;
+.lane-chip.done {
+  border-color: rgba(167, 139, 250, 0.45);
+  background: var(--accent-glow);
+  color: var(--accent-2);
 }
 
-.section-desc {
+.lane-step {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--accent);
+  line-height: 1.2;
+}
+
+.lane-step::after {
+  content: "";
+  display: block;
+  width: 34px;
+  height: 1px;
+  margin-top: 5px;
+  background: linear-gradient(90deg, rgba(167, 139, 250, 0.15), var(--accent));
+}
+
+.lane-step.human {
   color: var(--text-muted);
-  font-size: 16px;
-  max-width: 520px;
-  margin: 0 auto 56px;
-  line-height: 1.7;
 }
+
+.lane-step.human::after {
+  background: linear-gradient(90deg, rgba(139, 139, 148, 0.15), var(--text-muted));
+}
+
+/* ---- How it works ---- */
 
 .flow-steps {
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  gap: 0;
-  max-width: 900px;
+  max-width: 980px;
   margin: 0 auto;
   flex-wrap: wrap;
+  gap: 8px 0;
 }
 
 .flow-step {
@@ -253,266 +438,427 @@ nav {
   flex-direction: column;
   align-items: center;
   gap: 12px;
-  padding: 24px 20px;
-  opacity: 0;
-  transform: translateY(20px);
-  transition: opacity 0.5s, transform 0.5s;
-}
-
-.flow-step.visible {
-  opacity: 1;
-  transform: translateY(0);
+  padding: 16px 18px;
+  width: 168px;
+  text-align: center;
 }
 
 .flow-icon {
   width: 56px;
   height: 56px;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid var(--border);
+  border-radius: 14px;
+  background:
+    linear-gradient(var(--surface-2), var(--surface-2)) padding-box,
+    linear-gradient(135deg, rgba(167, 139, 250, 0.7), rgba(167, 139, 250, 0.08)) border-box;
+  border: 1px solid transparent;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 24px;
-  color: var(--accent);
+  font-size: 22px;
+  color: var(--accent-2);
   font-weight: 700;
+  box-shadow: 0 10px 30px rgba(124, 58, 237, 0.15);
 }
 
 .flow-label {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 650;
 }
 
 .flow-desc {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-muted);
-  max-width: 120px;
+  line-height: 1.5;
 }
 
 .flow-arrow {
-  color: var(--border);
-  font-size: 24px;
-  padding: 16px 4px 0;
-  opacity: 0;
-  transition: opacity 0.5s;
+  color: #3f3f46;
+  font-size: 22px;
+  padding-top: 30px;
 }
 
-.flow-arrow.visible {
-  opacity: 1;
-}
-
-/* ---- Runners ---- */
-
-.runners-section {
-  padding: 100px 24px;
-}
+/* ---- Card grids ---- */
 
 /* Flex + wrap (not grid) so an incomplete last row sits centered. */
-.runners-grid {
+.card-grid {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 20px;
-  max-width: 900px;
+  gap: 18px;
+  max-width: 1040px;
   margin: 0 auto;
 }
 
-.runners-grid > .runner-card {
-  flex: 0 1 calc((100% - 40px) / 3);
+.card-grid > .card {
+  flex: 0 1 calc((100% - 36px) / 3);
 }
 
-.runner-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 28px;
+.card {
+  position: relative;
+  padding: 26px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-soft);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.012));
+  transition: opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1), transform 0.6s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.25s, box-shadow 0.25s;
+}
+
+.card::before {
+  /* top highlight */
+  content: "";
+  position: absolute;
+  inset: 0 24px auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(167, 139, 250, 0.45), transparent);
   opacity: 0;
-  transform: translateY(20px);
-  transition: opacity 0.5s, transform 0.5s, border-color 0.2s;
+  transition: opacity 0.25s;
 }
 
-.runner-card.visible {
+.card.visible:hover,
+.no-js .card:hover {
+  transform: translateY(-3px);
+  border-color: rgba(167, 139, 250, 0.35);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(167, 139, 250, 0.08);
+}
+
+.card:hover::before {
   opacity: 1;
-  transform: translateY(0);
 }
 
-.runner-card:hover {
-  border-color: var(--accent);
-}
-
-.runner-card h3 {
-  font-size: 18px;
+.card h3 {
+  font-size: 17px;
   font-weight: 700;
-  margin-bottom: 4px;
+  letter-spacing: -0.01em;
+  margin-bottom: 10px;
 }
 
-.runner-card .lane {
-  font-size: 12px;
-  color: var(--accent);
-  font-weight: 600;
-  margin-bottom: 12px;
+.card .lane {
+  display: inline-block;
+  max-width: 100%;
+  margin-bottom: 14px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.25);
+  background: var(--accent-glow);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.runner-card p {
+.card p {
   font-size: 14px;
   color: var(--text-muted);
-  line-height: 1.6;
+  line-height: 1.65;
 }
 
 /* ---- Safety ---- */
-
-.safety-section {
-  padding: 100px 24px;
-  text-align: center;
-}
 
 .safety-grid {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 16px;
-  max-width: 740px;
+  gap: 14px;
+  max-width: 900px;
   margin: 0 auto;
 }
 
 .safety-grid > .safety-item {
-  flex: 0 1 calc((100% - 32px) / 3);
+  flex: 0 1 calc((100% - 28px) / 3);
 }
 
 .safety-item {
+  display: flex;
+  gap: 14px;
   padding: 20px;
+  border-radius: 14px;
+  border: 1px solid var(--border-soft);
+  background: rgba(255, 255, 255, 0.02);
   text-align: left;
-  opacity: 0;
-  transform: translateY(20px);
-  transition: opacity 0.5s, transform 0.5s;
 }
 
-.safety-item.visible {
-  opacity: 1;
-  transform: translateY(0);
+.safety-icon {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-glow);
+  color: var(--accent-2);
+}
+
+.safety-icon svg {
+  width: 15px;
+  height: 15px;
 }
 
 .safety-item h4 {
   font-size: 15px;
-  font-weight: 600;
-  margin-bottom: 6px;
+  font-weight: 650;
+  margin-bottom: 4px;
 }
 
 .safety-item p {
-  font-size: 13px;
+  font-size: 13.5px;
   color: var(--text-muted);
   line-height: 1.6;
 }
 
-/* ---- Quick Start ---- */
-
-.start-section {
-  padding: 100px 24px 120px;
-  text-align: center;
-}
+/* ---- Quick start ---- */
 
 .start-box {
-  max-width: 480px;
+  max-width: 620px;
   margin: 0 auto;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
   padding: 32px;
-}
-
-.start-box code {
-  display: block;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 16px;
-  font-family: "SF Mono", "Fira Code", "Fira Mono", Menlo, monospace;
-  font-size: 14px;
-  color: var(--text);
-  margin: 16px 0;
+  border-radius: 20px;
+  border: 1px solid var(--border-soft);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.012));
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
   text-align: left;
-  overflow-wrap: break-word;
-  word-break: break-all;
 }
 
-.start-box p {
-  font-size: 14px;
+.start-box > p {
+  font-size: 14.5px;
   color: var(--text-muted);
+}
+
+.start-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 26px 0 12px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.start-step .num {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--accent-strong);
+}
+
+.os-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--border-soft);
+}
+
+.os-tab {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.2s, color 0.2s;
+}
+
+.os-tab[aria-selected="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--border) inset;
+}
+
+.os-panel[hidden] {
+  display: none;
+}
+
+.os-panel > p {
+  font-size: 13.5px;
+  color: var(--text-muted);
+  margin-top: 10px;
+}
+
+.code {
+  position: relative;
+  border-radius: 12px;
+  border: 1px solid var(--border-soft);
+  background: #0c0c0e;
+  overflow: hidden;
+}
+
+.code pre {
+  margin: 0;
+  padding: 16px 18px;
+  padding-right: 76px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--text);
+}
+
+.code pre .prompt {
+  color: #52525b;
+  user-select: none;
+}
+
+.copy-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  border: 1px solid var(--border-soft);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: color 0.2s, border-color 0.2s;
+}
+
+.copy-btn:hover {
+  color: var(--text);
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+.start-note {
+  margin-top: 22px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border-soft);
 }
 
 /* ---- Footer ---- */
 
 footer {
-  padding: 32px 24px;
-  text-align: center;
-  border-top: 1px solid var(--border);
+  padding: 40px 24px 48px;
+  border-top: 1px solid var(--border-soft);
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 13.5px;
+  text-align: center;
+}
+
+footer .footer-logo {
+  font-size: 17px;
+  font-weight: 750;
+  color: var(--text);
+  letter-spacing: -0.03em;
+  margin-bottom: 10px;
+}
+
+footer .footer-logo span {
+  color: var(--accent);
 }
 
 footer a {
   color: var(--text-muted);
   text-decoration: none;
+  border-bottom: 1px solid transparent;
+  transition: color 0.2s, border-color 0.2s;
 }
 
 footer a:hover {
   color: var(--text);
+  border-color: rgba(167, 139, 250, 0.5);
 }
 
-/* ---- Features ---- */
-
-.runners-section code {
-  font-family: "SF Mono", "Fira Code", "Fira Mono", Menlo, monospace;
-  font-size: 0.9em;
+footer .dedication {
+  margin-top: 14px;
+  font-style: italic;
 }
 
 /* ---- Responsive ---- */
 
-@media (max-width: 940px) {
-  .runners-grid > .runner-card {
-    flex-basis: calc((100% - 20px) / 2);
+@media (max-width: 960px) {
+  .card-grid > .card {
+    flex-basis: calc((100% - 18px) / 2);
   }
-}
-
-@media (max-width: 760px) {
   .safety-grid > .safety-item {
-    flex-basis: calc((100% - 16px) / 2);
+    flex-basis: calc((100% - 14px) / 2);
   }
 }
 
 @media (max-width: 640px) {
-  .runners-grid > .runner-card {
-    flex-basis: 100%;
+  .section {
+    padding: 88px 20px;
   }
-}
-
-@media (max-width: 520px) {
+  .card-grid > .card,
   .safety-grid > .safety-item {
     flex-basis: 100%;
   }
-}
-
-@media (max-width: 600px) {
+  /* Two lines on phones so long phrases wrap instead of being clipped. */
   .flip-container {
-    height: 50px;
+    height: 92px;
   }
   .flip-text {
-    font-size: 28px;
-    line-height: 50px;
+    font-size: 34px;
+    line-height: 46px;
+    white-space: normal;
+    padding: 0 8px;
   }
   .flow-steps {
     flex-direction: column;
     align-items: center;
   }
-  .flow-step {
-    text-align: center;
-  }
   .flow-arrow {
     transform: rotate(90deg);
-    padding: 8px 0;
+    padding: 0;
   }
-  .nav-links a:not(.gh-btn) {
+  .nav-links a:not(.btn) {
     display: none;
+  }
+  .start-box {
+    padding: 24px 20px;
+  }
+  /* Wrap long commands instead of scrolling them under the Copy button. */
+  .code pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .hero-actions .btn {
+    width: 100%;
+  }
+  .hero-actions {
+    width: 100%;
+    max-width: 340px;
+  }
+}
+
+@media (max-width: 420px) {
+  .hero-badge .badge-text {
+    display: none;
+  }
+  .hero-badge {
+    padding-right: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  [data-reveal] {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+  .flip-enter,
+  .flip-exit {
+    animation: none;
+  }
+  .btn,
+  .card {
+    transition: none;
   }
 }
 </style>
@@ -520,63 +866,87 @@ footer a:hover {
 <body>
 
 <nav>
-  <a href="#" class="nav-logo">sorta<span>.fit</span></a>
-  <div class="nav-links">
-    <a href="#how-it-works">How it works</a>
-    <a href="#runners">Runners</a>
-    <a href="#features">Features</a>
-    <a href="https://github.com/matthewmoran/sorta.fit" class="gh-btn">
-      <svg viewBox="0 0 16 16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-      GitHub
-    </a>
+  <div class="nav-inner">
+    <a href="#" class="nav-logo">sorta<span>.fit</span></a>
+    <div class="nav-links">
+      <a href="#how-it-works">How it works</a>
+      <a href="#runners">Runners</a>
+      <a href="#features">Features</a>
+      <a href="#start">Quick start</a>
+      <a href="https://github.com/matthewmoran/sorta.fit" class="btn btn-ghost btn-sm">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        GitHub
+      </a>
+    </div>
   </div>
 </nav>
 
 <!-- Hero -->
 <section class="hero">
-  <div class="hero-tagline">AI-POWERED SPRINT AUTOMATION</div>
+  <div class="hero-badge"><span class="pill">Free &amp; open source</span><span class="badge-text">AI-powered sprint automation</span></div>
   <div class="flip-container" id="flipContainer">
     <div class="flip-text flip-enter">Sorta fits <span class="accent">your workflow.</span></div>
   </div>
   <p class="hero-sub">
-    Connect your issue board to Claude Code. Sorta refines cards, implements features, opens PRs, and reviews code -- while you make the calls that matter.
+    Connect your issue board to Claude Code. Sorta writes specs, implements cards, opens pull requests, and reviews them. You decide what gets merged.
   </p>
-  <a href="https://github.com/matthewmoran/sorta.fit" class="hero-cta">
-    Get started
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-  </a>
+  <div class="hero-actions">
+    <a href="#start" class="btn btn-primary">
+      Get started
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+    </a>
+    <a href="https://github.com/matthewmoran/sorta.fit" class="btn btn-ghost">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      View on GitHub
+    </a>
+  </div>
+  <div class="pipeline" aria-label="How a card moves across your board">
+    <span class="lane-chip">To Do</span>
+    <span class="lane-step">refine</span>
+    <span class="lane-chip">Refined</span>
+    <span class="lane-step">architect</span>
+    <span class="lane-chip">Architected</span>
+    <span class="lane-step human">you</span>
+    <span class="lane-chip">Agent</span>
+    <span class="lane-step">code</span>
+    <span class="lane-chip">QA</span>
+    <span class="lane-step">review &middot; merge</span>
+    <span class="lane-chip done">Done</span>
+  </div>
 </section>
 
 <!-- How it works -->
-<section class="flow-section" id="how-it-works">
-  <div class="section-label">How it works</div>
-  <div class="section-title">Cards in, code out.</div>
-  <p class="section-desc">Sorta.Fit watches your board, runs runners against each card, and pushes the results back. You stay in control of what gets built and what gets merged.</p>
+<section class="section" id="how-it-works">
+  <div class="section-head">
+    <div class="section-label">How it works</div>
+    <h2 class="section-title">From card to pull request</h2>
+    <p class="section-desc">Sorta.Fit polls your board, runs the right runner on each card, and writes the results back to the board and to GitHub. You decide what gets built and what gets merged.</p>
+  </div>
   <div class="flow-steps">
     <div class="flow-step" data-reveal>
       <div class="flow-icon">1</div>
       <div class="flow-label">Issue Board</div>
       <div class="flow-desc">Cards land in To Do</div>
     </div>
-    <div class="flow-arrow" data-reveal>&#8594;</div>
+    <div class="flow-arrow" data-reveal aria-hidden="true">&#8594;</div>
     <div class="flow-step" data-reveal>
       <div class="flow-icon">2</div>
       <div class="flow-label">Sorta</div>
       <div class="flow-desc">Picks up cards, runs runners</div>
     </div>
-    <div class="flow-arrow" data-reveal>&#8594;</div>
+    <div class="flow-arrow" data-reveal aria-hidden="true">&#8594;</div>
     <div class="flow-step" data-reveal>
       <div class="flow-icon">3</div>
       <div class="flow-label">Claude Code</div>
       <div class="flow-desc">Refines, codes, reviews</div>
     </div>
-    <div class="flow-arrow" data-reveal>&#8594;</div>
+    <div class="flow-arrow" data-reveal aria-hidden="true">&#8594;</div>
     <div class="flow-step" data-reveal>
       <div class="flow-icon">4</div>
       <div class="flow-label">GitHub</div>
       <div class="flow-desc">Branches, PRs, reviews</div>
     </div>
-    <div class="flow-arrow" data-reveal>&#8594;</div>
+    <div class="flow-arrow" data-reveal aria-hidden="true">&#8594;</div>
     <div class="flow-step" data-reveal>
       <div class="flow-icon">5</div>
       <div class="flow-label">Board Updated</div>
@@ -586,163 +956,165 @@ footer a:hover {
 </section>
 
 <!-- Runners -->
-<section class="runners-section" id="runners">
-  <div style="text-align:center">
+<section class="section" id="runners">
+  <div class="section-head">
     <div class="section-label">Runners</div>
-    <div class="section-title">Your runners, one loop.</div>
-    <p class="section-desc">Each runner handles a different stage of your sprint. Enable what you need, configure the lanes, and let it run. All lanes are configurable.</p>
+    <h2 class="section-title">A runner for each stage</h2>
+    <p class="section-desc">Each runner handles one stage of the sprint. Turn on the ones you want and point each one at the lanes on your board.</p>
   </div>
-  <div class="runners-grid">
-    <div class="runner-card" data-reveal>
+  <div class="card-grid">
+    <div class="card" data-reveal>
       <h3>Refine</h3>
       <div class="lane">To Do &#8594; Refined</div>
       <p>Turns card titles into structured specs with acceptance criteria, technical context, and testing requirements.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Architect</h3>
       <div class="lane">Refined &#8594; Architected</div>
       <p>Analyzes the codebase and produces an implementation plan with file targets, dependencies, and trade-offs.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Code</h3>
       <div class="lane">Agent &#8594; QA</div>
       <p>Implements features in isolated worktrees, runs tests, and opens pull requests automatically.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Review</h3>
       <div class="lane">QA</div>
-      <p>Fetches PR diffs, runs a structured code review, and posts it directly on GitHub.</p>
+      <p>Reviews the pull request's diff and posts the review on GitHub.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Bounce</h3>
       <div class="lane">QA &#8594; Agent</div>
       <p>Detects rejected PR reviews and sends cards back for rework. Escalates to a human after 3 attempts.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Merge</h3>
       <div class="lane">QA &#8594; Done</div>
-      <p>Merges approved pull requests with a configurable merge strategy and transitions the card to done.</p>
+      <p>Merges approved pull requests with your chosen merge strategy and moves the card to Done.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Triage</h3>
       <div class="lane">To Do &#8594; Refined</div>
-      <p>Analyzes bug reports against the codebase, identifies root causes, and writes triage reports.</p>
+      <p>Investigates bug reports against the codebase and adds a root-cause analysis to the card.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Documenter</h3>
       <div class="lane">Configurable</div>
       <p>Generates and updates project docs from card specs in isolated worktrees, then opens a PR.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Release Notes</h3>
-      <div class="lane">Manual</div>
-      <p>Generates grouped changelogs from git history. Run it when you're ready to ship.</p>
+      <div class="lane">On demand</div>
+      <p>Generates grouped changelogs from git history. Run <code>sortafit release-notes v1.2.0</code> when you're ready to ship.</p>
     </div>
   </div>
 </section>
 
 <!-- Safety -->
-<section class="safety-section" id="safety">
-  <div class="section-label">Built safe</div>
-  <div class="section-title">You stay in control.</div>
-  <p class="section-desc">Sorta.Fit does the legwork. You make the judgment calls.</p>
+<section class="section" id="safety">
+  <div class="section-head">
+    <div class="section-label">Built safe</div>
+    <h2 class="section-title">Guardrails by default</h2>
+    <p class="section-desc">Sorta.Fit only works on its own branches, and it merges only if you turn on the merge runner.</p>
+  </div>
   <div class="safety-grid">
     <div class="safety-item" data-reveal>
-      <h4>Isolated worktrees</h4>
-      <p>Code runs in git worktrees. Your working tree is never touched.</p>
+      <div class="safety-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></div>
+      <div><h4>Isolated worktrees</h4><p>Code runs in git worktrees. Your working tree is never touched.</p></div>
     </div>
     <div class="safety-item" data-reveal>
-      <h4>Protected branches</h4>
-      <p>Never pushes to main, master, dev, or develop. Ever.</p>
+      <div class="safety-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></div>
+      <div><h4>Protected branches</h4><p>Never pushes to main, master, dev, or develop.</p></div>
     </div>
     <div class="safety-item" data-reveal>
-      <h4>No force push</h4>
-      <p>No destructive git operations. No --force. No reset --hard.</p>
+      <div class="safety-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></div>
+      <div><h4>No destructive git</h4><p>Sorta never force-pushes or runs reset --hard.</p></div>
     </div>
     <div class="safety-item" data-reveal>
-      <h4>Merge control</h4>
-      <p>Sorta opens PRs. Auto-merge is available, but you can keep the final call.</p>
+      <div class="safety-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></div>
+      <div><h4>Merge control</h4><p>Sorta opens PRs. Auto-merge is available, but you can keep the final call.</p></div>
     </div>
     <div class="safety-item" data-reveal>
-      <h4>Bounce limits</h4>
-      <p>Cards that fail review 3 times get escalated to a human.</p>
+      <div class="safety-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></div>
+      <div><h4>Bounce limits</h4><p>Cards that fail review 3 times get escalated to a human.</p></div>
     </div>
     <div class="safety-item" data-reveal>
-      <h4>Configurable lanes</h4>
-      <p>Every runner's source and destination lane is configurable. Nothing is hardcoded.</p>
+      <div class="safety-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></div>
+      <div><h4>Configurable lanes</h4><p>You choose each runner's source and destination lane.</p></div>
     </div>
   </div>
 </section>
 
 <!-- Features -->
-<section class="runners-section" id="features">
-  <div style="text-align:center">
+<section class="section" id="features">
+  <div class="section-head">
     <div class="section-label">Features</div>
-    <div class="section-title">Everything's included.</div>
-    <p class="section-desc">Free and open source. No tiers, no license keys, no seat limits &mdash; every feature below ships in the repo. Turn on what you need in <code>.env</code>.</p>
+    <h2 class="section-title">Every feature is included</h2>
+    <p class="section-desc">Sorta.Fit is free and open source, and everything below ships in the repo. Turn on what you need in <code>.env</code>.</p>
   </div>
-  <div class="runners-grid">
-    <div class="runner-card" data-reveal>
+  <div class="card-grid">
+    <div class="card" data-reveal>
       <h3>Local dashboard</h3>
       <div class="lane">python dashboard.py</div>
       <p>Watch runners, cards, events, and logs live in your browser, plus sprint analytics: cycle time, bounce rate, and top failure types.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Smart retry</h3>
       <div class="lane">SMART_RETRY</div>
-      <p>When a card bounces, Sorta works out why &mdash; failing tests, syntax errors, timeouts, review feedback &mdash; and gives the next attempt guidance aimed at that cause.</p>
+      <p>When a card bounces, Sorta classifies the failure (failing tests, a syntax error, a timeout, or review feedback) and gives the next attempt instructions for that kind of problem.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Dry-run mode</h3>
       <div class="lane">DRY_RUN=true</div>
-      <p>Run the whole pipeline &mdash; Claude included &mdash; with every push, PR, comment, and board move suppressed and logged for review.</p>
+      <p>Runs the full pipeline, Claude included, but holds back every push, PR, comment, and board move and logs them for you to review.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Prompt versioning</h3>
       <div class="lane">PROMPT_VERSIONING</div>
       <p>Every prompt change is snapshotted automatically. List the history and roll back from the CLI.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Git safety controls</h3>
       <div class="lane">GIT_PROTECTED_PATHS &middot; MAX_DIFF_*</div>
       <p>Fail any card that touches paths you've protected, or that changes more files or lines than you allow.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Dependency detection</h3>
       <div class="lane">DEPS_CHECK_ENABLED</div>
       <p>Cards blocked by unfinished work wait their turn instead of being built on top of code that doesn't exist yet.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Parallel cards</h3>
       <div class="lane">MAX_CONCURRENT_CARDS</div>
       <p>Work several cards at once in separate worktrees. Cards likely to touch the same files are serialized automatically.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Priority queue</h3>
       <div class="lane">PARALLEL_QUEUE_ENABLED</div>
       <p>Orders work by priority labels, the board's priority field, and card age, with a penalty for cards that keep bouncing.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Multi-repo routing</h3>
       <div class="lane">TARGET_REPOS</div>
-      <p>One board, many repos. A <code>repo:</code> label on the card picks which codebase Sorta works in.</p>
+      <p>Run several repositories from one board. A <code>repo:</code> label on the card picks which codebase Sorta works in.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Bring your own key</h3>
       <div class="lane">ANTHROPIC_API_KEY</div>
       <p>Run on your Claude subscription or your own API key, with per-run usage tracking and monthly budget alerts.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Slack &amp; Teams</h3>
       <div class="lane">SLACK_/TEAMS_WEBHOOK_URL</div>
-      <p>Get notified when cards are picked up, PRs open, reviews land, and cards bounce or finish &mdash; and when something breaks.</p>
+      <p>Posts to a channel when Sorta starts a card, opens a PR, finishes a review, bounces or completes a card, or hits an error.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Approval gates</h3>
       <div class="lane">APPROVAL_GATES</div>
       <p>Pause before a PR opens or a merge runs. Sorta posts the request to Slack or Teams; approve or reject with a card comment or the CLI.</p>
     </div>
-    <div class="runner-card" data-reveal>
+    <div class="card" data-reveal>
       <h3>Team dashboard</h3>
       <div class="lane">sortafit-team-server</div>
       <p>Self-host a small server that every teammate's runner reports to, for one shared, multi-machine dashboard.</p>
@@ -751,33 +1123,65 @@ footer a:hover {
 </section>
 
 <!-- Quick Start -->
-<section class="start-section" id="start">
-  <div class="section-label">Quick start</div>
-  <div class="section-title">Up and running in minutes.</div>
+<section class="section" id="start">
+  <div class="section-head">
+    <div class="section-label">Quick start</div>
+    <h2 class="section-title">Get it running</h2>
+  </div>
   <div class="start-box">
-    <p>You'll need Python 3.10+, Git, the Claude Code CLI (signed in), and the GitHub CLI (signed in with <strong>gh auth login</strong>).</p>
-    <code>git clone https://github.com/matthewmoran/sorta.fit.git<br>cd sorta.fit</code>
-    <p><strong>Windows:</strong> install the dependencies, then double-click <strong>setup.bat</strong>.</p>
-    <code>python -m pip install -e .</code>
-    <p><strong>Mac / Linux:</strong> install into a virtual environment, then start the wizard.</p>
-    <code>python3 -m venv .venv<br>source .venv/bin/activate<br>python -m pip install -e .<br>bash setup.sh</code>
-    <p style="margin-top:16px">The setup wizard opens at localhost:3456 and walks you through connecting your board, choosing the repo to work on, setting up lanes, and picking runners &mdash; then starts the runner for you.</p>
+    <p>You'll need Python 3.10+, Git, the Claude Code CLI (signed in), and the GitHub CLI (signed in with <code class="inline">gh auth login</code>).</p>
+
+    <div class="start-step"><span class="num">1</span> Clone the repo</div>
+    <div class="code">
+      <button class="copy-btn" type="button">Copy</button>
+      <pre><code>git clone https://github.com/matthewmoran/sorta.fit.git
+cd sorta.fit</code></pre>
+    </div>
+
+    <div class="start-step"><span class="num">2</span> Install and start the setup wizard</div>
+    <div class="os-tabs" role="tablist" aria-label="Operating system">
+      <button class="os-tab" type="button" role="tab" id="tab-win" aria-controls="panel-win" aria-selected="true" data-os="win">Windows</button>
+      <button class="os-tab" type="button" role="tab" id="tab-unix" aria-controls="panel-unix" aria-selected="false" data-os="unix">macOS / Linux</button>
+    </div>
+    <div class="os-panel" id="panel-win" role="tabpanel" aria-labelledby="tab-win" data-os="win">
+      <div class="code">
+        <button class="copy-btn" type="button">Copy</button>
+        <pre><code>python -m pip install -e .
+.\setup.bat</code></pre>
+      </div>
+      <p>Or double-click <strong>setup.bat</strong> after installing.</p>
+    </div>
+    <div class="os-panel" id="panel-unix" role="tabpanel" aria-labelledby="tab-unix" data-os="unix" hidden>
+      <div class="code">
+        <button class="copy-btn" type="button">Copy</button>
+        <pre><code>python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+bash setup.sh</code></pre>
+      </div>
+      <p>A virtual environment avoids the &ldquo;externally managed environment&rdquo; error most system Pythons give for a global install.</p>
+    </div>
+
+    <p class="start-note">The setup wizard opens at localhost:3456. It connects your board, sets the repo to work on, maps your lanes, and lets you pick runners. Its last step starts the runner.</p>
   </div>
 </section>
 
 <footer>
-  <p>Sorta.Fit is open source under AGPL-3.0 &middot; <a href="https://github.com/matthewmoran/sorta.fit">GitHub</a></p>
-  <p style="margin-top:12px;font-style:italic;color:var(--text-muted)">Dedicated to Becky — my favorite runner.</p>
+  <div class="footer-logo">sorta<span>.fit</span></div>
+  <p>Open source under AGPL-3.0 &middot; <a href="https://github.com/matthewmoran/sorta.fit">GitHub</a></p>
+  <p class="dedication">Dedicated to Becky, my favorite runner.</p>
 </footer>
 
 <script>
 (function() {
   "use strict";
 
+  var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
   // ---- Flip text animation ----
   var phrases = [
     ["Sorta fits ", "your workflow."],
-	["Sorta refines ", "your cards."],
+    ["Sorta refines ", "your cards."],
     ["Sorta writes ", "your code."],
     ["Sorta opens ", "your PRs."],
     ["Sorta reviews ", "your diffs."],
@@ -801,33 +1205,72 @@ footer a:hover {
     flipIndex = (flipIndex + 1) % phrases.length;
     var el = document.createElement("div");
     el.className = "flip-text flip-enter";
-    el.innerHTML = phrases[flipIndex][0] + '<span class="accent">' + phrases[flipIndex][1] + '</span>';
+    el.appendChild(document.createTextNode(phrases[flipIndex][0]));
+    var accent = document.createElement("span");
+    accent.className = "accent";
+    accent.textContent = phrases[flipIndex][1];
+    el.appendChild(accent);
     container.appendChild(el);
   }
 
-  setInterval(nextPhrase, 3000);
+  if (!reduceMotion) {
+    setInterval(nextPhrase, 3000);
+  }
 
   // ---- Scroll reveal ----
   var reveals = document.querySelectorAll("[data-reveal]");
-  var observer = new IntersectionObserver(function(entries) {
-    entries.forEach(function(entry) {
-      if (entry.isIntersecting) {
-        // Stagger siblings
-        var parent = entry.target.parentElement;
-        var siblings = parent.querySelectorAll("[data-reveal]");
-        var idx = Array.prototype.indexOf.call(siblings, entry.target);
-        setTimeout(function() {
-          entry.target.classList.add("visible");
-        }, idx * 100);
-        observer.unobserve(entry.target);
-      }
+  if (reduceMotion || !("IntersectionObserver" in window)) {
+    reveals.forEach(function(el) { el.classList.add("visible"); });
+  } else {
+    var observer = new IntersectionObserver(function(entries) {
+      entries.forEach(function(entry) {
+        if (entry.isIntersecting) {
+          // Stagger siblings
+          var parent = entry.target.parentElement;
+          var siblings = parent.querySelectorAll("[data-reveal]");
+          var idx = Array.prototype.indexOf.call(siblings, entry.target);
+          setTimeout(function() {
+            entry.target.classList.add("visible");
+          }, Math.min(idx, 8) * 70);
+          observer.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.12 });
+
+    reveals.forEach(function(el) {
+      observer.observe(el);
     });
-  }, { threshold: 0.15 });
+  }
 
-  reveals.forEach(function(el) {
-    observer.observe(el);
+  // ---- Quick start: OS tabs (default to the visitor's OS) ----
+  var tabs = document.querySelectorAll(".os-tab");
+  function selectOs(os) {
+    tabs.forEach(function(tab) {
+      tab.setAttribute("aria-selected", tab.getAttribute("data-os") === os ? "true" : "false");
+    });
+    document.querySelectorAll(".os-panel").forEach(function(panel) {
+      panel.hidden = panel.getAttribute("data-os") !== os;
+    });
+  }
+  tabs.forEach(function(tab) {
+    tab.addEventListener("click", function() { selectOs(tab.getAttribute("data-os")); });
   });
+  var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+  selectOs(/win/i.test(platform) ? "win" : "unix");
 
+  // ---- Copy buttons ----
+  document.querySelectorAll(".copy-btn").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      var code = btn.parentElement.querySelector("code");
+      if (!code || !navigator.clipboard) return;
+      navigator.clipboard.writeText(code.textContent).then(function() {
+        btn.textContent = "Copied";
+        setTimeout(function() { btn.textContent = "Copy"; }, 1500);
+      }, function() {
+        btn.textContent = "Press Ctrl+C";
+      });
+    });
+  });
 })();
 </script>
 
