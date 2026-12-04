@@ -1,0 +1,32 @@
+version: "3.9"
+
+services:
+  team-server:
+    build:
+      context: ../..
+      dockerfile: deploy/team-server/Dockerfile
+    image: sortafit/team-server:latest
+    restart: unless-stopped
+    ports:
+      - "${TEAM_SERVER_PORT:-8787}:8787"
+    environment:
+      TEAM_SERVER_HOST: "0.0.0.0"
+      TEAM_SERVER_PORT: "8787"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      # Team access tokens — set at least one or the server exits at startup.
+      # TEAM_SERVER_TOKENS=team_id:token[,team_id:token...] for one or more
+      # teams, or TEAM_SERVER_TOKEN=<token> for a single team ("default").
+      # Provide them from your shell or `--env-file`; never commit real tokens.
+      TEAM_SERVER_TOKENS: "${TEAM_SERVER_TOKENS:-}"
+      TEAM_SERVER_TOKEN: "${TEAM_SERVER_TOKEN:-}"
+    volumes:
+      - team-server-data:/srv/sortafit/.sorta
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request,sys;\nu='http://127.0.0.1:8787/healthz';\nsys.exit(0 if urllib.request.urlopen(u, timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  team-server-data:

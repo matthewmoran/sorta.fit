@@ -8,7 +8,9 @@ Sorta.Fit is an AI-powered sprint automation system that connects issue boards (
 
 **Stack:** Python orchestration, Git, GitHub CLI, Claude Code CLI.
 
-**Dependencies:** Python 3.10+, requests, cryptography, PyJWT. Dev dependencies: pytest, pytest-mock, responses.
+**Dependencies:** Python 3.10+, requests, cryptography, PyJWT, tzdata. Dev dependencies: pytest, pytest-mock, responses. Optional: `psycopg[binary]` for a Postgres-backed team server (`pip install -e ".[team-server-postgres]"`).
+
+Every feature is open source (AGPL-3.0) and available to everyone — there is no license key, tier, or seat limit.
 
 ## Running the System
 
@@ -28,9 +30,24 @@ python setup_wizard.py
 # Install as editable package (for development)
 pip install -e ".[dev]"
 
+# Local dashboard only (no wizard)
+python dashboard.py              # or: python -m sortafit --dashboard
+
+# Prompt versioning (snapshots live in .sorta/prompt-versions/)
+python -m sortafit prompt-history <runner>
+python -m sortafit prompt-rollback <runner> <version>
+
+# Approval gates (human-in-the-loop)
+python -m sortafit approve <CARD_KEY> <CHECKPOINT> [--reason TEXT] [--by ID]
+python -m sortafit reject  <CARD_KEY> <CHECKPOINT> [--reason TEXT] [--by ID]
+
+# Self-hosted team server (multi-machine dashboard); see deploy/team-server/
+python team-dashboard.py         # or: python -m sortafit.team_server
+
 # After installation, use entry points
 sortafit               # run the polling loop
 sortafit-setup         # launch the setup wizard
+sortafit-team-server   # run the team server
 ```
 
 Runners are executed through the main polling loop and are not designed to be run individually. The loop loads configuration, creates the appropriate board adapter, and runs each enabled runner in sequence.
@@ -55,7 +72,7 @@ Tests use [pytest](https://docs.pytest.org/) with pytest-mock and responses.
 
 ### Core Loop
 
-`sortafit/loop.py` (`run_loop()`) -> loads config (`sortafit/config.py`) -> acquires `.automation.lock` -> runs enabled runners in sequence -> sleeps `POLL_INTERVAL` -> repeats. `sortafit/utils.py` provides logging, lock management, template rendering (`{{KEY}}` substitution), and git helpers.
+`sortafit/loop.py` (`run_loop()`) -> loads config (`sortafit/config.py`) -> validates dependencies (`sortafit/deps.py`) -> acquires `.automation.lock` -> runs enabled runners in sequence -> sleeps adaptively (`POLL_INTERVAL_ACTIVE` if work was found, `POLL_INTERVAL_IDLE` if not, minus cycle runtime) -> repeats. `sortafit/utils.py` provides logging, lock management, template rendering (`{{KEY}}` substitution), and git helpers.
 
 ### Adapter Layer
 
@@ -107,11 +124,30 @@ Each runner in `sortafit/runners/` extends `BaseRunner` (`sortafit/runners/base.
 | `sortafit/runners/base.py` | `BaseRunner` ABC with the shared batch loop pattern |
 | `sortafit/claude.py` | Claude Code CLI wrapper (`run_claude()`) |
 | `sortafit/events.py` | Structured event logging (`log_event()`) |
+| `sortafit/deps.py` | Dependency validation (preflight checks) |
 | `sortafit/gh_auth.py` | GitHub App authentication and token refresh |
 | `sortafit/adapters/config_loader.py` | Adapter config file parser |
 | `sortafit/adapters/jira_adf.py` | Jira Atlassian Document Format (ADF) conversion |
 | `sortafit/loop.py` | Main polling loop |
-| `sortafit/__main__.py` | Entry point for `python -m sortafit` |
+| `sortafit/__main__.py` | Entry point for `python -m sortafit` (run, `--validate`, `--dashboard`, prompt history/rollback, approve/reject) |
+| `sortafit/machine_id.py` | Stable anonymous per-machine ID stamped on events |
+
+### Feature Modules
+
+| Module | Feature | Docs |
+|---|---|---|
+| `sortafit/setup/server.py`, `setup/dashboard.html` | Setup wizard + local dashboard (port 3456) | `docs/features/local-dashboard.md` |
+| `sortafit/retry.py`, `sortafit/failure_classifier.py`, `prompts/retry_sections/` | Smart retry with failure classification | `docs/features/failure-classification.md` |
+| `sortafit/concurrency.py`, `sortafit/conflict.py` | Parallel card processing + implicit conflict detection | `docs/features/parallel-card-processing.md` |
+| `sortafit/queue.py` | Priority card queue (`PARALLEL_QUEUE_ENABLED`) | `docs/features/parallel-queue.md` |
+| `sortafit/deps.py` | Dependency-link detection (blocked cards wait) | `docs/features/dependency-detection.md` |
+| `sortafit/prompt_versioning.py` | Prompt snapshots + rollback | `docs/features/prompt-versioning.md` |
+| `sortafit/approval_gate.py`, `sortafit/approval_store.py` | Human-in-the-loop approval gates | `docs/features/approval-gates.md` |
+| `sortafit/notifications/` | Slack / Teams notifications | `docs/features/slack-notifications.md` |
+| `sortafit/byok.py`, `sortafit/byok_budget.py`, `sortafit/pricing.py` | Bring-your-own Anthropic API key, usage + budget tracking | `docs/features/byok-api-key.md` |
+| `sortafit/team_server/`, `sortafit/team_event_uploader.py` | Self-hosted team server + multi-machine dashboard | `docs/features/team-dashboard.md` |
+| `sortafit/cloud_config_sync.py` | Shared team config sync client | `docs/features/team-config-sync.md` |
+| `sortafit/dashboard_view.py` | Dashboard view helpers | `docs/features/local-dashboard.md` |
 
 ## Working on This Codebase
 
@@ -131,6 +167,12 @@ All changes to core modules must follow TDD:
    - `sortafit/events.py` -> `tests/unit/test_events.py`
    - `sortafit/adapters/jira_adf.py` -> `tests/unit/test_jira_adf.py`
    - `sortafit/gh_auth.py` -> `tests/unit/test_gh_auth.py`
+   - `sortafit/machine_id.py` -> `tests/unit/test_machine_id.py`
+   - `sortafit/queue.py` -> `tests/unit/test_queue.py`
+   - `sortafit/prompt_versioning.py` -> `tests/unit/test_prompt_versioning.py` + `tests/integration/test_prompt_versioning.py`
+   - `sortafit/approval_gate.py` / `approval_store.py` -> `tests/unit/test_approval_gate.py` / `tests/unit/test_approval_store.py`
+   - `sortafit/team_server/` -> `tests/unit/test_team_server_*.py` + `tests/integration/test_team_server_e2e.py`
+   - `sortafit/setup/server.py` -> `tests/unit/test_setup_server.py` + `tests/unit/test_dashboard_api.py`
    - `sortafit/adapters/jira.py` -> `tests/integration/test_adapter_validation.py`
    - `sortafit/adapters/linear.py` -> `tests/integration/test_linear_adapter.py`
    - `sortafit/adapters/github_issues.py` -> `tests/integration/test_github_issues_adapter.py`
@@ -169,6 +211,23 @@ Key base class in `runners/base.py`:
 - Use `from __future__ import annotations` when needed for forward references
 - All modules include docstrings describing their purpose
 
+## Rules for All Agents
+
+These rules apply to every Sorta.Fit agent (`refiner`, `architect`, `coder`, `reviewer`, `triager`, `documenter`) and live here so individual agent files and prompt templates can stay focused on their specific behavior. Each agent picks them up automatically because Claude Code auto-loads `CLAUDE.md` from the working directory.
+
+**Git safety:**
+- Never push to or modify `main`, `master`, `dev`, or `develop` branches
+- Never run destructive git commands (`reset --hard`, `push --force`, `clean -f`)
+- When commits are part of your role, only commit and push to the feature branch named in the prompt
+
+**Sensitive data:**
+- Never hardcode API keys, tokens, passwords, secrets, or credentials in any output (source code, docs, comments, logs)
+- Never read or log the contents of `.env` or any file that holds secrets
+- Use clearly fake placeholders in tests and examples (e.g., `test-token-do-not-use`, `your-api-token-here`)
+
+**Card commentary convention:**
+Lines starting with `---` in a card description or comment thread are direct messages from the user — answers to open questions, clarifications, or extra context. Treat these as authoritative; they take priority over assumptions you would otherwise make from the spec alone.
+
 ## Safety Invariants
 
 - The `code` and `documenter` runners use **isolated git worktrees** (`.worktrees/`); the main working tree is never modified
@@ -189,7 +248,7 @@ Key base class in `runners/base.py`:
 
 ## Configuration
 
-All config lives in `.env` (see `.env.example`). Key variables: `BOARD_ADAPTER`, `BOARD_DOMAIN`, `BOARD_API_TOKEN`, `BOARD_PROJECT_KEY`, `TARGET_REPO`, `GIT_BASE_BRANCH`, `GIT_RELEASE_BRANCH`, `POLL_INTERVAL`, `RUNNERS_ENABLED`, `MERGE_STRATEGY`, `MAX_SKIP_RETRIES`, and per-runner `MAX_CARDS_*` / `RUNNER_*_FROM` / `RUNNER_*_TO` lane routing. The documenter runner also uses `DOCS_DIR` (target directory for generated docs, default `docs`) and `DOCS_ORGANIZE_BY` (organization strategy, default `feature`).
+All config lives in `.env` (see `.env.example`). Key variables: `BOARD_ADAPTER`, `BOARD_DOMAIN`, `BOARD_API_TOKEN`, `BOARD_PROJECT_KEY`, `TARGET_REPO`, `GIT_BASE_BRANCH`, `GIT_RELEASE_BRANCH`, `POLL_INTERVAL_ACTIVE`, `POLL_INTERVAL_IDLE`, `RUNNERS_ENABLED`, `MERGE_STRATEGY`, `MAX_SKIP_RETRIES`, and per-runner `MAX_CARDS_*` / `RUNNER_*_FROM` / `RUNNER_*_TO` lane routing. The documenter runner also uses `DOCS_DIR` (target directory for generated docs, default `docs`) and `DOCS_ORGANIZE_BY` (organization strategy, default `feature`).
 
 `TARGET_REPO` is the absolute path to the repository sorta.fit operates on. If not set, falls back to the current git root. This allows sorta.fit to live in a different directory from the project it automates.
 

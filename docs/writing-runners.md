@@ -252,7 +252,7 @@ Runners interact with the board exclusively through `board_*` functions defined 
 | `board_update_description` | issue_key, markdown | — | Replace the card's description |
 | `board_add_comment` | issue_key, comment_text | — | Append a comment to the card |
 | `board_transition` | issue_key, transition_id | — | Move the card to a new status |
-| `board_get_card_links` | issue_key | Pipe-delimited link lines | Get issue links for the card |
+| `board_get_card_links` | issue_key | Pipe-delimited link lines | Get dependency links. See [Dependency Detection](features/dependency-detection.md) |
 | `board_get_card_status` | issue_key | `STATUS_NAME\|STATUS_ID` | Get the card's current status name and ID |
 | `board_discover` | — | Printed output | List all statuses and transitions |
 

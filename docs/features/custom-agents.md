@@ -13,6 +13,18 @@ When neither is set, runners invoke `claude -p` without an `--agent` flag, prese
 
 The `--agent` flag references a pre-configured Claude Code agent by name. Agents are managed separately via the `claude agent` CLI commands — Sorta.Fit only passes the name through.
 
+## Where agents must live (target repo, not sorta.fit)
+
+Every runner runs Claude **in the target repository** (the code/documenter runners in a worktree, the read-only runners in the target checkout), so `claude -p --agent <name>` resolves the agent from **the target repo's** `.claude/agents/` — plus the user-level `~/.claude/agents/` — **not** from sorta.fit's own `.claude/agents/`.
+
+This matters when sorta.fit lives in a different directory from the repo it automates. sorta.fit ships reference agents (`refiner`, `architect`, `coder`, `reviewer`, `triager`, `documenter`) in **its own** `.claude/agents/`; those are only visible when the target *is* sorta.fit. To use agents against someone else's repo, either:
+
+- **Author agents in the target repo** — add `.claude/agents/<name>.md` files to the target and point `CLAUDE_AGENT`/`RUNNER_*_AGENT` at them, or
+- **Copy sorta.fit's reference agents** into the target repo's `.claude/agents/` as a starting point and tailor them (their `disallowedTools` frontmatter is a good default per role), or
+- **Install agents user-globally** in `~/.claude/agents/` so they resolve for every repo.
+
+You do **not** have to commit these files. `setup_worktree` copies the target repo's `.claude/agents/` into each worktree (the same way it copies `.claude/settings.local.json`), so an uncommitted, machine-local agents directory still reaches the code/documenter runners' headless runs. If you leave `CLAUDE_AGENT`/`RUNNER_*_AGENT` unset (the default), no `--agent` flag is passed and this section does not apply — role behavior then comes from the prompt templates and `.claude/settings.local.json`.
+
 ## Usage
 
 ### Configuration via .env

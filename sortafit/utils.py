@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -22,8 +23,34 @@ BLUE = "\033[0;34m"
 NC = "\033[0m"
 
 
+# Per-thread log prefix used by parallel-card dispatch so worker output
+# is attributable to the card it's processing. Sequential (non-parallel)
+# code paths leave the prefix unset, preserving byte-for-byte log output.
+_log_context = threading.local()
+
+
+def set_log_context(prefix: str) -> None:
+    """Set a log prefix for the current thread (e.g. ``"SF-41"``)."""
+    _log_context.prefix = prefix
+
+
+def clear_log_context() -> None:
+    """Clear the log prefix for the current thread."""
+    _log_context.prefix = ""
+
+
+def _get_log_prefix() -> str:
+    return getattr(_log_context, "prefix", "") or ""
+
+
+def _format_msg(msg: str) -> str:
+    prefix = _get_log_prefix()
+    return f"[{prefix}] {msg}" if prefix else msg
+
+
 def log_info(msg: str) -> None:
     """Print info message to stdout (green [INFO] prefix)."""
+    msg = _format_msg(msg)
     if _use_color():
         print(f"{GREEN}[INFO]{NC} {msg}")
     else:
@@ -32,6 +59,7 @@ def log_info(msg: str) -> None:
 
 def log_warn(msg: str) -> None:
     """Print warning to stderr (yellow [WARN] prefix)."""
+    msg = _format_msg(msg)
     if _use_color():
         print(f"{YELLOW}[WARN]{NC} {msg}", file=sys.stderr)
     else:
@@ -40,6 +68,7 @@ def log_warn(msg: str) -> None:
 
 def log_error(msg: str) -> None:
     """Print error to stderr (red [ERROR] prefix)."""
+    msg = _format_msg(msg)
     if _use_color():
         print(f"{RED}[ERROR]{NC} {msg}", file=sys.stderr)
     else:
@@ -48,6 +77,7 @@ def log_error(msg: str) -> None:
 
 def log_step(msg: str) -> None:
     """Print step message to stdout (blue [STEP] prefix)."""
+    msg = _format_msg(msg)
     if _use_color():
         print(f"{BLUE}[STEP]{NC} {msg}")
     else:
@@ -193,15 +223,32 @@ def get_rate_limit_reset_epoch(sorta_root: str) -> int | None:
         return None
 
 
+_RATE_LIMIT_LOCK = threading.Lock()
+
+
 def set_rate_limited(sorta_root: str, reset_epoch: int | None = None) -> None:
     """Set the rate limit flag with the epoch when the limit resets.
 
     If reset_epoch is None, defaults to 30 minutes from now.
+
+    Idempotent across concurrent workers: if a future epoch is already
+    recorded, only overwrites when the new epoch is later than the
+    existing one. This avoids ping-pong overwrites when multiple
+    parallel-card workers hit the rate limit simultaneously.
     """
     if reset_epoch is None:
         reset_epoch = int(time.time()) + 1800
     rate_file = Path(sorta_root) / ".rate-limited"
-    rate_file.write_text(str(reset_epoch))
+    with _RATE_LIMIT_LOCK:
+        existing = None
+        if rate_file.exists():
+            try:
+                existing = int(rate_file.read_text().strip())
+            except (ValueError, FileNotFoundError):
+                existing = None
+        if existing is not None and existing >= reset_epoch:
+            return
+        rate_file.write_text(str(reset_epoch))
 
 
 # --- Dependency Checking ---

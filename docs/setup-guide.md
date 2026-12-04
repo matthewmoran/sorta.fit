@@ -97,7 +97,9 @@ Open `.env` in your editor and configure the following variables:
 | `MAX_CARDS_REFINE` | `5` | Maximum cards to refine per cycle |
 | `MAX_CARDS_CODE` | `2` | Maximum cards to implement per cycle |
 | `RUNNERS_ENABLED` | `refine,code` | Comma-separated list of runners to run |
-| `TARGET_REPO` | (current git root) | Absolute path to the repository sorta.fit operates on |
+| `TARGET_REPO` | (current git root) | Absolute path to the repository sorta.fit operates on. Always required. Used as the single-repo fallback when `TARGET_REPOS` is empty |
+| `TARGET_REPOS` | (empty) | Multi-repo registry: comma-separated `label=path` pairs (e.g. `frontend=/abs/path,backend=/abs/path`). See [Multi-Repo Routing](features/multi-repo-routing.md) |
+| `DEFAULT_REPO` | (empty) | Registry key used when a card has no `repo:` label. Must match a key in `TARGET_REPOS` |
 | `MERGE_STRATEGY` | `merge` | How to merge PRs: `merge`, `squash`, or `rebase` |
 | `GIT_RELEASE_BRANCH` | (empty) | Release branch for promotion PRs after merge |
 | `MAX_SKIP_RETRIES` | `3` | Extra batches to fetch if all cards in a batch are skipped |
@@ -108,6 +110,10 @@ Open `.env` in your editor and configure the following variables:
 | `DOCS_DIR` | `docs` | Target directory for generated documentation |
 | `DOCS_ORGANIZE_BY` | `feature` | How to organize generated doc files |
 | `BOARD_EMAIL` | (empty) | Your board account email (required for Jira) |
+| `DEPS_CHECK_ENABLED` | `false` | Enable [dependency detection](features/dependency-detection.md) for code and architect runners |
+| `DEPS_DONE_STATUSES` | (falls back to `RUNNER_MERGE_TO`) | Comma-separated status IDs considered "done" for dependency resolution |
+| `DEPS_COMMENT_MODE` | `first` | Board comment behavior for blocked cards: `first`, `always`, or `never` |
+| `DEPS_CHECK_PARENTS` | `false` | Whether parent links are treated as blocking dependencies |
 
 ### Jira-Specific Notes
 

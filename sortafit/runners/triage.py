@@ -43,7 +43,7 @@ class TriageRunner(BaseRunner):
             "CARD_KEY": issue_key,
             "CARD_TITLE": title,
             "CARD_DESCRIPTION": description,
-        })
+        }, work_dir=self._resolve_work_dir(issue_key), card_key=issue_key)
 
         if rc == 2:
             raise ClaudeRateLimited()
@@ -61,11 +61,19 @@ class TriageRunner(BaseRunner):
             f"{triage}"
         )
 
-        self.adapter.update_description(issue_key, updated_desc)
-        self.adapter.add_comment(
-            issue_key,
-            f"Bug triaged by Sorta.Fit on {self._timestamp()}.",
-        )
+        if self.config.dry_run:
+            log_info(f"[DRY-RUN] Would update description for {issue_key}")
+            self._dry_run_log(issue_key, "update_description",
+                              content_length=str(len(updated_desc)))
+            log_info(f"[DRY-RUN] Would add triage comment to {issue_key}")
+            self._dry_run_log(issue_key, "add_comment",
+                              comment="Bug triaged by Sorta.Fit")
+        else:
+            self.adapter.update_description(issue_key, updated_desc)
+            self.adapter.add_comment(
+                issue_key,
+                f"Bug triaged by Sorta.Fit on {self._timestamp()}.",
+            )
 
         self._transition(issue_key, "triaged")
         return "success"

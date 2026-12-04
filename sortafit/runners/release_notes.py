@@ -15,13 +15,23 @@ from sortafit.config import Config
 from sortafit.utils import log_error, log_info, log_warn
 
 
-def release_notes(since: str, output_file: str = "", config: Config | None = None) -> str:
+def release_notes(
+    since: str,
+    output_file: str = "",
+    config: Config | None = None,
+    repo_path: str = "",
+) -> str:
     """Generate release notes from commits since a tag, date, or SHA.
 
     Args:
         since: Git tag, date (YYYY-MM-DD), or commit SHA.
         output_file: Optional path to write the release notes to.
         config: Config instance. Required for TARGET_REPO and agent.
+        repo_path: Optional explicit repo path to read commits from. When
+            empty, falls back to ``config.target_repo``. ``release_notes``
+            runs standalone (not inside the polling loop) so it has no
+            card to label-route against; multi-repo callers must pass the
+            target repo explicitly.
 
     Returns:
         The generated release notes text, or empty string on failure.
@@ -34,7 +44,7 @@ def release_notes(since: str, output_file: str = "", config: Config | None = Non
         from sortafit.config import load_config
         config = load_config()
 
-    target_repo = config.target_repo
+    target_repo = repo_path or config.target_repo
     agent = config.runner_release_notes_agent or config.claude_agent
 
     log_info(f"Generating release notes since: {since}")
@@ -80,7 +90,7 @@ def release_notes(since: str, output_file: str = "", config: Config | None = Non
     try:
         prompt_file.write_text(prompt, encoding="utf-8")
 
-        rc = run_claude(prompt_file, result_file, "", agent)
+        rc = run_claude(prompt_file, result_file, target_repo, agent)
 
         if rc != 0:
             log_error("Claude failed to generate release notes")

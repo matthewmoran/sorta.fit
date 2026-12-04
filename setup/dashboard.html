@@ -1,0 +1,1673 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="session-token" content="{{SESSION_TOKEN}}">
+<title>Sorta.Fit - Dashboard</title>
+<style>
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --bg: #0d1117;
+  --card: #161b22;
+  --border: #30363d;
+  --text: #e6edf3;
+  --text-muted: #8b949e;
+  --accent: #58a6ff;
+  --accent-hover: #79b8ff;
+  --success: #3fb950;
+  --error: #f85149;
+  --warning: #d29922;
+  --hover-bg: #1c2129;
+  --input-bg: #0d1117;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+}
+
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.6;
+  min-height: 100vh;
+  padding: 24px 16px;
+}
+
+.container {
+  max-width: 1100px;
+  margin: 0 auto;
+}
+
+h1 {
+  font-size: 1.75rem;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.subtitle {
+  color: var(--text-muted);
+  margin-bottom: 16px;
+}
+
+/* Tab navigation */
+.tab-bar {
+  display: flex;
+  gap: 0;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 20px;
+}
+
+.tab-btn {
+  padding: 10px 20px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  font-family: var(--font);
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.tab-btn:hover {
+  color: var(--text);
+}
+
+.tab-btn.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+/* Filter bar */
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 12px 16px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin-bottom: 16px;
+}
+
+.filter-bar label {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.filter-bar select,
+.filter-bar input[type="text"] {
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-family: var(--font);
+  min-width: 120px;
+}
+
+.filter-bar select:focus,
+.filter-bar input[type="text"]:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.filter-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.auto-refresh-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.auto-refresh-group input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+.auto-refresh-group select {
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-size: 0.8rem;
+  font-family: var(--font);
+}
+
+/* Event list */
+.event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cycle-group {
+  margin-bottom: 12px;
+}
+
+.cycle-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px 6px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.cycle-header:hover {
+  background: var(--hover-bg);
+}
+
+.cycle-header .cycle-label {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.cycle-events {
+  border: 1px solid var(--border);
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+  overflow: hidden;
+}
+
+.event-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px 7px 24px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.85rem;
+  cursor: pointer;
+  transition: background 0.1s;
+}
+
+.event-row:last-child {
+  border-bottom: none;
+}
+
+.event-row:hover {
+  background: var(--hover-bg);
+}
+
+.event-row.ungrouped {
+  padding-left: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin-bottom: 2px;
+}
+
+.event-row.error-row {
+  border-left: 3px solid var(--error);
+  background: rgba(248, 81, 73, 0.05);
+}
+
+.event-row.error-row:hover {
+  background: rgba(248, 81, 73, 0.1);
+}
+
+.event-ts {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  min-width: 140px;
+  flex-shrink: 0;
+}
+
+.badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.badge-runner {
+  background: rgba(88, 166, 255, 0.15);
+  color: var(--accent);
+}
+
+.badge-event {
+  background: rgba(139, 148, 158, 0.15);
+  color: var(--text-muted);
+}
+
+.badge-success {
+  background: rgba(63, 185, 80, 0.15);
+  color: var(--success);
+}
+
+.badge-failed {
+  background: rgba(248, 81, 73, 0.15);
+  color: var(--error);
+}
+
+.badge-skipped {
+  background: rgba(210, 153, 34, 0.15);
+  color: var(--warning);
+}
+
+.event-card-key {
+  color: var(--accent);
+  font-weight: 500;
+  min-width: 70px;
+}
+
+.event-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.event-data-expanded {
+  display: none;
+  padding: 8px 12px 8px 24px;
+  background: #0d1117;
+  border-bottom: 1px solid var(--border);
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.event-data-expanded.show {
+  display: block;
+}
+
+/* Claude output summary inline */
+.claude-summary {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-left: 4px;
+}
+
+.claude-summary .exit-ok {
+  color: var(--success);
+}
+
+.claude-summary .exit-fail {
+  color: var(--error);
+}
+
+/* Pagination */
+.pagination-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.load-more-btn {
+  padding: 8px 20px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-family: var(--font);
+  transition: background 0.15s;
+}
+
+.load-more-btn:hover {
+  background: var(--hover-bg);
+}
+
+.load-more-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Raw log view */
+.raw-log-controls {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 12px 16px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin-bottom: 12px;
+  font-size: 0.85rem;
+}
+
+.raw-log-controls label {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.raw-log-controls select,
+.raw-log-controls input[type="text"] {
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-family: var(--font);
+}
+
+.raw-log-pre {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 16px;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-x: auto;
+  max-height: 70vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.raw-log-info {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  margin-top: 8px;
+}
+
+/* Loading / empty states */
+.status-msg {
+  text-align: center;
+  padding: 40px 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.hidden { display: none; }
+
+/* Analytics */
+.analytics-section { margin-top: 16px; }
+
+.analytics-panel {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 16px;
+  margin-bottom: 12px;
+}
+
+.analytics-panel h4 {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 10px;
+}
+
+.analytics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.analytics-stat {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px;
+}
+
+.analytics-stat-label {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  margin-bottom: 4px;
+}
+
+.analytics-stat-value {
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.analytics-bar {
+  display: flex;
+  background: var(--border);
+  border-radius: 3px;
+  height: 8px;
+  margin: 6px 0;
+  overflow: hidden;
+}
+
+.analytics-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+}
+
+.analytics-muted {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  font-style: italic;
+  padding: 8px 0;
+}
+
+.analytics-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.analytics-table th {
+  text-align: left;
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.analytics-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.timeline-event {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px 0;
+  border-left: 2px solid var(--border);
+  padding-left: 16px;
+  margin-left: 8px;
+  position: relative;
+}
+
+.timeline-event::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 12px;
+  width: 8px;
+  height: 8px;
+  background: var(--accent);
+  border-radius: 50%;
+}
+
+.timeline-duration {
+  display: inline-block;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.search-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.search-bar input {
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 6px 10px;
+  font-size: 0.85rem;
+  font-family: var(--font);
+  width: 160px;
+}
+
+.search-bar input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.search-bar button {
+  padding: 6px 14px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-family: var(--font);
+}
+
+.search-bar button:hover {
+  background: var(--hover-bg);
+}
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Sorta.Fit Dashboard</h1>
+  <p class="subtitle">Runner status and automation overview</p>
+
+  <div class="tab-bar">
+    <button class="tab-btn active" data-tab="analytics" id="tab-analytics">Analytics</button>
+    <button class="tab-btn" data-tab="team-analytics" id="tab-team-analytics" style="display:none">Team Analytics</button>
+    <button class="tab-btn" data-tab="events" id="tab-events">Events</button>
+    <button class="tab-btn" data-tab="rawlogs" id="tab-rawlogs">Raw Logs</button>
+    <button class="tab-btn" data-tab="byok" id="tab-byok" style="display:none">Usage &amp; Cost</button>
+  </div>
+
+  <!-- Events view -->
+  <div id="view-events" class="hidden">
+    <div class="filter-bar">
+      <label>
+        Runner
+        <select id="filter-runner">
+          <option value="">All</option>
+          <option value="refine">refine</option>
+          <option value="architect">architect</option>
+          <option value="code">code</option>
+          <option value="review">review</option>
+          <option value="triage">triage</option>
+          <option value="bounce">bounce</option>
+          <option value="merge">merge</option>
+          <option value="documenter">documenter</option>
+          <option value="release_notes">release_notes</option>
+          <option value="loop">loop</option>
+        </select>
+      </label>
+      <label>
+        Card Key
+        <input type="text" id="filter-card-key" placeholder="e.g. SF-1">
+      </label>
+      <label>
+        Outcome
+        <select id="filter-outcome">
+          <option value="">All</option>
+          <option value="success">success</option>
+          <option value="skipped">skipped</option>
+          <option value="failed">failed</option>
+        </select>
+      </label>
+      <label>
+        Time Range
+        <select id="filter-time-range">
+          <option value="1h">Last 1 hour</option>
+          <option value="6h">Last 6 hours</option>
+          <option value="24h" selected>Last 24 hours</option>
+          <option value="7d">Last 7 days</option>
+          <option value="">All time</option>
+        </select>
+      </label>
+      <div class="filter-actions">
+        <div class="auto-refresh-group">
+          <input type="checkbox" id="auto-refresh-toggle">
+          <span>Auto-refresh</span>
+          <select id="auto-refresh-interval">
+            <option value="10000">10s</option>
+            <option value="30000" selected>30s</option>
+            <option value="60000">60s</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div id="events-container">
+      <div class="status-msg" id="events-loading">Loading events...</div>
+    </div>
+
+    <div class="pagination-bar" id="pagination-bar" style="display:none;">
+      <span id="pagination-info"></span>
+      <button class="load-more-btn" id="load-more-btn">Load more</button>
+    </div>
+  </div>
+
+  <!-- Analytics view -->
+  <div id="view-analytics">
+    <div id="analytics-content">
+      <div class="status-msg">Loading analytics...</div>
+    </div>
+  </div>
+
+  <!-- Team Analytics view -->
+  <div id="view-team-analytics" class="hidden">
+    <div id="team-analytics-content">
+      <div class="status-msg">Loading team analytics…</div>
+    </div>
+  </div>
+
+  <!-- BYOK Usage & Cost view -->
+  <div id="view-byok" class="hidden">
+    <div id="byok-content">
+      <div class="status-msg">Loading BYOK usage…</div>
+    </div>
+  </div>
+
+  <!-- Raw logs view -->
+  <div id="view-rawlogs" class="hidden">
+    <div class="raw-log-controls">
+      <label>
+        Lines
+        <select id="raw-log-lines">
+          <option value="200" selected>200</option>
+          <option value="500">500</option>
+          <option value="1000">1000</option>
+          <option value="2000">2000</option>
+        </select>
+      </label>
+      <label>
+        Filter
+        <input type="text" id="raw-log-filter" placeholder="Search text...">
+      </label>
+    </div>
+    <pre class="raw-log-pre" id="raw-log-content">Loading...</pre>
+    <div class="raw-log-info" id="raw-log-info"></div>
+  </div>
+
+  <div id="prompt-history" style="margin-top:32px">
+    <h2 style="font-size:1.25rem;font-weight:600;margin-bottom:12px">Prompt History</h2>
+    <div style="display:flex;gap:12px;align-items:center;margin-bottom:16px">
+      <label for="ph-runner" style="color:var(--text-muted)">Runner:</label>
+      <select id="ph-runner" style="background:var(--input-bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 12px;font-size:.875rem">
+        <option value="">Select a runner</option>
+      </select>
+      <button id="ph-load" style="background:var(--accent);color:#fff;border:none;border-radius:6px;padding:6px 16px;cursor:pointer;font-size:.875rem">Load</button>
+    </div>
+    <div id="ph-table" style="display:none">
+      <table style="width:100%;border-collapse:collapse;font-size:.875rem">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border);color:var(--text-muted)">
+            <th style="text-align:left;padding:8px 12px">Timestamp</th>
+            <th style="text-align:left;padding:8px 12px">Hash</th>
+            <th style="text-align:right;padding:8px 12px">Size</th>
+            <th style="text-align:center;padding:8px 12px">Action</th>
+          </tr>
+        </thead>
+        <tbody id="ph-body"></tbody>
+      </table>
+    </div>
+    <p id="ph-empty" style="color:var(--text-muted);display:none">No prompt versions found for this runner.</p>
+    <p id="ph-error" style="color:var(--error);display:none"></p>
+  </div>
+
+  <div id="ph-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:100;overflow:auto;padding:40px 20px">
+    <div style="max-width:800px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:24px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+        <h3 id="ph-overlay-title" style="font-size:1rem;font-weight:600"></h3>
+        <button id="ph-overlay-close" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:1.25rem">&times;</button>
+      </div>
+      <pre id="ph-overlay-content" style="background:var(--input-bg);border:1px solid var(--border);border-radius:6px;padding:16px;overflow:auto;max-height:60vh;white-space:pre-wrap;word-wrap:break-word;font-size:.8125rem;line-height:1.5"></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const meta = document.querySelector('meta[name="session-token"]');
+  const TOKEN = meta ? meta.content : '';
+
+  function apiPost(url, data) {
+    return fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Session-Token': TOKEN
+      },
+      body: JSON.stringify(data || {})
+    }).then(function(r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  }
+
+  const state = {
+    view: 'analytics',
+    events: [],
+    total: 0,
+    truncated: false,
+    offset: 0,
+    limit: 50,
+    filters: {
+      runner: '',
+      card_key: '',
+      outcome: '',
+      timeRange: '24h'
+    },
+    autoRefresh: false,
+    autoRefreshTimer: null,
+    rawLogLines: 200,
+    rawLogFilter: '',
+    analytics: null,
+    analyticsCardKey: ''
+  };
+
+  // Detect initial view from URL
+  if (window.location.pathname.indexOf('/dashboard/logs') === 0) {
+    state.view = 'rawlogs';
+  }
+
+  // --- Tab switching ---
+  const tabBtns = document.querySelectorAll('.tab-btn');
+  for (let i = 0; i < tabBtns.length; i++) {
+    tabBtns[i].addEventListener('click', function() {
+      const tab = this.getAttribute('data-tab');
+      switchTab(tab);
+    });
+  }
+
+  function switchTab(tab) {
+    state.view = tab;
+    for (let i = 0; i < tabBtns.length; i++) {
+      tabBtns[i].classList.toggle('active', tabBtns[i].getAttribute('data-tab') === tab);
+    }
+    document.getElementById('view-events').classList.toggle('hidden', tab !== 'events');
+    document.getElementById('view-analytics').classList.toggle('hidden', tab !== 'analytics');
+    document.getElementById('view-team-analytics').classList.toggle('hidden', tab !== 'team-analytics');
+    document.getElementById('view-rawlogs').classList.toggle('hidden', tab !== 'rawlogs');
+    document.getElementById('view-byok').classList.toggle('hidden', tab !== 'byok');
+    if (tab === 'rawlogs') fetchRawLogs();
+    if (tab === 'analytics') fetchAnalytics();
+    if (tab === 'team-analytics') fetchTeamAnalytics();
+    if (tab === 'byok') fetchByokUsage();
+  }
+
+  // --- BYOK usage & cost ---
+  function fetchByokUsage() {
+    const container = document.getElementById('byok-content');
+    fetch('/api/byok-usage', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Session-Token': TOKEN
+      },
+      body: JSON.stringify({})
+    }).then(function(r) {
+      if (r.status === 403) {
+        // Usage tracking disabled in .env — hide the tab entirely.
+        const tab = document.getElementById('tab-byok');
+        if (tab) tab.style.display = 'none';
+        switchTab('analytics');
+        return null;
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function(data) {
+      if (!data) return;
+      renderByokUsage(data);
+    }).catch(function(err) {
+      container.innerHTML = '<div class="status-msg">Failed to load usage: '
+        + escapeHtml(err.message) + '</div>';
+    });
+  }
+
+  function renderByokUsage(data) {
+    const container = document.getElementById('byok-content');
+    const fmtCost = function(n) { return '$' + (Number(n) || 0).toFixed(4); };
+    let html = '';
+    html += '<div style="display:flex;gap:24px;flex-wrap:wrap;margin-bottom:24px">';
+    html += '<div><div style="color:var(--text-muted);font-size:.875rem">Total spend</div>'
+      + '<div style="font-size:1.5rem;font-weight:600">' + fmtCost(data.total_spend_usd) + '</div></div>';
+    if (data.budget) {
+      const b = data.budget;
+      html += '<div><div style="color:var(--text-muted);font-size:.875rem">This month</div>'
+        + '<div style="font-size:1.5rem;font-weight:600">' + fmtCost(b.spent_usd)
+        + (b.limit_usd > 0 ? ' / ' + fmtCost(b.limit_usd) : '')
+        + '</div>';
+      if (b.limit_usd > 0) {
+        html += '<div style="font-size:.75rem;color:var(--text-muted)">'
+          + (b.pct_used || 0).toFixed(1) + '% used — alert at '
+          + b.alert_threshold_pct + '% (' + escapeHtml(b.alert_state) + ')</div>';
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+
+    html += '<h3 style="font-size:1rem;font-weight:600;margin-bottom:8px">Cost per runner</h3>';
+    if (data.cost_per_runner && Object.keys(data.cost_per_runner).length) {
+      html += '<table class="analytics-table"><thead><tr><th>Runner</th><th style="text-align:right">Cost</th></tr></thead><tbody>';
+      const runners = Object.keys(data.cost_per_runner).sort(function(a, b) {
+        return data.cost_per_runner[b] - data.cost_per_runner[a];
+      });
+      for (let i = 0; i < runners.length; i++) {
+        html += '<tr><td>' + escapeHtml(runners[i]) + '</td><td style="text-align:right">'
+          + fmtCost(data.cost_per_runner[runners[i]]) + '</td></tr>';
+      }
+      html += '</tbody></table>';
+    } else {
+      html += '<div class="status-msg">No usage data yet.</div>';
+    }
+
+    html += '<h3 style="font-size:1rem;font-weight:600;margin:24px 0 8px">Top cards by cost</h3>';
+    if (data.cost_per_card && data.cost_per_card.length) {
+      html += '<table class="analytics-table"><thead><tr><th>Card</th><th style="text-align:right">Cost</th></tr></thead><tbody>';
+      const cards = data.cost_per_card.slice(0, 20);
+      for (let i = 0; i < cards.length; i++) {
+        html += '<tr><td>' + escapeHtml(cards[i].card_key) + '</td><td style="text-align:right">'
+          + fmtCost(cards[i].cost_usd) + '</td></tr>';
+      }
+      html += '</tbody></table>';
+    } else {
+      html += '<div class="status-msg">No card-attributed costs yet.</div>';
+    }
+
+    container.innerHTML = html;
+  }
+
+  // Show the BYOK tab unless usage tracking is disabled in .env.
+  fetch('/api/byok-usage', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Session-Token': TOKEN },
+    body: JSON.stringify({})
+  }).then(function(r) {
+    if (r.ok) {
+      const tab = document.getElementById('tab-byok');
+      if (tab) tab.style.display = '';
+    }
+  }).catch(function() { /* ignore */ });
+
+  // Show the Team Analytics tab unless it is disabled in .env.
+  fetch('/api/team-analytics', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Session-Token': TOKEN },
+    body: JSON.stringify({})
+  }).then(function(r) {
+    if (r.ok) {
+      const tab = document.getElementById('tab-team-analytics');
+      if (tab) tab.style.display = '';
+    }
+  }).catch(function() { /* ignore */ });
+
+  // --- Filter handlers ---
+  document.getElementById('filter-runner').addEventListener('change', function() {
+    state.filters.runner = this.value;
+    resetAndFetch();
+  });
+  document.getElementById('filter-card-key').addEventListener('input', debounce(function() {
+    state.filters.card_key = document.getElementById('filter-card-key').value.trim();
+    resetAndFetch();
+  }, 400));
+  document.getElementById('filter-outcome').addEventListener('change', function() {
+    state.filters.outcome = this.value;
+    resetAndFetch();
+  });
+  document.getElementById('filter-time-range').addEventListener('change', function() {
+    state.filters.timeRange = this.value;
+    resetAndFetch();
+  });
+
+  function debounce(fn, ms) {
+    let timer;
+    return function() {
+      clearTimeout(timer);
+      timer = setTimeout(fn, ms);
+    };
+  }
+
+  function resetAndFetch() {
+    state.offset = 0;
+    state.events = [];
+    fetchEvents();
+  }
+
+  // --- Auto-refresh ---
+  document.getElementById('auto-refresh-toggle').addEventListener('change', function() {
+    state.autoRefresh = this.checked;
+    if (state.autoRefresh) {
+      startAutoRefresh();
+    } else {
+      stopAutoRefresh();
+    }
+  });
+  document.getElementById('auto-refresh-interval').addEventListener('change', function() {
+    if (state.autoRefresh) {
+      stopAutoRefresh();
+      startAutoRefresh();
+    }
+  });
+
+  function startAutoRefresh() {
+    stopAutoRefresh();
+    const interval = parseInt(document.getElementById('auto-refresh-interval').value, 10);
+    state.autoRefreshTimer = setInterval(function() {
+      if (state.view === 'events') {
+        state.offset = 0;
+        state.events = [];
+        fetchEvents();
+      } else {
+        fetchRawLogs();
+      }
+    }, interval);
+  }
+
+  function stopAutoRefresh() {
+    if (state.autoRefreshTimer) {
+      clearInterval(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+    }
+  }
+
+  // --- Load more ---
+  document.getElementById('load-more-btn').addEventListener('click', function() {
+    state.offset += state.limit;
+    fetchEvents(true);
+  });
+
+  // --- Fetch events ---
+  function computeSince(range) {
+    if (!range) return '';
+    const now = Date.now();
+    const ms = { '1h': 3600000, '6h': 21600000, '24h': 86400000, '7d': 604800000 };
+    const delta = ms[range];
+    if (!delta) return '';
+    return new Date(now - delta).toISOString();
+  }
+
+  function fetchEvents(append) {
+    const params = {
+      runner: state.filters.runner,
+      card_key: state.filters.card_key,
+      outcome: state.filters.outcome,
+      since: computeSince(state.filters.timeRange),
+      offset: state.offset,
+      limit: state.limit
+    };
+    apiPost('/api/events', params).then(function(data) {
+      if (append) {
+        state.events = state.events.concat(data.events);
+      } else {
+        state.events = data.events;
+      }
+      state.total = data.total;
+      state.truncated = !!data.truncated;
+      renderEvents();
+    }).catch(function(err) {
+      document.getElementById('events-container').innerHTML =
+        '<div class="status-msg">Failed to load events: ' + escapeHtml(err.message) + '</div>';
+    });
+  }
+
+  // --- Event delegation for expandable rows ---
+  document.getElementById('events-container').addEventListener('click', function(e) {
+    const row = e.target.closest('.event-row');
+    if (!row) return;
+    const dataId = row.getAttribute('data-detail-id');
+    if (!dataId) return;
+    const detail = document.getElementById(dataId);
+    if (detail) detail.classList.toggle('show');
+  });
+
+  document.getElementById('events-container').addEventListener('click', function(e) {
+    const header = e.target.closest('.cycle-header');
+    if (!header) return;
+    const body = header.nextElementSibling;
+    if (body) body.classList.toggle('hidden');
+  });
+
+  // --- Render events ---
+  function renderEvents() {
+    const container = document.getElementById('events-container');
+    const pBar = document.getElementById('pagination-bar');
+
+    if (state.events.length === 0) {
+      container.innerHTML = '<div class="status-msg">No events found</div>';
+      pBar.style.display = 'none';
+      return;
+    }
+
+    const groups = [];
+    const groupMap = {};
+    const ungrouped = [];
+
+    for (let i = 0; i < state.events.length; i++) {
+      const ev = state.events[i];
+      const cid = ev.cycle_id || '';
+      if (cid) {
+        if (!groupMap[cid]) {
+          groupMap[cid] = { cycle_id: cid, events: [], firstTs: ev.timestamp };
+          groups.push(groupMap[cid]);
+        }
+        groupMap[cid].events.push(ev);
+      } else {
+        ungrouped.push(ev);
+      }
+    }
+
+    let html = '';
+
+    for (let g = 0; g < groups.length; g++) {
+      const grp = groups[g];
+      html += '<div class="cycle-group">';
+      html += '<div class="cycle-header">';
+      html += '<span class="cycle-label">Cycle ' + escapeHtml(grp.cycle_id) + '</span>';
+      html += '<span>' + formatTimestamp(grp.firstTs) + '</span>';
+      html += '<span style="color:var(--text-muted)">(' + grp.events.length + ' events)</span>';
+      html += '</div>';
+      html += '<div class="cycle-events">';
+      for (let e = 0; e < grp.events.length; e++) {
+        html += renderEventRow(grp.events[e], 'event-' + g + '-' + e);
+      }
+      html += '</div></div>';
+    }
+
+    for (let u = 0; u < ungrouped.length; u++) {
+      html += renderEventRow(ungrouped[u], 'event-u-' + u, true);
+    }
+
+    container.innerHTML = html;
+
+    const shown = state.events.length;
+    const totalStr = (state.truncated ? '~' : '') + state.total.toLocaleString();
+    document.getElementById('pagination-info').textContent =
+      'Showing ' + shown + ' of ' + totalStr + ' events';
+    const btn = document.getElementById('load-more-btn');
+    btn.disabled = (shown >= state.total);
+    pBar.style.display = 'flex';
+  }
+
+  function renderEventRow(ev, id, ungroupedClass) {
+    const data = ev.data || {};
+    const outcome = data.outcome || '';
+    const cardKey = data.card_key || '';
+    const isError = outcome === 'failed' ||
+                    ev.event === 'bounce_escalated' ||
+                    (data.exit_code && data.exit_code !== '0');
+
+    let cls = ungroupedClass ? 'event-row ungrouped' : 'event-row';
+    if (isError) cls += ' error-row';
+
+    // data-detail-id is a programmer-controlled value (loop indices only)
+    let html = '<div class="' + cls + '" data-detail-id="' + id + '-data">';
+    html += '<span class="event-ts">' + formatTimestamp(ev.timestamp) + '</span>';
+    html += '<span class="badge badge-runner">' + escapeHtml(ev.runner || '') + '</span>';
+    html += '<span class="badge badge-event">' + escapeHtml(ev.event || '') + '</span>';
+
+    if (cardKey) {
+      html += '<span class="event-card-key">' + escapeHtml(cardKey) + '</span>';
+    }
+
+    if (outcome) {
+      const badgeCls = outcome === 'success' ? 'badge-success' :
+                       outcome === 'failed' ? 'badge-failed' : 'badge-skipped';
+      html += '<span class="badge ' + badgeCls + '">' + escapeHtml(outcome) + '</span>';
+    }
+
+    if (ev.event === 'claude_completed') {
+      const exitCode = data.exit_code || '';
+      const duration = data.duration_s || '';
+      if (exitCode || duration) {
+        html += '<span class="claude-summary">';
+        if (exitCode) {
+          const exitCls = exitCode === '0' ? 'exit-ok' : 'exit-fail';
+          html += 'exit:<span class="' + exitCls + '">' + escapeHtml(exitCode) + '</span>';
+        }
+        if (duration) {
+          html += ' ' + escapeHtml(duration) + 's';
+        }
+        html += '</span>';
+      }
+    }
+
+    const detailParts = [];
+    for (const k in data) {
+      if (k !== 'outcome' && k !== 'card_key' && k !== 'exit_code' && k !== 'duration_s') {
+        detailParts.push(k + '=' + data[k]);
+      }
+    }
+    if (detailParts.length > 0) {
+      html += '<span class="event-detail">' + escapeHtml(detailParts.join(', ')) + '</span>';
+    }
+
+    html += '</div>';
+
+    if (Object.keys(data).length > 0 || ev.cycle_id) {
+      const expanded = {};
+      if (ev.cycle_id) expanded.cycle_id = ev.cycle_id;
+      for (const dk in data) expanded[dk] = data[dk];
+      html += '<div class="event-data-expanded" id="' + id + '-data">' +
+              escapeHtml(JSON.stringify(expanded, null, 2)) + '</div>';
+    }
+
+    return html;
+  }
+
+  // --- Raw logs ---
+  document.getElementById('raw-log-lines').addEventListener('change', function() {
+    state.rawLogLines = parseInt(this.value, 10);
+    fetchRawLogs();
+  });
+  document.getElementById('raw-log-filter').addEventListener('input', debounce(function() {
+    state.rawLogFilter = document.getElementById('raw-log-filter').value;
+    fetchRawLogs();
+  }, 400));
+
+  function fetchRawLogs() {
+    const params = { lines: state.rawLogLines };
+    if (state.rawLogFilter) params.filter = state.rawLogFilter;
+    apiPost('/api/logs', params).then(function(data) {
+      const pre = document.getElementById('raw-log-content');
+      if (data.empty) {
+        pre.textContent = '(No log output yet)';
+      } else {
+        pre.textContent = data.logs;
+        pre.scrollTop = pre.scrollHeight;
+      }
+      const info = document.getElementById('raw-log-info');
+      if (typeof data.total_lines === 'number') {
+        info.textContent = 'Total lines in file: ' + data.total_lines.toLocaleString();
+      } else {
+        info.textContent = '';
+      }
+    }).catch(function(err) {
+      document.getElementById('raw-log-content').textContent =
+        'Failed to load logs: ' + err.message;
+    });
+  }
+
+  // --- Analytics ---
+  function fetchAnalytics() {
+    apiPost('/api/analytics', {card_key: state.analyticsCardKey}).then(function(data) {
+      state.analytics = data.analytics || null;
+      renderAnalytics();
+    }).catch(function(err) {
+      document.getElementById('analytics-content').innerHTML =
+        '<div class="status-msg">Failed to load analytics: ' + escapeHtml(err.message) + '</div>';
+    });
+  }
+
+  // --- Team Analytics ---
+  function fetchTeamAnalytics() {
+    var container = document.getElementById('team-analytics-content');
+    fetch('/api/team-analytics', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Session-Token': TOKEN
+      },
+      body: JSON.stringify({})
+    }).then(function(r) {
+      if (r.status === 403) {
+        var tab = document.getElementById('tab-team-analytics');
+        if (tab) tab.style.display = 'none';
+        var view = document.getElementById('view-team-analytics');
+        if (view) view.classList.add('hidden');
+        if (state.view === 'team-analytics') switchTab('analytics');
+        return null;
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function(data) {
+      if (!data) return;
+      var tab = document.getElementById('tab-team-analytics');
+      if (tab) tab.style.display = '';
+      renderTeamAnalytics(data.analytics || null);
+    }).catch(function(err) {
+      container.innerHTML = '<div class="status-msg">Failed to load team analytics: '
+        + escapeHtml(err.message) + '</div>';
+    });
+  }
+
+  function renderTeamAnalytics(a) {
+    var container = document.getElementById('team-analytics-content');
+    if (!a) {
+      container.innerHTML = '<div class="status-msg">No team analytics data available</div>';
+      return;
+    }
+
+    var meta = a.meta || {};
+    var html = '';
+
+    if (meta.insufficient_data) {
+      html += '<div class="analytics-panel"><div class="analytics-muted">'
+        + 'Not enough data to compute team analytics yet — at least one merged PR is required.'
+        + '</div></div>';
+    }
+    if (meta.truncated) {
+      html += '<div class="analytics-panel"><div class="analytics-muted">'
+        + 'Event log was truncated to the most recent 5000 entries; older sprints may be missing.'
+        + '</div></div>';
+    }
+
+    // Cards per sprint
+    html += '<div class="analytics-panel"><h4>Cards per Sprint</h4>';
+    var cps = a.cards_per_sprint || [];
+    if (cps.length) {
+      var maxCount = 0;
+      for (var i = 0; i < cps.length; i++) {
+        if (cps[i].count > maxCount) maxCount = cps[i].count;
+      }
+      for (var i = 0; i < cps.length; i++) {
+        var sp = cps[i];
+        var w = maxCount ? Math.round((sp.count / maxCount) * 100) : 0;
+        html += '<div style="margin-bottom:8px">'
+          + '<div style="display:flex;justify-content:space-between;font-size:.85rem">'
+          + '<span>Sprint ' + sp.sprint_index + ' (' + escapeHtml(formatDate(sp.start)) + ' → ' + escapeHtml(formatDate(sp.end)) + ')</span>'
+          + '<span style="color:var(--text-muted)">' + sp.count + ' cards</span>'
+          + '</div>'
+          + '<div class="analytics-bar"><div class="analytics-bar-fill" style="width:' + w + '%;background:var(--accent)"></div></div>'
+          + '</div>';
+      }
+    } else {
+      html += '<div class="analytics-muted">No sprint data yet</div>';
+    }
+    html += '</div>';
+
+    // Average cycle time
+    html += '<div class="analytics-panel"><h4>Cycle Time (card created → PR merged)</h4>';
+    var cyc = a.avg_cycle_time_seconds || {overall: 0, per_sprint: []};
+    html += '<div class="analytics-grid">'
+      + '<div class="analytics-stat"><div class="analytics-stat-label">Overall avg</div>'
+      + '<div class="analytics-stat-value">' + formatDuration(cyc.overall) + '</div></div>'
+      + '</div>';
+    if (cyc.per_sprint && cyc.per_sprint.length) {
+      html += '<table class="analytics-table"><thead><tr><th>Sprint</th><th>Window</th><th>Cards</th><th>Avg cycle</th></tr></thead><tbody>';
+      for (var i = 0; i < cyc.per_sprint.length; i++) {
+        var sp = cyc.per_sprint[i];
+        html += '<tr><td>' + sp.sprint_index + '</td>'
+          + '<td>' + escapeHtml(formatDate(sp.start)) + ' → ' + escapeHtml(formatDate(sp.end)) + '</td>'
+          + '<td>' + sp.cards_completed + '</td>'
+          + '<td>' + formatDuration(sp.avg_cycle_time_seconds) + '</td></tr>';
+      }
+      html += '</tbody></table>';
+    }
+    html += '</div>';
+
+    // Bounce rate by runner
+    html += '<div class="analytics-panel"><h4>Bounce Rate by Runner</h4>';
+    var br = a.bounce_rate_by_runner || {per_runner: {}, totals: {bounces: 0, card_attempts: 0, rate: 0.0}};
+    var perRunner = br.per_runner || {};
+    var runnerNames = Object.keys(perRunner);
+    if (runnerNames.length) {
+      html += '<table class="analytics-table"><thead><tr><th>Runner</th><th>Attempts</th><th>Bounces</th><th>Rate</th></tr></thead><tbody>';
+      runnerNames.sort();
+      for (var i = 0; i < runnerNames.length; i++) {
+        var rn = runnerNames[i];
+        var b = perRunner[rn];
+        html += '<tr><td>' + escapeHtml(rn) + '</td><td>' + b.card_attempts + '</td><td style="color:var(--warning)">' + b.bounces + '</td><td>' + b.rate + '%</td></tr>';
+      }
+      var t = br.totals || {bounces: 0, card_attempts: 0, rate: 0.0};
+      html += '<tr style="font-weight:600;border-top:1px solid var(--border)"><td>Total</td><td>' + t.card_attempts + '</td><td>' + t.bounces + '</td><td>' + t.rate + '%</td></tr>';
+      html += '</tbody></table>';
+    } else {
+      html += '<div class="analytics-muted">No bounce data yet</div>';
+    }
+    html += '</div>';
+
+    // Top failure types
+    html += '<div class="analytics-panel"><h4>Top Failure Types</h4>';
+    var ft = a.top_failure_types || [];
+    if (ft.length) {
+      var maxFt = ft[0].count || 1;
+      for (var i = 0; i < ft.length; i++) {
+        var f = ft[i];
+        var w = Math.round((f.count / maxFt) * 100);
+        html += '<div style="margin-bottom:8px">'
+          + '<div style="display:flex;justify-content:space-between;font-size:.85rem">'
+          + '<span>' + escapeHtml(f.label) + '</span>'
+          + '<span style="color:var(--text-muted)">' + f.count + '</span>'
+          + '</div>'
+          + '<div class="analytics-bar"><div class="analytics-bar-fill" style="width:' + w + '%;background:var(--error)"></div></div>'
+          + '</div>';
+      }
+    } else {
+      html += '<div class="analytics-muted">No failures recorded</div>';
+    }
+    html += '</div>';
+
+    // Cost per sprint (Claude wall-clock time)
+    html += '<div class="analytics-panel"><h4>Claude Time per Sprint</h4>';
+    if (meta.no_cost_data) {
+      html += '<div class="analytics-muted">No cost data — claude_completed events are missing duration_s.</div>';
+    }
+    var cps2 = a.cost_per_sprint || [];
+    if (cps2.length) {
+      var maxCost = 0;
+      for (var i = 0; i < cps2.length; i++) {
+        if (cps2[i].total_seconds > maxCost) maxCost = cps2[i].total_seconds;
+      }
+      for (var i = 0; i < cps2.length; i++) {
+        var sp = cps2[i];
+        var w = maxCost ? Math.round((sp.total_seconds / maxCost) * 100) : 0;
+        html += '<div style="margin-bottom:8px">'
+          + '<div style="display:flex;justify-content:space-between;font-size:.85rem">'
+          + '<span>Sprint ' + sp.sprint_index + ' (' + escapeHtml(formatDate(sp.start)) + ' → ' + escapeHtml(formatDate(sp.end)) + ')</span>'
+          + '<span style="color:var(--text-muted)">' + formatDuration(sp.total_seconds) + '</span>'
+          + '</div>'
+          + '<div class="analytics-bar"><div class="analytics-bar-fill" style="width:' + w + '%;background:var(--warning)"></div></div>'
+          + '</div>';
+      }
+    } else if (!meta.no_cost_data) {
+      html += '<div class="analytics-muted">No cost data yet</div>';
+    }
+    html += '</div>';
+
+    // Trend series — combined sparkline of cards_processed
+    html += '<div class="analytics-panel"><h4>Trend (oldest → newest)</h4>';
+    var ts = a.trend_series || [];
+    if (ts.length) {
+      var maxCardsTrend = 0;
+      for (var i = 0; i < ts.length; i++) {
+        if (ts[i].cards_processed > maxCardsTrend) maxCardsTrend = ts[i].cards_processed;
+      }
+      html += '<table class="analytics-table"><thead><tr><th>Sprint</th><th>Cards</th><th>Avg cycle</th><th>Bounces</th><th>Claude time</th></tr></thead><tbody>';
+      for (var i = 0; i < ts.length; i++) {
+        var t = ts[i];
+        html += '<tr><td>' + t.sprint_index + '</td>'
+          + '<td>' + t.cards_processed + '</td>'
+          + '<td>' + formatDuration(t.avg_cycle_time_seconds) + '</td>'
+          + '<td>' + t.bounce_count + '</td>'
+          + '<td>' + formatDuration(t.cost_seconds) + '</td></tr>';
+      }
+      html += '</tbody></table>';
+    } else {
+      html += '<div class="analytics-muted">No trend data yet</div>';
+    }
+    html += '</div>';
+
+    container.innerHTML = html;
+  }
+
+  function formatDate(iso) {
+    if (!iso) return '';
+    try {
+      var d = new Date(iso);
+      return d.toISOString().slice(0, 10);
+    } catch (e) {
+      return iso;
+    }
+  }
+
+  function formatDuration(seconds) {
+    if (seconds == null || seconds <= 0) return '0s';
+    if (seconds < 60) return Math.round(seconds) + 's';
+    if (seconds < 3600) return Math.floor(seconds / 60) + 'm ' + Math.round(seconds % 60) + 's';
+    var h = Math.floor(seconds / 3600);
+    var m = Math.floor((seconds % 3600) / 60);
+    return h + 'h ' + m + 'm';
+  }
+
+  function renderAnalytics() {
+    var container = document.getElementById('analytics-content');
+    var a = state.analytics;
+    if (!a) {
+      container.innerHTML = '<div class="status-msg">No analytics data available</div>';
+      return;
+    }
+
+    var html = '';
+
+    // Cycle Efficiency
+    html += '<div class="analytics-panel"><h4>Cycle Efficiency</h4>';
+    if (a.cycle_efficiency && a.cycle_efficiency.total_cycles > 0) {
+      var ce = a.cycle_efficiency;
+      html += '<div class="analytics-grid">' +
+        '<div class="analytics-stat"><div class="analytics-stat-label">Active</div><div class="analytics-stat-value" style="color:var(--success)">' + ce.active_cycles + ' (' + ce.active_percentage + '%)</div></div>' +
+        '<div class="analytics-stat"><div class="analytics-stat-label">Idle</div><div class="analytics-stat-value" style="color:var(--text-muted)">' + ce.idle_cycles + ' (' + ce.idle_percentage + '%)</div></div>' +
+        '<div class="analytics-stat"><div class="analytics-stat-label">Rate Limited</div><div class="analytics-stat-value" style="color:var(--warning)">' + ce.rate_limited_cycles + ' (' + ce.rate_limited_percentage + '%)</div></div>' +
+        '<div class="analytics-stat"><div class="analytics-stat-label">Total</div><div class="analytics-stat-value">' + ce.total_cycles + '</div></div>' +
+        '</div>';
+      var activeW = Math.round(ce.active_percentage);
+      var rlW = Math.round(ce.rate_limited_percentage);
+      html += '<div class="analytics-bar"><div class="analytics-bar-fill" style="width:' + activeW + '%;background:var(--success)"></div><div class="analytics-bar-fill" style="width:' + rlW + '%;background:var(--warning)"></div></div>';
+    } else {
+      html += '<div class="analytics-muted">Not enough data</div>';
+    }
+    html += '</div>';
+
+    // Runner Health
+    html += '<div class="analytics-panel"><h4>Runner Health</h4>';
+    if (a.runner_health && Object.keys(a.runner_health).length > 0) {
+      html += '<table class="analytics-table"><thead><tr><th>Runner</th><th>Success</th><th>Failed</th><th>Skipped</th><th>Rate</th><th>Avg Claude</th><th>Trend</th></tr></thead><tbody>';
+      var order = a.runner_order || [];
+      var runners = Object.keys(a.runner_health).sort(function(x, y) {
+        var xi = order.indexOf(x), yi = order.indexOf(y);
+        if (xi === -1) xi = 9999;
+        if (yi === -1) yi = 9999;
+        return xi - yi;
+      });
+      for (var i = 0; i < runners.length; i++) {
+        var rn = runners[i];
+        var rh = a.runner_health[rn];
+        var trendIcon = rh.trend === 'improving' ? '\u2191' : rh.trend === 'degrading' ? '\u2193' : '\u2192';
+        var trendColor = rh.trend === 'improving' ? 'var(--success)' : rh.trend === 'degrading' ? 'var(--error)' : 'var(--text-muted)';
+        html += '<tr><td>' + escapeHtml(rn) + '</td><td style="color:var(--success)">' + rh.success + '</td><td style="color:var(--error)">' + rh.failed + '</td><td style="color:var(--warning)">' + rh.skipped + '</td><td>' + rh.success_rate + '%</td><td>' + (rh.avg_claude_seconds > 0 ? rh.avg_claude_seconds + 's' : '-') + '</td><td style="color:' + trendColor + '">' + trendIcon + '</td></tr>';
+      }
+      html += '</tbody></table>';
+    } else {
+      html += '<div class="analytics-muted">Not enough data</div>';
+    }
+    html += '</div>';
+
+    // Bottleneck Detection
+    html += '<div class="analytics-panel"><h4>Bottleneck Detection</h4>';
+    if (a.bottleneck_detection && a.bottleneck_detection.length > 0) {
+      var maxDur = a.bottleneck_detection[0].avg_duration_seconds || 1;
+      for (var bi = 0; bi < a.bottleneck_detection.length; bi++) {
+        var bn = a.bottleneck_detection[bi];
+        var barW = Math.round((bn.avg_duration_seconds / maxDur) * 100);
+        html += '<div style="margin-bottom:8px"><div style="display:flex;justify-content:space-between;font-size:0.85rem"><span>' + escapeHtml(bn.runner) + '</span><span style="color:var(--text-muted)">' + bn.avg_duration_seconds + 's avg | ' + bn.failure_rate + '% fail | ' + bn.total_cards + ' cards</span></div><div class="analytics-bar"><div class="analytics-bar-fill" style="width:' + barW + '%;background:var(--accent)"></div></div></div>';
+      }
+    } else {
+      html += '<div class="analytics-muted">Not enough data</div>';
+    }
+    html += '</div>';
+
+    // Rate Limit Impact
+    html += '<div class="analytics-panel"><h4>Rate Limit Impact</h4>';
+    if (a.rate_limit_impact && a.rate_limit_impact.total_cycles_affected > 0) {
+      var rl = a.rate_limit_impact;
+      html += '<div class="analytics-grid">' +
+        '<div class="analytics-stat"><div class="analytics-stat-label">Time Lost</div><div class="analytics-stat-value" style="color:var(--error)">' + formatDuration(rl.total_time_lost_seconds) + '</div></div>' +
+        '<div class="analytics-stat"><div class="analytics-stat-label">Cycles Affected</div><div class="analytics-stat-value">' + rl.total_cycles_affected + '</div></div>' +
+        '<div class="analytics-stat"><div class="analytics-stat-label">% of Cycles</div><div class="analytics-stat-value">' + rl.percentage_of_cycles + '%</div></div>' +
+        '</div>';
+    } else {
+      html += '<div class="analytics-muted">No rate limiting detected</div>';
+    }
+    html += '</div>';
+
+    // Card Journey
+    html += '<div class="analytics-panel"><h4>Card Journey</h4>' +
+      '<div class="search-bar">' +
+      '<input type="text" id="analytics-card-input" placeholder="e.g. SF-42" value="' + escapeHtml(state.analyticsCardKey) + '" />' +
+      '<button id="analytics-card-search-btn">Search</button>' +
+      '</div>';
+    if (a.card_journey && a.card_journey.total_events > 0) {
+      var cj = a.card_journey;
+      html += '<div style="font-size:0.8rem;color:var(--text-muted);margin-bottom:8px">' + cj.total_events + ' events | Total wall clock: ' + formatDuration(cj.total_wall_clock_seconds) + '</div>';
+      for (var ci = 0; ci < cj.events.length; ci++) {
+        var cev = cj.events[ci];
+        var durLabel = cev.seconds_since_previous != null ? '<span class="timeline-duration">' + formatDuration(cev.seconds_since_previous) + ' since prev</span>' : '';
+        var outcomeColor = cev.outcome === 'success' ? 'var(--success)' : cev.outcome === 'failed' ? 'var(--error)' : 'var(--text-muted)';
+        html += '<div class="timeline-event"><div><strong style="color:var(--text)">' + escapeHtml(cev.runner) + '</strong> <span style="color:' + outcomeColor + '">' + escapeHtml(cev.outcome) + '</span><br/><span style="font-size:0.75rem;color:var(--text-muted)">' + escapeHtml(cev.timestamp) + '</span><br/>' + durLabel + '</div></div>';
+      }
+    } else if (state.analyticsCardKey) {
+      html += '<div class="analytics-muted">No events found for ' + escapeHtml(state.analyticsCardKey) + '</div>';
+    } else {
+      html += '<div class="analytics-muted">Enter a card key to view its journey</div>';
+    }
+    html += '</div>';
+
+    container.innerHTML = html;
+
+    var searchBtn = document.getElementById('analytics-card-search-btn');
+    var searchInput = document.getElementById('analytics-card-input');
+    if (searchBtn) {
+      searchBtn.addEventListener('click', function() {
+        var input = document.getElementById('analytics-card-input');
+        state.analyticsCardKey = input ? input.value.trim() : '';
+        fetchAnalytics();
+      });
+    }
+    if (searchInput) {
+      searchInput.focus();
+      searchInput.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') {
+          state.analyticsCardKey = this.value.trim();
+          fetchAnalytics();
+        }
+      });
+    }
+  }
+
+  // --- Utilities ---
+  function formatTimestamp(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(ts).toLocaleString();
+    } catch (e) {
+      return ts;
+    }
+  }
+
+  function escapeHtml(str) {
+    if (!str) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // --- Initial load ---
+  if (state.view === 'rawlogs') {
+    switchTab('rawlogs');
+  } else if (state.view === 'analytics') {
+    fetchAnalytics();
+  } else {
+    fetchEvents();
+  }
+
+  // apiPost is defined above (line 716) using TOKEN from the session meta tag
+
+  const runnerSelect = document.getElementById('ph-runner');
+  const loadBtn = document.getElementById('ph-load');
+  const tableEl = document.getElementById('ph-table');
+  const bodyEl = document.getElementById('ph-body');
+  const emptyEl = document.getElementById('ph-empty');
+  const errorEl = document.getElementById('ph-error');
+  const overlay = document.getElementById('ph-overlay');
+  const overlayTitle = document.getElementById('ph-overlay-title');
+  const overlayContent = document.getElementById('ph-overlay-content');
+  const overlayClose = document.getElementById('ph-overlay-close');
+
+  (async function populateRunners() {
+    try {
+      var data = await apiPost('/api/dashboard', {});
+      var runners = data.enabled_runners || [];
+      runners.forEach(function(r) {
+        var opt = document.createElement('option');
+        opt.value = r.name;
+        opt.textContent = r.name;
+        runnerSelect.appendChild(opt);
+      });
+    } catch (e) {
+      /* dashboard unavailable — dropdown stays empty */
+    }
+  })();
+
+  loadBtn.addEventListener('click', async function() {
+    const runner = runnerSelect.value;
+    if (!runner) return;
+    tableEl.style.display = 'none';
+    emptyEl.style.display = 'none';
+    errorEl.style.display = 'none';
+    try {
+      const data = await apiPost('/api/prompt-history', { runner: runner });
+      if (!data.success) {
+        errorEl.textContent = data.message || 'Failed to load versions';
+        errorEl.style.display = 'block';
+        return;
+      }
+      const versions = data.versions || [];
+      if (versions.length === 0) {
+        emptyEl.style.display = 'block';
+        return;
+      }
+      bodyEl.replaceChildren();
+      versions.forEach(function(v) {
+        var tr = document.createElement('tr');
+        tr.style.borderBottom = '1px solid var(--border)';
+        var tdTs = document.createElement('td');
+        tdTs.style.padding = '8px 12px';
+        tdTs.textContent = v.timestamp;
+        var tdHash = document.createElement('td');
+        tdHash.style.padding = '8px 12px';
+        tdHash.style.fontFamily = 'monospace';
+        tdHash.textContent = (v.hash || '').substring(0, 12);
+        var tdSize = document.createElement('td');
+        tdSize.style.cssText = 'text-align:right;padding:8px 12px';
+        tdSize.textContent = String(v.size || 0);
+        var tdAction = document.createElement('td');
+        tdAction.style.cssText = 'text-align:center;padding:8px 12px';
+        var btn = document.createElement('button');
+        btn.className = 'ph-view';
+        btn.dataset.runner = runner;
+        btn.dataset.version = v.timestamp;
+        btn.style.cssText = 'background:none;border:1px solid var(--accent);color:var(--accent);border-radius:4px;padding:2px 10px;cursor:pointer;font-size:.8125rem';
+        btn.textContent = 'View';
+        tdAction.appendChild(btn);
+        tr.appendChild(tdTs);
+        tr.appendChild(tdHash);
+        tr.appendChild(tdSize);
+        tr.appendChild(tdAction);
+        bodyEl.appendChild(tr);
+      });
+      tableEl.style.display = 'block';
+    } catch (e) {
+      errorEl.textContent = 'Request failed: ' + e.message;
+      errorEl.style.display = 'block';
+    }
+  });
+
+  document.addEventListener('click', async function(e) {
+    if (!e.target.classList.contains('ph-view')) return;
+    const runner = e.target.dataset.runner;
+    const version = e.target.dataset.version;
+    try {
+      const data = await apiPost('/api/prompt-version', { runner: runner, version: version });
+      if (!data.success) {
+        alert(data.message || 'Failed to load version content');
+        return;
+      }
+      overlayTitle.textContent = runner + ' @ ' + version;
+      overlayContent.textContent = data.content || '';
+      overlay.style.display = 'block';
+    } catch (e2) {
+      alert('Request failed: ' + e2.message);
+    }
+  });
+
+  overlayClose.addEventListener('click', function() {
+    overlay.style.display = 'none';
+  });
+
+  overlay.addEventListener('click', function(e) {
+    if (e.target === overlay) overlay.style.display = 'none';
+  });
+})();
+</script>
+</body>
+</html>

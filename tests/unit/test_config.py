@@ -1,6 +1,30 @@
 """Unit tests for sortafit.config — port of tests/unit/config.bats"""
+import subprocess
+from unittest.mock import patch
+
 import pytest
+
 from sortafit.config import Config, ConfigError, load_config, parse_env_file
+
+
+
+def _make_git_repo(path):
+    """Create a minimal git repository at the given path.
+
+    The initial branch is forced to ``main`` so the SF-38 base-branch
+    validator is satisfied on git versions that default to ``master``
+    (e.g. the CI runner's git 2.53.0 without ``init.defaultBranch``
+    configured).
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "--quiet"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=path, check=True)
+    (path / ".gitkeep").touch()
+    subprocess.run(["git", "add", "."], cwd=path, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=path, check=True)
+    subprocess.run(["git", "branch", "-M", "main"], cwd=path, check=True)
+    return path
 
 
 def _write_valid_env(sorta_root, target_repo):
@@ -143,3 +167,815 @@ class TestLoadConfig:
         with pytest.raises(ConfigError, match="BOARD_API_TOKEN"):
             load_config(env, test_env)
 
+    def test_deps_chain_enabled_true(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nDEPS_CHAIN_ENABLED=true\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.deps_chain_enabled is True
+
+    def test_deps_chain_enabled_false(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nDEPS_CHAIN_ENABLED=false\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.deps_chain_enabled is False
+
+    def test_deps_chain_enabled_default(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(env, test_env)
+        assert config.deps_chain_enabled is False
+
+    def test_dry_run_default_false(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(env, test_env)
+        assert config.dry_run is False
+
+    def test_dry_run_true(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nDRY_RUN=true\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.dry_run is True
+
+    def test_dry_run_false_explicit(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nDRY_RUN=false\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.dry_run is False
+
+    def test_runner_bounce_to_architect_loaded(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nRUNNER_BOUNCE_TO_ARCHITECT=10071\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.runner_bounce_to_architect == "10071"
+
+    def test_runner_bounce_to_architect_default_empty(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.runner_bounce_to_architect == ""
+
+
+class TestConflictPreventionParsing:
+    """CONFLICT_PREVENTION env parsing — defaults to True, explicit values respected."""
+
+    def test_default_is_true(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.conflict_prevention is True
+
+    def test_explicit_true(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nCONFLICT_PREVENTION=true\n")
+        config = load_config(env, test_env)
+        assert config.conflict_prevention is True
+
+    def test_explicit_false(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nCONFLICT_PREVENTION=false\n")
+        config = load_config(env, test_env)
+        assert config.conflict_prevention is False
+
+    def test_max_diff_files_loads_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nMAX_DIFF_FILES=50\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.max_diff_files == 50
+
+    def test_max_diff_lines_loads_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nMAX_DIFF_LINES=2000\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.max_diff_lines == 2000
+
+    def test_max_diff_defaults_to_zero(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(env, test_env)
+        assert config.max_diff_files == 0
+        assert config.max_diff_lines == 0
+
+    def test_setup_cmd_defaults_empty(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(env, test_env)
+        assert config.setup_cmd == ""
+
+    def test_setup_cmd_loads_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nSETUP_CMD=cd frontend/app && npm ci\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.setup_cmd == "cd frontend/app && npm ci"
+
+    def test_permission_precheck_defaults_true(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(env, test_env)
+        assert config.permission_precheck is True
+
+    def test_permission_precheck_explicit_false(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nPERMISSION_PRECHECK=false\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.permission_precheck is False
+
+    def test_machine_id_populated(self, test_env, test_git_repo):
+        import re
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.machine_id != ""
+        assert re.match(r"^[0-9a-f]{32}$", config.machine_id)
+
+    def test_team_analytics_default_true(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.team_analytics_enabled is True
+
+    def test_team_analytics_explicit_false(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nTEAM_ANALYTICS_ENABLED=false\n")
+        config = load_config(env, test_env)
+        assert config.team_analytics_enabled is False
+
+    def test_sprint_length_days_default(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.sprint_length_days == 14
+
+    def test_sprint_length_days_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nSPRINT_LENGTH_DAYS=7\n")
+        config = load_config(env, test_env)
+        assert config.sprint_length_days == 7
+
+    def test_sprint_length_days_invalid_falls_back_to_default(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nSPRINT_LENGTH_DAYS=not-a-number\n")
+        config = load_config(env, test_env)
+        assert config.sprint_length_days == 14
+
+    def test_sprint_length_days_clamped_to_minimum(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nSPRINT_LENGTH_DAYS=0\n")
+        config = load_config(env, test_env)
+        assert config.sprint_length_days == 1
+
+    def test_slack_webhook_url_default_empty(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.slack_webhook_url == ""
+
+    def test_slack_webhook_url_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            "\nSLACK_WEBHOOK_URL=https://hooks.slack.com/services/T0/B0/xxx\n"
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.slack_webhook_url == "https://hooks.slack.com/services/T0/B0/xxx"
+
+    def test_slack_webhook_url_strips_whitespace(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            '\nSLACK_WEBHOOK_URL="  https://hooks.slack.com/services/T0/B0/xxx  "\n'
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.slack_webhook_url == "https://hooks.slack.com/services/T0/B0/xxx"
+
+    def test_teams_webhook_url_default_empty(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.teams_webhook_url == ""
+
+    def test_teams_webhook_url_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            "\nTEAMS_WEBHOOK_URL=https://outlook.office.com/webhook/abc\n"
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.teams_webhook_url == "https://outlook.office.com/webhook/abc"
+
+    def test_teams_webhook_url_strips_whitespace(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            '\nTEAMS_WEBHOOK_URL="  https://outlook.office.com/webhook/abc  "\n'
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.teams_webhook_url == "https://outlook.office.com/webhook/abc"
+
+    def test_anthropic_api_key_default_empty(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.anthropic_api_key == ""
+
+    def test_anthropic_api_key_loaded_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nANTHROPIC_API_KEY=sk-ant-test-do-not-use\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.anthropic_api_key == "sk-ant-test-do-not-use"
+
+    def test_anthropic_api_key_whitespace_treated_as_empty(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + '\nANTHROPIC_API_KEY="   "\n'
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.anthropic_api_key == ""
+
+    def test_anthropic_api_key_padding_stripped(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + '\nANTHROPIC_API_KEY="  sk-ant-padded  "\n'
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.anthropic_api_key == "sk-ant-padded"
+
+class TestTargetReposParsing:
+    """Tests for the TARGET_REPOS / DEFAULT_REPO multi-repo registry parser."""
+
+    def test_no_target_repos_is_backward_compatible(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.target_repos == {}
+        assert config.default_repo == ""
+        assert config.target_repo == str(test_git_repo)
+
+    def test_single_entry_resolves(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f"\nTARGET_REPOS=primary={test_git_repo}\nDEFAULT_REPO=primary\n"
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.target_repos == {"primary": str(test_git_repo)}
+        assert config.default_repo == "primary"
+
+    def test_two_entries_resolve(self, test_env, test_git_repo, tmp_path):
+        repo_b = _make_git_repo(tmp_path / "repo-b")
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f"\nTARGET_REPOS=frontend={test_git_repo},backend={repo_b}\n"
+            f"DEFAULT_REPO=frontend\n"
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.target_repos == {
+            "frontend": str(test_git_repo),
+            "backend": str(repo_b),
+        }
+        assert config.default_repo == "frontend"
+
+    def test_whitespace_around_labels_and_paths_stripped(
+        self, test_env, test_git_repo, tmp_path
+    ):
+        repo_b = _make_git_repo(tmp_path / "repo-b")
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f'\nTARGET_REPOS="  frontend  =  {test_git_repo}  ,  backend  =  {repo_b}  "\n'
+            f"DEFAULT_REPO=frontend\n"
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.target_repos == {
+            "frontend": str(test_git_repo),
+            "backend": str(repo_b),
+        }
+
+    def test_relative_path_fails(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            "\nTARGET_REPOS=frontend=./relative\n"
+        )
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="absolute path"):
+            load_config(env, test_env)
+
+    def test_nonexistent_path_fails(self, test_env, test_git_repo, tmp_path):
+        nonexistent = str(tmp_path / "nonexistent" / "path")
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f"\nTARGET_REPOS=frontend={nonexistent}\n"
+        )
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="does not exist"):
+            load_config(env, test_env)
+
+    def test_non_git_path_fails(self, test_env, test_git_repo, tmp_path):
+        non_git = tmp_path / "not-a-repo"
+        non_git.mkdir()
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f"\nTARGET_REPOS=frontend={non_git}\n"
+        )
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="not a git repository"):
+            load_config(env, test_env)
+
+    def test_malformed_entry_no_equals_fails(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + f"\nTARGET_REPOS=frontend{test_git_repo}\n"
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="malformed"):
+            load_config(env, test_env)
+
+    def test_empty_label_fails(self, test_env, test_git_repo):
+        # Use leading whitespace before "=" so the structural empty-label
+        # check fires regardless of platform path syntax (the previous
+        # variant "==/<path>" was brittle on Windows).
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + '\nTARGET_REPOS="   = /tmp/repo"\n'
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="empty label"):
+            load_config(env, test_env)
+
+    def test_empty_path_fails(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nTARGET_REPOS=frontend=\n"
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="empty path"):
+            load_config(env, test_env)
+
+    def test_invalid_label_character_fails(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f"\nTARGET_REPOS=front end={test_git_repo}\n"
+        )
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="label.*invalid"):
+            load_config(env, test_env)
+
+    def test_duplicate_label_fails(self, test_env, test_git_repo, tmp_path):
+        repo_b = _make_git_repo(tmp_path / "repo-b")
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f"\nTARGET_REPOS=frontend={test_git_repo},frontend={repo_b}\n"
+        )
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="duplicate"):
+            load_config(env, test_env)
+
+    def test_default_repo_not_in_registry_fails(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f"\nTARGET_REPOS=frontend={test_git_repo}\nDEFAULT_REPO=backend\n"
+        )
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="DEFAULT_REPO"):
+            load_config(env, test_env)
+
+    def test_default_repo_empty_when_registry_present_is_allowed(
+        self, test_env, test_git_repo
+    ):
+        """Empty DEFAULT_REPO is allowed (the registry can exist without a default)."""
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            f"\nTARGET_REPOS=frontend={test_git_repo}\n"
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.target_repos == {"frontend": str(test_git_repo)}
+        assert config.default_repo == ""
+
+    def test_empty_target_repos_returns_empty_registry(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nTARGET_REPOS=\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.target_repos == {}
+        assert config.default_repo == ""
+
+    def test_default_repo_without_target_repos_fails(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nDEFAULT_REPO=frontend\n"
+        env.write_text(text)
+        with pytest.raises(ConfigError, match="TARGET_REPOS is empty"):
+            load_config(env, test_env)
+
+class TestBaseBranchValidation:
+    """SF-38: ``git_base_branch`` must exist in every registered repo."""
+
+    def _make_repo_with_branch(self, path, branch_name):
+        """Make a git repo and rename its initial branch to ``branch_name``."""
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "--quiet"], cwd=path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=path, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=path, check=True)
+        (path / ".gitkeep").touch()
+        subprocess.run(["git", "add", "."], cwd=path, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=path, check=True)
+        # Rename whatever the default initial branch is to the target name.
+        subprocess.run(
+            ["git", "branch", "-M", branch_name],
+            cwd=path, check=True,
+        )
+        return path
+
+    def _make_repo_without_target_branch(self, path):
+        """Make a git repo whose only branch is named ``other-branch``."""
+        return self._make_repo_with_branch(path, "other-branch")
+
+    def test_passes_when_branch_exists_in_every_repo(
+        self, test_env, tmp_path,
+    ):
+        repo_a = self._make_repo_with_branch(tmp_path / "repo-a", "main")
+        repo_b = self._make_repo_with_branch(tmp_path / "repo-b", "main")
+        env = _write_valid_env(test_env, str(repo_a))
+        env.write_text(
+            env.read_text().rstrip() + (
+                f"\nGIT_BASE_BRANCH=main"
+                f"\nTARGET_REPOS=frontend={repo_a},backend={repo_b}\n"
+            )
+        )
+        config = load_config(env, test_env)
+        assert config.git_base_branch == "main"
+        assert config.target_repos == {
+            "frontend": str(repo_a),
+            "backend": str(repo_b),
+        }
+
+    def test_fails_when_branch_missing_in_one_repo(
+        self, test_env, tmp_path,
+    ):
+        repo_a = self._make_repo_with_branch(tmp_path / "repo-a", "main")
+        repo_b = self._make_repo_without_target_branch(tmp_path / "repo-b")
+        env = _write_valid_env(test_env, str(repo_a))
+        env.write_text(
+            env.read_text().rstrip() + (
+                f"\nGIT_BASE_BRANCH=main"
+                f"\nTARGET_REPOS=frontend={repo_a},backend={repo_b}\n"
+            )
+        )
+        with pytest.raises(ConfigError, match="Base branch 'main'"):
+            load_config(env, test_env)
+
+    def test_error_lists_every_offending_repo(
+        self, test_env, tmp_path,
+    ):
+        """The error must aggregate every failing repo, not stop at the first."""
+        repo_a = self._make_repo_without_target_branch(tmp_path / "repo-a")
+        repo_b = self._make_repo_without_target_branch(tmp_path / "repo-b")
+        env = _write_valid_env(test_env, str(repo_a))
+        env.write_text(
+            env.read_text().rstrip() + (
+                f"\nGIT_BASE_BRANCH=main"
+                f"\nTARGET_REPOS=frontend={repo_a},backend={repo_b}\n"
+            )
+        )
+        with pytest.raises(ConfigError) as excinfo:
+            load_config(env, test_env)
+        message = str(excinfo.value)
+        assert "frontend" in message
+        assert "backend" in message
+
+    def test_single_repo_skips_base_branch_validation(
+        self, test_env, test_git_repo,
+    ):
+        """When TARGET_REPOS is empty, the new validation must not run.
+
+        ``test_git_repo`` may not have a ``main`` branch (the fixture's
+        default branch can vary by git version), so this also documents
+        that single-repo deployments aren't subject to the new check.
+        """
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text() + "\nGIT_BASE_BRANCH=does-not-exist\n"
+        env.write_text(text)
+        # Must NOT raise, even though the branch doesn't exist locally.
+        config = load_config(env, test_env)
+        assert config.git_base_branch == "does-not-exist"
+
+    def test_branch_only_on_origin_passes(
+        self, test_env, tmp_path,
+    ):
+        """``origin/<branch>`` is sufficient even if there's no local branch."""
+        repo_a = self._make_repo_with_branch(tmp_path / "repo-a", "main")
+        env = _write_valid_env(test_env, str(repo_a))
+        env.write_text(
+            env.read_text().rstrip() + (
+                f"\nGIT_BASE_BRANCH=main-from-remote"
+                f"\nTARGET_REPOS=frontend={repo_a}\n"
+            )
+        )
+        # Mock subprocess.run for ``rev-parse`` so we can simulate the
+        # case where the local branch is missing but origin/<branch>
+        # resolves. We have to be careful not to break the other git
+        # invocations that happen earlier in load_config.
+        from sortafit import config as config_module
+        real_run = subprocess.run
+
+        def _fake_run(cmd, *args, **kwargs):
+            # Only intercept ``rev-parse --verify`` calls to the registered
+            # repo; let everything else pass through.
+            if (
+                len(cmd) >= 5
+                and cmd[0] == "git"
+                and cmd[1] == "-C"
+                and cmd[3] == "rev-parse"
+                and cmd[4] == "--verify"
+            ):
+                target = cmd[5] if len(cmd) > 5 else ""
+                if target == "main-from-remote":
+                    return MagicMock(returncode=1, stdout="", stderr="")
+                if target == "origin/main-from-remote":
+                    return MagicMock(returncode=0, stdout="abc123", stderr="")
+            return real_run(cmd, *args, **kwargs)
+
+        from unittest.mock import MagicMock
+        with patch.object(config_module.subprocess, "run", side_effect=_fake_run):
+            config = load_config(env, test_env)
+        assert config.git_base_branch == "main-from-remote"
+
+
+class TestQueueConfig:
+    """Tests for the Pro card queue env-var parsing."""
+
+    def test_defaults_when_unset(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.parallel_queue_enabled is False
+        assert config.queue_priority_labels == [
+            "priority", "urgent", "p0", "priority:high",
+        ]
+        assert config.queue_label_weight == 1000.0
+        assert config.queue_priority_field_weight == 100.0
+        assert config.queue_age_weight == 1.0
+        assert config.queue_bounce_penalty == 50.0
+
+    def test_parallel_queue_enabled_preserved(
+        self, test_env, test_git_repo,
+    ):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nPARALLEL_QUEUE_ENABLED=true\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.parallel_queue_enabled is True
+
+    def test_queue_priority_labels_parsed(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            "\nQUEUE_PRIORITY_LABELS=foo, bar ,baz\n"
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.queue_priority_labels == ["foo", "bar", "baz"]
+
+    def test_queue_priority_labels_empty_disables_label_scoring(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nQUEUE_PRIORITY_LABELS=\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        # Setting ``QUEUE_PRIORITY_LABELS=`` (empty value) is a deliberate
+        # opt-out: an empty list disables the label-match signal entirely
+        # rather than silently snapping back to defaults. Operators who
+        # want defaults should remove the line, not set it empty.
+        assert config.queue_priority_labels == []
+
+    def test_queue_weight_overrides(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + (
+            "\nQUEUE_LABEL_WEIGHT=2500"
+            "\nQUEUE_PRIORITY_FIELD_WEIGHT=250"
+            "\nQUEUE_AGE_WEIGHT=2.5"
+            "\nQUEUE_BOUNCE_PENALTY=75\n"
+        )
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.queue_label_weight == 2500.0
+        assert config.queue_priority_field_weight == 250.0
+        assert config.queue_age_weight == 2.5
+        assert config.queue_bounce_penalty == 75.0
+
+    def test_queue_weight_invalid_falls_back_to_default(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nQUEUE_LABEL_WEIGHT=not-a-number\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.queue_label_weight == 1000.0
+
+
+class TestMaxConcurrentCards:
+    def test_default_is_one(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.max_concurrent_cards == 1
+
+    def test_parses_integer(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nMAX_CONCURRENT_CARDS=4\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.max_concurrent_cards == 4
+
+    def test_zero_coerced_to_one(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nMAX_CONCURRENT_CARDS=0\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.max_concurrent_cards == 1
+
+    def test_negative_coerced_to_one(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nMAX_CONCURRENT_CARDS=-3\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.max_concurrent_cards == 1
+
+    def test_non_numeric_falls_back_to_default(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nMAX_CONCURRENT_CARDS=abc\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.max_concurrent_cards == 1
+
+    def test_empty_value_falls_back_to_default(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nMAX_CONCURRENT_CARDS=\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.max_concurrent_cards == 1
+
+class TestParseApprovalGates:
+    """Unit tests for ``_parse_approval_gates``."""
+
+    def test_empty_returns_empty_dict(self):
+        from sortafit.config import _parse_approval_gates
+        assert _parse_approval_gates("") == {}
+        assert _parse_approval_gates("   ") == {}
+
+    def test_single_gate(self):
+        from sortafit.config import _parse_approval_gates
+        assert _parse_approval_gates("code:pre-pr") == {"code": ["pre-pr"]}
+
+    def test_multiple_gates(self):
+        from sortafit.config import _parse_approval_gates
+        result = _parse_approval_gates("code:pre-pr,merge:pre-merge")
+        assert result == {"code": ["pre-pr"], "merge": ["pre-merge"]}
+
+    def test_whitespace_tolerated(self):
+        from sortafit.config import _parse_approval_gates
+        result = _parse_approval_gates("  code : pre-pr ,  merge:pre-merge  ")
+        assert result == {"code": ["pre-pr"], "merge": ["pre-merge"]}
+
+    def test_blank_segments_dropped(self):
+        from sortafit.config import _parse_approval_gates
+        assert _parse_approval_gates(",,code:pre-pr,,") == {"code": ["pre-pr"]}
+
+    def test_malformed_pair_dropped_with_warning(self, capsys):
+        from sortafit.config import _parse_approval_gates
+        result = _parse_approval_gates("malformed,code:pre-pr")
+        assert result == {"code": ["pre-pr"]}
+        captured = capsys.readouterr()
+        assert "malformed" in captured.err.lower() or "expected" in captured.err.lower()
+
+    def test_unknown_runner_dropped(self, capsys):
+        from sortafit.config import _parse_approval_gates
+        result = _parse_approval_gates("ghost:pre-pr,code:pre-pr")
+        assert result == {"code": ["pre-pr"]}
+        captured = capsys.readouterr()
+        assert "ghost" in captured.err
+
+    def test_unknown_checkpoint_dropped(self, capsys):
+        from sortafit.config import _parse_approval_gates
+        result = _parse_approval_gates("code:post-merge,code:pre-pr")
+        assert result == {"code": ["pre-pr"]}
+        captured = capsys.readouterr()
+        assert "post-merge" in captured.err
+
+    def test_duplicate_checkpoint_deduplicated(self):
+        from sortafit.config import _parse_approval_gates
+        result = _parse_approval_gates("code:pre-pr,code:pre-pr")
+        assert result == {"code": ["pre-pr"]}
+
+    def test_empty_runner_or_checkpoint_dropped(self, capsys):
+        from sortafit.config import _parse_approval_gates
+        result = _parse_approval_gates(":pre-pr,code:")
+        assert result == {}
+
+
+class TestLoadApprovalGates:
+    """Integration with ``load_config`` for ``APPROVAL_GATES``."""
+
+    def test_default_empty(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(env, test_env)
+        assert config.approval_gates == {}
+
+    def test_gates_loaded(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        text = env.read_text().rstrip() + "\nAPPROVAL_GATES=code:pre-pr,merge:pre-merge\n"
+        env.write_text(text)
+        config = load_config(env, test_env)
+        assert config.approval_gates == {
+            "code": ["pre-pr"],
+            "merge": ["pre-merge"],
+        }
+
+class TestTeamDashboardEnabledParsing:
+    """SF-49 / TEAM-16: TEAM_DASHBOARD_ENABLED env parsing.
+
+    Defaults to True.
+    """
+
+    def test_default_is_true(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.team_dashboard_enabled is True
+
+    def test_explicit_true(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nTEAM_DASHBOARD_ENABLED=true\n")
+        config = load_config(env, test_env)
+        assert config.team_dashboard_enabled is True
+
+    def test_explicit_false(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nTEAM_DASHBOARD_ENABLED=false\n")
+        config = load_config(env, test_env)
+        assert config.team_dashboard_enabled is False
+
+class TestUserIdentityParsing:
+    """SF-49 / TEAM-16: USER_DISPLAY_NAME and USER_EMAIL parse from .env.
+
+    The local instance stamps these onto outgoing events so the cloud
+    multi-user view can attribute activity to a person rather than a
+    machine_id. Empty strings keep the existing
+    "Unknown" bucket behavior on the cloud side.
+    """
+
+    def test_user_display_name_default_empty(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.user_display_name == ""
+
+    def test_user_display_name_loaded_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nUSER_DISPLAY_NAME=Test User\n")
+        config = load_config(env, test_env)
+        assert config.user_display_name == "Test User"
+
+    def test_user_display_name_strips_whitespace(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + '\nUSER_DISPLAY_NAME="  Test User  "\n')
+        config = load_config(env, test_env)
+        assert config.user_display_name == "Test User"
+
+    def test_user_email_default_empty(self, test_env, test_git_repo):
+        _write_valid_env(test_env, str(test_git_repo))
+        config = load_config(test_env / ".env", test_env)
+        assert config.user_email == ""
+
+    def test_user_email_loaded_from_env(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\nUSER_EMAIL=test@example.com\n")
+        config = load_config(env, test_env)
+        assert config.user_email == "test@example.com"
+
+
+class TestNoLicenseGating:
+    """Every feature is available without a license key: nothing is gated off."""
+
+    def test_config_has_no_license_fields(self):
+        cfg = Config()
+        for attr in ("license", "license_key", "seat_stale_days", "pro_loaded",
+                     "disabled_features", "priority_support_contact"):
+            assert not hasattr(cfg, attr), attr
+
+    def test_all_features_survive_load_without_license(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + (
+            "\nDRY_RUN=true"
+            "\nMAX_CONCURRENT_CARDS=3"
+            "\nPARALLEL_QUEUE_ENABLED=true"
+            "\nSLACK_WEBHOOK_URL=https://hooks.example.com/test-do-not-use"
+            "\nTEAMS_WEBHOOK_URL=https://teams.example.com/test-do-not-use"
+            "\nANTHROPIC_API_KEY=sk-ant-test-do-not-use"
+            "\nAPPROVAL_GATES=code:pre-pr"
+            f"\nTARGET_REPOS=primary={test_git_repo}\nDEFAULT_REPO=primary\n"
+        ))
+        config = load_config(env, test_env)
+        assert config.dry_run is True
+        assert config.max_concurrent_cards == 3
+        assert config.parallel_queue_enabled is True
+        assert config.slack_webhook_url
+        assert config.teams_webhook_url
+        assert config.anthropic_api_key == "sk-ant-test-do-not-use"
+        assert config.approval_gates == {"code": ["pre-pr"]}
+        assert list(config.target_repos) == ["primary"]
+        assert config.prompt_versioning is True
+        assert config.smart_retry is True
+        assert config.conflict_prevention is True
+        assert config.team_analytics_enabled is True
+
+    def test_team_server_token_loaded(self, test_env, test_git_repo):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + (
+            "\nSORTA_TEAM_SERVER_URL=https://team.example.com"
+            "\nSORTA_TEAM_SERVER_TOKEN=  test-token-do-not-use  \n"
+        ))
+        config = load_config(env, test_env)
+        assert config.team_server_enabled is True
+        assert config.team_server_token == "test-token-do-not-use"

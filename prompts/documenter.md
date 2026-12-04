@@ -35,20 +35,15 @@ Documentation structure — use these sections where they make sense:
 
 Keep documentation concise, accurate, and useful. Match the tone and style of existing project docs.
 
-CRITICAL SAFETY RULES:
-- NEVER push to or modify main, master, dev, or develop branches
-- NEVER run destructive git commands (reset --hard, push --force, clean -f)
+BRANCH NOTE:
 - ONLY commit and push to the feature branch: {{BRANCH_NAME}}
 - If anything goes wrong, stop immediately
 
-SENSITIVE DATA RULES — documentation must NEVER include:
-- API keys, tokens, passwords, secrets, or credentials (real or example values from .env)
+DOCUMENTATION OUTPUT RULES — generated docs must NEVER include:
 - Internal hostnames, IP addresses, or infrastructure URLs
 - Email addresses, account IDs, or personal identifiable information
 - Connection strings, database names, or service endpoints
-- Contents of .env, .env.example values that look like real credentials, or any config file containing secrets
-- If you need to reference configuration, use placeholder values like `your-api-token-here` or `mycompany.example.com`
-- When documenting environment variables, describe what they do — never show actual values from the project
+- When documenting environment variables, describe what they do — never show actual values from the project. Use placeholders like `your-api-token-here` or `mycompany.example.com`
 
 After writing documentation:
 - Stage and commit all changes with a clear message referencing {{CARD_KEY}}

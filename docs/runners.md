@@ -16,6 +16,21 @@ Runners are the individual automation steps that Sorta runs. Each runner reads c
 | documenter | (configurable) | (configurable) | Yes | Generates/updates feature docs, opens PR |
 | release-notes | (manual) | stdout | No | Generates changelog from git history |
 
+### Reviewing failures
+
+Every runner runs Claude **against the target repo** (its `CLAUDE.md`, `.claude/`, and agents), never sorta.fit's own directory. When a card fails, sorta.fit records it in two places under its own `.sorta/` dir so you can review and fix without opening the board:
+
+- **`.sorta/events.jsonl`** — the structured `card_processed` event carries `outcome: failed`, a `failure_category` (`permissions`, `setup`, `nonprogress`, or a classified Claude error), and a truncated `failure_detail`. This is what the dashboard and team companion consume.
+- **`.sorta/failures.log`** — a human-readable, greppable block per failure: timestamp, runner, card key, category, and the full reason (Claude's stderr, the non-progress blocker, or the setup error). Example:
+
+  ```
+  [2026-07-15T18:03:11Z] code COPA-4 (setup)
+      Setup command failed (exit 1): cd frontend/copacati && npm ci
+      npm error code ENOENT
+  ```
+
+Deterministic failures (`permissions`, `setup`, `nonprogress`) are additionally posted to the card and parked — not retried — until a human replies with a `---` note.
+
 ---
 
 ## refine
@@ -70,6 +85,7 @@ The output format is defined in the prompt template. Modify the headings and sec
 
 Picks up cards in the Refined lane. For each card, it feeds the refined spec to Claude along with codebase access. Claude analyzes the project architecture and produces an implementation plan identifying relevant files, patterns to follow, and step-by-step approach. The plan is appended to the card's description under an "Architecture Plan" heading, and the card moves to the next lane.
 
+When [dependency detection](features/dependency-detection.md) is enabled, the architect runner checks each card for unresolved blockers before generating a plan. This prevents architecture plans from being built on top of code that hasn't landed yet.
 
 ### Lane Flow
 
@@ -111,15 +127,18 @@ Edit `prompts/architect.md`. The template uses these placeholders:
 
 Picks up cards in the Agent lane. For each card:
 
-1. Creates a feature branch named `claude/{ISSUE_KEY}-{slug}` from `origin/{GIT_BASE_BRANCH}`
-2. Creates a git worktree in `.worktrees/{ISSUE_KEY}` (never touches the main working tree)
-3. Copies Claude permissions (`.claude/settings.local.json`) into the worktree
-4. Installs dependencies (`npm ci` with fallback to `npm install`)
-5. Runs Claude Code with the implementation prompt, giving it the card spec, comments (which may include reviewer feedback from a previous attempt), and safety rules
-6. If Claude produces commits, creates a PR via `gh pr create`
-7. Adds a comment to the card with the PR URL
-8. Moves the card to QA
-9. Removes the worktree
+1. Verifies the target repo grants Claude `Write`/`Edit` for headless runs (see [Write-permission precheck](#write-permission-precheck)); fails the card loudly if not
+2. Creates a feature branch named `claude/{ISSUE_KEY}-{slug}` from `origin/{GIT_BASE_BRANCH}`
+3. Creates a git worktree in `{TARGET_REPO}/.worktrees/{ISSUE_KEY}` (never touches the main working tree; the base is added to the target's `.git/info/exclude`)
+4. Copies the target repo's Claude permissions (`.claude/settings.local.json`) and agents (`.claude/agents/`) into the worktree, so a configured `--agent` resolves even when those files are gitignored (see [Custom agents](features/custom-agents.md))
+5. Installs dependencies: runs `SETUP_CMD` if set, else `npm ci`/`npm install` when a root `package.json` exists (skipping cleanly otherwise). A hard install failure fails the card
+6. Runs Claude Code with the implementation prompt, giving it the card spec, comments (which may include reviewer feedback from a previous attempt), and safety rules
+7. If Claude produces commits, creates a PR via `gh pr create`
+8. Adds a comment to the card with the PR URL
+9. Moves the card to QA
+10. Removes the worktree
+
+If Claude stalls (repeats the same message with no file writes — e.g. pinned by a target-repo Stop hook it cannot satisfy), the run is aborted and the card is failed with Claude's own stated blocker rather than a misleading "No commits". Cards that fail for a **deterministic** reason (missing write permission, setup failure, non-progress) are parked and not retried until a human replies on the card with a line starting `---`.
 
 ### Lane Flow
 
@@ -133,16 +152,36 @@ Agent --> [worktree + Claude codes] --> branch pushed --> PR created --> QA
 |----------|---------|--------|
 | `MAX_CARDS_CODE` | `2` | Maximum cards to implement per cycle |
 | `GIT_BASE_BRANCH` | `main` | Base branch for new feature branches |
+| `SETUP_CMD` | _(empty)_ | Command run in the worktree to install the target's toolchain (see [Dependency setup](#dependency-setup)) |
+| `PERMISSION_PRECHECK` | `true` | Fail a card loudly when the target repo grants no `Write`/`Edit` for headless runs |
+
+### Write-permission precheck
+
+Under `claude -p` there is no interactive approver, so any tool **not** on the target repo's settings allow-list is auto-denied. A repo whose `.claude/settings.local.json` lacks `Write`/`Edit` would let Claude read the spec but silently write nothing — the card would just report "No commits". The precheck (on by default) inspects the target's `.claude/settings.local.json`, `.claude/settings.json`, and the user-level `~/.claude/settings.json`; if none grants both `Write` and `Edit`, the card fails immediately with a comment telling the operator exactly what to add. Set `PERMISSION_PRECHECK=false` only when writes are granted by a source the precheck can't see (e.g. an enterprise-managed policy).
+
+### Dependency setup
+
+Before running Claude, the runner installs the target's toolchain in the worktree:
+
+- **`SETUP_CMD` set** — the command runs through the shell with the worktree as its working directory. Use this when the package isn't at the repo root or the toolchain isn't npm, e.g. `SETUP_CMD=cd frontend/app && npm ci` or `SETUP_CMD=uv sync`. A non-zero exit fails the card.
+- **`SETUP_CMD` unset** — `npm ci` (falling back to `npm install`) runs only if a root `package.json` exists; otherwise setup is skipped cleanly. A total install failure fails the card instead of being swallowed.
+
+A failed setup posts an actionable comment and, being deterministic, parks the card until a human replies with a `---` note rather than retrying the same failure every cycle.
 
 ### Dependency Detection
 
+When [dependency detection](features/dependency-detection.md) is enabled (`DEPS_CHECK_ENABLED=true`), the code runner checks each card for unresolved blockers before starting work. Blocked cards are skipped and retried on the next polling cycle. This prevents wasted worktree setup, Claude compute, and potential merge conflicts from implementing cards whose prerequisites are still in-flight.
+
+### Parallel Card Processing
+
+The code runner opts into [parallel card processing](features/parallel-card-processing.md). When `MAX_CONCURRENT_CARDS > 1`, the batch is dispatched to a worker pool and each card runs in its own isolated worktree. Cards predicted to touch overlapping files are serialized automatically; non-conflicting cards run in true parallel. When `MAX_CONCURRENT_CARDS == 1` (the default), behavior is byte-for-byte identical to the sequential loop.
 
 ### Safety Features
 
 - Branches are always prefixed with `claude/` and named after the issue key.
 - A protected-branch check prevents accidental work on `main`, `master`, `dev`, or `develop`.
-- Work happens in isolated git worktrees, so the main working tree is never modified.
-- If Claude produces zero commits, the card is not moved; a comment is added noting the failure.
+- Work happens in isolated git worktrees under `{TARGET_REPO}/.worktrees/` (added to the target's `.git/info/exclude`), so the main working tree is never modified.
+- If Claude produces zero commits, the card is not moved; a comment is added noting the failure. Deterministic failures (missing write permission, setup failure, non-progress) additionally park the card so it isn't retried until a human replies with a `---` note.
 - No force pushes are ever used.
 
 ### Running Standalone
@@ -263,7 +302,7 @@ Edit `prompts/triage.md`. The template uses these placeholders:
 
 ## bounce
 
-**File:** `runners/bounce.sh`
+**File:** `sortafit/runners/bounce.py`
 
 ### What It Does
 
@@ -271,13 +310,19 @@ Picks up cards in the QA lane and checks if their PR has been rejected (changes 
 
 1. Reads the card's comments to find a GitHub PR URL
 2. Checks the PR review state via `gh pr view`
-3. If changes are requested, adds the reviewer feedback as a comment on the card and moves it back to the Agent lane for rework
-4. Tracks bounce count — if a card has been bounced `MAX_BOUNCES` times, escalates it for human review instead
+3. If changes are requested, classifies the failure type (style issue, logic error, test failure, etc.)
+4. Routes the card based on failure category — logic failures can go to the architect lane for re-planning, while style and other failures go back to the code lane
+5. Adds the reviewer feedback and failure classification as a comment on the card
+6. Tracks bounce count — if a card has been bounced `MAX_BOUNCES` times, escalates for human review regardless of category
+
+See [Failure Classification & Smart Retry](features/failure-classification.md) for details on how failures are categorized and routed.
 
 ### Lane Flow
 
 ```
-QA --> [check PR review] --> Agent (if rejected) or escalate (if max bounces hit)
+QA --> [check PR review] --> classify failure --> Agent (style/syntax/test/timeout/unknown)
+                                              --> Refined (logic, if architect routing configured)
+                                              --> escalate (if max bounces hit)
 ```
 
 ### Config Variables
@@ -287,12 +332,7 @@ QA --> [check PR review] --> Agent (if rejected) or escalate (if max bounces hit
 | `MAX_CARDS_BOUNCE` | `10` | Maximum cards to check per cycle |
 | `MAX_BOUNCES` | `3` | Times a card can bounce before escalation |
 | `RUNNER_BOUNCE_ESCALATE` | (empty) | Status ID to move escalated cards to |
-
-### Running Standalone
-
-```bash
-bash runners/bounce.sh
-```
+| `RUNNER_BOUNCE_TO_ARCHITECT` | (empty) | Status ID to route logic-level failures for re-architecture (empty = all go to `RUNNER_BOUNCE_TO`) |
 
 ---
 
@@ -342,16 +382,17 @@ bash runners/merge.sh
 
 Picks up cards from a configurable lane (default: Done). For each card:
 
-1. Creates a feature branch named `claude/{ISSUE_KEY}-docs-{slug}` from `origin/{GIT_BASE_BRANCH}`
-2. Creates a git worktree in `.worktrees/{ISSUE_KEY}` (never touches the main working tree)
-3. Copies Claude permissions (`.claude/settings.local.json`) into the worktree
-4. Installs dependencies (`npm ci` with fallback to `npm install`)
-5. Runs Claude Code with the documentation prompt, giving it the card spec, comments, and the target docs directory
-6. Claude reads the card spec and relevant source code, then creates or updates markdown files in `{DOCS_DIR}/features/`
-7. If Claude produces commits, pushes the branch and creates a PR via `gh pr create`
-8. Adds a comment to the card with the PR URL
-9. Transitions the card to the configured lane
-10. Removes the worktree
+1. Verifies the target repo grants Claude `Write`/`Edit` for headless runs (see [Write-permission precheck](#write-permission-precheck)); fails the card loudly if not
+2. Creates a feature branch named `claude/{ISSUE_KEY}-docs-{slug}` from `origin/{GIT_BASE_BRANCH}`
+3. Creates a git worktree in `{TARGET_REPO}/.worktrees/{ISSUE_KEY}` (never touches the main working tree; the base is added to the target's `.git/info/exclude`)
+4. Copies the target repo's Claude permissions (`.claude/settings.local.json`) and agents (`.claude/agents/`) into the worktree
+5. Installs dependencies: runs `SETUP_CMD` if set, else `npm ci`/`npm install` when a root `package.json` exists (skipping cleanly otherwise). A hard install failure fails the card
+6. Runs Claude Code with the documentation prompt, giving it the card spec, comments, and the target docs directory
+7. Claude reads the card spec and relevant source code, then creates or updates markdown files in `{DOCS_DIR}/features/`
+8. If Claude produces commits, pushes the branch and creates a PR via `gh pr create`
+9. Adds a comment to the card with the PR URL
+10. Transitions the card to the configured lane
+11. Removes the worktree
 
 Documentation is organized by **overall feature**, not by individual card. If an existing doc covers the feature, Claude updates it rather than creating a new file. Enhancements to existing features revise the existing document.
 
@@ -369,6 +410,10 @@ Documentation is organized by **overall feature**, not by individual card. If an
 | `GIT_BASE_BRANCH` | `main` | Base branch for new feature branches |
 | `DOCS_DIR` | `docs` | Target directory for generated documentation |
 | `DOCS_ORGANIZE_BY` | `feature` | Organization strategy for doc files |
+
+### Parallel Card Processing
+
+Like the code runner, the documenter opts into [parallel card processing](features/parallel-card-processing.md). With `MAX_CONCURRENT_CARDS > 1`, multiple docs cards run concurrently in isolated worktrees within a single cycle, while cards whose architect plans predict overlapping files are serialized automatically.
 
 ### Safety Features
 

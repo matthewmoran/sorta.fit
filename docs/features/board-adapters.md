@@ -12,6 +12,17 @@ Runners  -->  board_* interface  -->  Adapter  -->  Board API
                                   Config (.config.sh)
 ```
 
+### Adapter Interface (Excerpt)
+
+The `BoardAdapter` ABC in `sortafit/adapters/base.py` declares the read/write methods every adapter must implement. Notable methods:
+
+- `get_card_title`, `get_card_type`, `get_card_description`, `get_card_comments` — read fields used by runners and prompt templates.
+- `get_card_labels(issue_key) -> list[str]` — returns the card's labels as a list of names. Used by [multi-repo routing](multi-repo-routing.md) (`repo:<key>` labels) and the [parallel queue](parallel-queue.md) (priority-label scoring). Returns `[]` rather than `None` for cards with no labels.
+- `get_card_priority(issue_key) -> str` — returns the card's board priority field (e.g. Jira `fields.priority.name`, Linear `priorityLabel`, GitHub `priority:<value>` label). Used by the [parallel queue](parallel-queue.md). Concrete default returns `""`, so adapters that don't implement it (or boards without a priority field) gracefully degrade.
+- `get_card_created_at(issue_key) -> str` — returns the card's creation timestamp as an ISO-8601 string. Used by the [parallel queue](parallel-queue.md) for age-based scoring. Concrete default returns `""`.
+- `update_description`, `add_comment`, `transition` — write paths used by runners after Claude has produced output.
+- `discover` — prints status IDs and transition mappings for setup.
+
 ## Jira Adapter
 
 ### Authentication

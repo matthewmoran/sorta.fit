@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from sortafit.config import Config
-from sortafit.events import log_event
+from sortafit.events import log_event, log_failure
 
 
 def _make_config(tmp_path, event_logging="on"):
@@ -99,3 +99,84 @@ class TestLogEvent:
         line = (tmp_path / ".sorta" / "events.jsonl").read_text().strip()
         event = json.loads(line)
         assert event["cycle_id"] == "12345-1680000000"
+
+    def test_includes_failure_category_field(self, tmp_path):
+        config = _make_config(tmp_path)
+        log_event(
+            "bounce_triggered", config,
+            runner_name="bounce",
+            card_key="TEST-1",
+            failure_category="review_rejection_logic",
+        )
+        line = (tmp_path / ".sorta" / "events.jsonl").read_text().strip()
+        event = json.loads(line)
+        assert event["data"]["failure_category"] == "review_rejection_logic"
+
+    def test_includes_dry_run_when_active(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.dry_run = True
+        log_event("test_event", config, runner_name="test", card_key="SF-1")
+        line = (tmp_path / ".sorta" / "events.jsonl").read_text().strip()
+        event = json.loads(line)
+        assert event["data"]["dry_run"] == "true"
+
+    def test_no_dry_run_field_when_inactive(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.dry_run = False
+        log_event("test_event", config, runner_name="test", card_key="SF-1")
+        line = (tmp_path / ".sorta" / "events.jsonl").read_text().strip()
+        event = json.loads(line)
+        assert "dry_run" not in event.get("data", {})
+
+    def test_dry_run_field_added_even_without_other_data(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.dry_run = True
+        log_event("bare_event", config, runner_name="test")
+        line = (tmp_path / ".sorta" / "events.jsonl").read_text().strip()
+        event = json.loads(line)
+        assert event["data"]["dry_run"] == "true"
+
+    def test_includes_machine_id(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.machine_id = "a" * 32
+        log_event("mid_event", config, runner_name="test")
+        line = (tmp_path / ".sorta" / "events.jsonl").read_text().strip()
+        event = json.loads(line)
+        assert event["machine_id"] == "a" * 32
+
+
+class TestLogFailure:
+    """.sorta/failures.log — human-readable failure records for review."""
+
+    def test_writes_human_readable_block(self, tmp_path):
+        config = _make_config(tmp_path)
+        log_failure(config, "code", "COPA-4", "setup",
+                    "npm ci exploded\neslint: not found")
+        text = (tmp_path / ".sorta" / "failures.log").read_text(encoding="utf-8")
+        assert "code COPA-4 (setup)" in text
+        assert "npm ci exploded" in text
+        assert "eslint: not found" in text
+
+    def test_category_only_is_recorded(self, tmp_path):
+        config = _make_config(tmp_path)
+        log_failure(config, "code", "COPA-4", "permissions", "")
+        text = (tmp_path / ".sorta" / "failures.log").read_text(encoding="utf-8")
+        assert "(permissions)" in text
+
+    def test_noop_when_nothing_to_record(self, tmp_path):
+        config = _make_config(tmp_path)
+        log_failure(config, "code", "COPA-4", "", "")
+        assert not (tmp_path / ".sorta" / "failures.log").exists()
+
+    def test_noop_when_event_logging_off(self, tmp_path):
+        config = _make_config(tmp_path, event_logging="off")
+        log_failure(config, "code", "COPA-4", "setup", "boom")
+        assert not (tmp_path / ".sorta" / "failures.log").exists()
+
+    def test_appends_multiple(self, tmp_path):
+        config = _make_config(tmp_path)
+        log_failure(config, "code", "A-1", "setup", "first")
+        log_failure(config, "documenter", "A-2", "nonprogress", "second")
+        text = (tmp_path / ".sorta" / "failures.log").read_text(encoding="utf-8")
+        assert "A-1 (setup)" in text and "A-2 (nonprogress)" in text
+        assert text.index("first") < text.index("second")

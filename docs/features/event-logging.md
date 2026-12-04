@@ -2,7 +2,7 @@
 
 ## Overview
 
-Sorta.Fit writes structured JSON events to an append-only log file during runner execution. Every significant automation action -- runner lifecycle, card processing, PR operations, transitions, Claude invocations -- is recorded as a machine-readable event. This provides telemetry for debugging, auditing, and analytics and observability.
+Sorta.Fit writes structured JSON events to an append-only log file during runner execution. Every significant automation action -- runner lifecycle, card processing, PR operations, transitions, Claude invocations -- is recorded as a machine-readable event. This provides telemetry for debugging, auditing, and the [local dashboard](local-dashboard.md) which reads from the event log to display real-time run status.
 
 Events are written to `$SORTA_ROOT/.sorta/events.jsonl` in [JSON Lines](https://jsonlines.org/) format (one JSON object per line). The `.sorta/` directory is local and git-ignored -- event logs are never committed to the repository.
 
@@ -22,7 +22,7 @@ When disabled, the `log_event` function returns immediately without creating any
 
 ### Viewing Events
 
-Events are plain JSONL -- read them with any tool that handles newline-delimited JSON:
+The [local dashboard](local-dashboard.md) provides a web UI for viewing events. The dashboard status page (Step 7) shows the last 20 events in a collapsible table. The dedicated [runner log viewer](local-dashboard.md#runner-log-viewer) at `/dashboard/logs` provides a full-featured event browser with filtering by runner, card key, outcome, and time range — events are grouped by cycle and paginated for large logs. The `POST /api/events` endpoint returns filtered, paginated events as JSON. For quick command-line access, events are plain JSONL -- read them with any tool that handles newline-delimited JSON:
 
 ```bash
 # View recent events
@@ -100,6 +100,7 @@ Every event contains these fields:
   "timestamp": "2026-04-09T14:32:01.123Z",
   "event": "card_processed",
   "runner": "refine",
+  "machine_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
   "cycle_id": "12345-1712678400",
   "data": {
     "card_key": "SF-42",
@@ -114,6 +115,7 @@ Every event contains these fields:
 | `timestamp` | string | Yes | ISO 8601 UTC timestamp |
 | `event` | string | Yes | Event type identifier |
 | `runner` | string | Yes | Runner name or `"loop"` for cycle events |
+| `machine_id` | string | Yes | Anonymous machine identifier for the installation (32-char hex from `sortafit/machine_id.py`, stored in `~/.sorta/machine-id`; may be empty if config was constructed without `load_config()`) |
 | `cycle_id` | string | When in a cycle | Correlates events within a single polling cycle |
 | `data` | object | When key-value pairs provided | Event-specific fields |
 
@@ -128,6 +130,15 @@ Emitted by `core/loop.sh`:
 | `cycle_started` | -- | Emitted at the start of each polling cycle |
 | `cycle_completed` | `duration_s` | Emitted when all runners finish; includes elapsed time in seconds |
 
+### Startup Events
+
+Emitted once by the main loop on each startup (outside `--validate` mode):
+
+| Event | Data fields | Description |
+|-------|-------------|-------------|
+| `auth_mode_selected` | `auth_mode` | Which Claude auth mode this run uses: `api_key` when [BYOK](byok-api-key.md) is configured in `.env`, otherwise `subscription` |
+| `byok_enabled` | -- | Emitted after the configured `ANTHROPIC_API_KEY` passes startup validation |
+
 ### Runner Lifecycle Events
 
 Emitted by each runner at the start and end of execution:
@@ -141,7 +152,7 @@ Emitted by each runner at the start and end of execution:
 
 | Event | Data fields | Description |
 |-------|-------------|-------------|
-| `card_processed` | `card_key`, `outcome`, `runner` | Per-card result. Outcome is `success`, `skipped`, or `failed` |
+| `card_processed` | `card_key`, `outcome`, `runner`, (`failure_category`) | Per-card result. Outcome is `success`, `skipped`, or `failed`. When outcome is `failed`, may include a [`failure_category`](failure-classification.md) if classification succeeded. |
 | `card_transitioned` | `card_key`, `target_status`, `transition_configured` | Emitted by `runner_transition` when moving a card between lanes |
 
 ### Claude Events
@@ -152,6 +163,8 @@ Emitted by `run_claude_safe` in `core/runner-lib.sh`:
 |-------|-------------|-------------|
 | `claude_started` | -- | Claude Code invocation begins |
 | `claude_completed` | `duration_s`, `exit_code` | Invocation finishes with duration and exit code |
+| `claude_usage` | `card_key` (optional), `model`, `input_tokens`, `output_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `cost_usd` | Per-run token usage and estimated USD cost. Only emitted in [BYOK mode](byok-usage-tracking.md) with `BYOK_USAGE_TRACKING_ENABLED` on (the default); subscription mode produces no `claude_usage` events. |
+| `byok_budget_alert` | `period`, `spent_usd`, `limit_usd`, `pct_used`, `alert_threshold_pct` | Emitted at most once per calendar month when monthly BYOK spend crosses [`BYOK_BUDGET_ALERT_PCT`](byok-usage-tracking.md#configuration). Deduplicated via `.sorta/byok-budget-state.json`. |
 
 ### Domain Events
 
@@ -162,8 +175,11 @@ Emitted by specialized runners for significant workflow actions:
 | `pr_opened` | code, documenter | `card_key`, `pr_url` | New pull request created |
 | `pr_updated` | code | `card_key`, `pr_url` | Existing PR updated (rework push) |
 | `pr_merged` | merge | `card_key`, `pr_url`, `merge_strategy` | Pull request merged |
-| `bounce_triggered` | bounce | `card_key`, `bounce_count` | Card bounced back for rework |
-| `bounce_escalated` | bounce | `card_key`, `bounce_count`, `max_bounces` | Card hit max bounce limit |
+| `bounce_triggered` | bounce | `card_key`, `bounce_count`, `failure_category` | Card bounced back for rework; `failure_category` indicates [why it failed](failure-classification.md) |
+| `bounce_escalated` | bounce | `card_key`, `bounce_count`, `max_bounces`, `failure_category` | Card hit max bounce limit; includes final [failure category](failure-classification.md) |
+| `diff_size_exceeded` | code, documenter | `card_key`, `files_changed`, `lines_changed`, `max_files`, `max_lines` | PR rejected for exceeding [diff size limits](diff-size-limits.md) |
+| `prompt_snapshot` | all runners (via base) | `runner_name`, `hash`, `version` | New [prompt version](prompt-versioning.md) saved (content hash changed since last snapshot) |
+| `prompt_rollback` | CLI | `runner_name`, `version` | Prompt [rolled back](prompt-versioning.md) to a previous version |
 
 ## Examples
 

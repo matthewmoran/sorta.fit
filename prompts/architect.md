@@ -17,6 +17,7 @@ Your task:
 ## Relevant Files
 - [file path] — [what it does and why it's relevant to this card]
 - [Add all files that will need changes or serve as reference]
+- Files: [comma-separated list of every relative path or glob mentioned above; downstream tooling parses this line verbatim — keep it deterministic, no commentary]
 
 ## Patterns to Follow
 - [Describe an existing pattern in the codebase that this implementation should follow]
