@@ -1,0 +1,43 @@
+# Sorta.Fit team companion server — Fly.io deployment manifest (Postgres variant).
+#
+# Use this file when DATABASE_URL points at a managed Postgres (Fly Postgres,
+# Neon, Supabase, etc.). The server does not touch the local filesystem in this
+# mode, so no volume / mount block is declared — that keeps `fly deploy` from
+# failing with "Volume teamdata not found" when the volume was never created.
+#
+# 1. cp deploy/team-server/fly.postgres.toml ./fly.toml
+# 2. fly launch --no-deploy --copy-config --dockerfile deploy/team-server/Dockerfile
+# 3. fly secrets set DATABASE_URL=postgres://USER:PASS@HOST/DB
+# 4. fly secrets set TEAM_SERVER_TOKENS=core:your-team-token-here
+#    (generate with: python -c "import secrets; print(secrets.token_urlsafe(32))")
+# 5. fly deploy
+#
+# The server refuses to start without at least one team access token, so set
+# TEAM_SERVER_TOKENS (or TEAM_SERVER_TOKEN) as a Fly secret — never in [env].
+
+app = "sortafit-team-server"
+primary_region = "iad"
+
+[build]
+  # Resolved from the project root after `cp deploy/team-server/fly.postgres.toml
+  # ./fly.toml`. Keep this explicit so subsequent `fly deploy` calls (which
+  # don't accept --dockerfile) still find the right Dockerfile.
+  dockerfile = "deploy/team-server/Dockerfile"
+
+[env]
+  TEAM_SERVER_HOST = "0.0.0.0"
+  TEAM_SERVER_PORT = "8787"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[http_service.checks]]
+  grace_period = "10s"
+  interval = "30s"
+  method = "GET"
+  timeout = "5s"
+  path = "/healthz"

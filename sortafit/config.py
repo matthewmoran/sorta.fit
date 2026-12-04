@@ -1,9 +1,13 @@
 """Sorta.Fit configuration loader — port of core/config.sh"""
+from __future__ import annotations
+
 import os
 import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from sortafit.machine_id import get_machine_id
 
 
 class ConfigError(Exception):
@@ -63,14 +67,41 @@ class Config:
     board_email: str = ""
     target_repo: str = ""
 
+    # Multi-repo registry (TARGET_REPOS / DEFAULT_REPO)
+    target_repos: dict[str, str] = field(default_factory=dict)
+    default_repo: str = ""
+
     # Git
     git_base_branch: str = "main"
     git_release_branch: str = ""
 
+    # Worktree dependency setup. When SETUP_CMD is set it runs (via the shell)
+    # in each freshly-created worktree before Claude starts, so targets whose
+    # JS project is not at the worktree root (or that use a non-npm toolchain)
+    # can install correctly, e.g. ``cd frontend/app && npm ci`` or ``uv sync``.
+    # A non-zero exit fails the card with an actionable message instead of
+    # silently proceeding with an empty toolchain. When unset, the runner
+    # installs npm dependencies only if a root ``package.json`` exists
+    # (skipping cleanly otherwise), and treats a total install failure as a
+    # card-level error rather than swallowing it.
+    setup_cmd: str = ""
+
+    # Precheck that the resolved target repo grants Claude Code Write/Edit
+    # before running it headless. Under ``claude -p`` there is no interactive
+    # approver, so tools absent from the settings allow-list are auto-denied
+    # and the card produces zero commits. When True (default) and no settings
+    # source grants writes, the card fails loudly with an actionable message.
+    # Set PERMISSION_PRECHECK=false to bypass (e.g. permissions granted via a
+    # user-level or managed settings source the precheck cannot see).
+    permission_precheck: bool = True
+
     # Polling
     poll_interval: int = 3600
+    poll_interval_active: int = 300   # seconds between cycles when work was found
+    poll_interval_idle: int = 900     # seconds between cycles when no work was found
     runners_enabled: list[str] = field(default_factory=lambda: ["refine", "code"])
     max_skip_retries: int = 3
+    max_concurrent_cards: int = 1
 
     # Per-runner max cards
     max_cards_refine: int = 5
@@ -109,7 +140,9 @@ class Config:
     runner_bounce_from: str = ""
     runner_bounce_to: str = ""
     max_bounces: int = 3
+    max_conflict_bounces: int = 3
     runner_bounce_escalate: str = ""
+    runner_bounce_to_architect: str = ""
 
     runner_merge_from: str = ""
     runner_merge_to: str = ""
@@ -123,11 +156,31 @@ class Config:
 
     runner_release_notes_agent: str = ""
 
-    # Review
+    # Diff limits
+    max_diff_files: int = 0
+    max_diff_lines: int = 0
     review_max_diff_chars: int = 100000
+
+    # Git safety
+    git_protected_paths: list[str] = field(default_factory=list)
 
     # Claude
     claude_agent: str = ""
+
+    # Bring-Your-Own-Key (BYOK).
+    # When set, the Claude CLI is invoked with this API key
+    # via the child process environment instead of using subscription auth.
+    anthropic_api_key: str = ""
+
+    # BYOK usage and cost tracking.
+    # When True (the default), each Claude run emits a
+    # ``claude_usage`` event carrying token counts and a USD cost estimate.
+    # ``byok_budget_usd_monthly`` of 0.0 disables alerting; otherwise an
+    # alert event is logged once per month when monthly spend crosses
+    # ``byok_budget_alert_pct`` percent of the limit.
+    byok_usage_tracking_enabled: bool = True
+    byok_budget_usd_monthly: float = 0.0
+    byok_budget_alert_pct: int = 80
 
     # GitHub App auth
     gh_app_id: str = ""
@@ -138,12 +191,95 @@ class Config:
     # Event logging
     event_logging: str = "on"
 
+    # Notifications
+    slack_webhook_url: str = ""
+    teams_webhook_url: str = ""
+
+    # Approval gates (human-in-the-loop checkpoints).
+    # Maps runner name -> list of checkpoints requiring human sign-off
+    # (e.g. ``{"code": ["pre-pr"], "merge": ["pre-merge"]}``).
+    approval_gates: dict[str, list[str]] = field(default_factory=dict)
+
+    # Team companion server (self-hosted — see sortafit/team_server).
+    # ``team_server_token`` is the shared bearer token the runner sends when
+    # uploading events; it must match one of the server's TEAM_SERVER_TOKENS.
+    team_server_url: str = ""
+    team_server_token: str = ""
+    team_server_enabled: bool = False
+    team_server_port: int = 8787
+
+    # Dependency detection
+    deps_check_enabled: bool = False
+    deps_chain_enabled: bool = False
+    deps_done_statuses: str = ""
+    deps_comment_mode: str = "first"
+    deps_check_parents: bool = False
+
+    # Safety & testing
+    dry_run: bool = False
+
+    # Feature toggles
+    dashboard_enabled: bool = True
+    prompt_versioning: bool = True
+    smart_retry: bool = True
+
+    conflict_prevention: bool = True
+    team_analytics_enabled: bool = True
+
+    # Team analytics — sprint windowing length in days (default: 14)
+    sprint_length_days: int = 14
+
+    # Multi-user dashboard view served by the team server. Read by the
+    # team server when serving the multi-user route and by local
+    # navigation rendering to show or hide the link.
+    team_dashboard_enabled: bool = True
+
+    # Optional human-identity stamps for outgoing events. Picked up by the
+    # cloud companion forwarder (TEAM-15) so the multi-user dashboard can
+    # attribute activity to a person rather than the anonymous machine_id.
+    # Empty values keep the existing "Unknown" bucket behavior on the
+    # cloud side.
+    user_display_name: str = ""
+    user_email: str = ""
+
+    # Shared team config sync
+    team_config_enabled: bool = False
+    cloud_companion_url: str = ""
+    cloud_companion_token: str = ""
+    team_config_sync_timeout: int = 10
+
+    # Priority card queue
+    parallel_queue_enabled: bool = False
+    queue_priority_labels: list[str] = field(default_factory=lambda: [
+        "priority", "urgent", "p0", "priority:high",
+    ])
+    queue_label_weight: float = 1000.0
+    queue_priority_field_weight: float = 100.0
+    queue_age_weight: float = 1.0
+    queue_bounce_penalty: float = 50.0
+    queue_verbose_logging: bool = False
+
     # Adapter config (loaded from .config.sh)
     adapter_statuses: dict[str, str] = field(default_factory=dict)
     adapter_transitions: dict[str, str] = field(default_factory=dict)
 
     # Resolved at load time
     sorta_root: str = ""
+
+    # Anonymous machine identity (set at runtime, not from .env)
+    machine_id: str = ""
+
+    # Current polling-cycle id, refreshed by ``loop.run_loop`` so runners
+    # can stamp the cycle id onto downstream events (e.g. ``claude_usage``)
+    # without threading it through every helper signature.
+    current_cycle_id: str = ""
+
+    # Set of keys present in the loaded ``.env`` file. Used by
+    # ``cloud_config_sync`` so explicit local overrides win over team
+    # defaults pulled from the cloud companion. Populated by
+    # ``load_config()``; defaults to an empty frozenset for in-test
+    # ``Config(...)`` constructions.
+    explicit_env_keys: frozenset[str] = field(default_factory=frozenset)
 
 
 def _git_bash_to_windows(path: str) -> str:
@@ -182,6 +318,219 @@ def _resolve_target_repo(raw: str, sorta_root: Path) -> str:
     )
 
 
+_TARGET_REPOS_LABEL_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+
+
+# Hard-coded set of supported approval-gate checkpoints. Any entry in
+# ``APPROVAL_GATES`` that does not match this map logs a warning and is
+# dropped (load_config does not raise — runners can be added without
+# forcing every operator to update their .env immediately).
+SUPPORTED_APPROVAL_CHECKPOINTS: dict[str, frozenset[str]] = {
+    "code": frozenset({"pre-pr"}),
+    "merge": frozenset({"pre-merge"}),
+}
+
+
+def _parse_approval_gates(raw: str) -> dict[str, list[str]]:
+    """Parse ``APPROVAL_GATES`` env value into a runner -> [checkpoints] map.
+
+    Format: comma-separated ``<runner>:<checkpoint>`` pairs, e.g.
+    ``"code:pre-pr,merge:pre-merge"``. Whitespace is stripped, blanks
+    are dropped, and unknown ``<runner>``/``<checkpoint>`` entries log
+    a warning and are dropped (failure-tolerant: a stale entry never
+    blocks startup).
+    """
+    if not raw or not raw.strip():
+        return {}
+    from sortafit.utils import log_warn as _log_warn
+
+    gates: dict[str, list[str]] = {}
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if ":" not in entry:
+            _log_warn(
+                f"APPROVAL_GATES entry malformed (expected runner:checkpoint, "
+                f"got: {entry!r}); dropping."
+            )
+            continue
+        runner_name, _, checkpoint = entry.partition(":")
+        runner_name = runner_name.strip()
+        checkpoint = checkpoint.strip()
+        if not runner_name or not checkpoint:
+            _log_warn(
+                f"APPROVAL_GATES entry malformed (empty runner or checkpoint): "
+                f"{entry!r}; dropping."
+            )
+            continue
+        allowed = SUPPORTED_APPROVAL_CHECKPOINTS.get(runner_name)
+        if allowed is None:
+            _log_warn(
+                f"APPROVAL_GATES entry refers to unknown runner "
+                f"{runner_name!r}; dropping."
+            )
+            continue
+        if checkpoint not in allowed:
+            _log_warn(
+                f"APPROVAL_GATES entry refers to unknown checkpoint "
+                f"{checkpoint!r} for runner {runner_name!r} "
+                f"(supported: {sorted(allowed)}); dropping."
+            )
+            continue
+        bucket = gates.setdefault(runner_name, [])
+        if checkpoint not in bucket:
+            bucket.append(checkpoint)
+    return gates
+
+
+def _parse_target_repos(
+    raw: str, default_label: str
+) -> tuple[dict[str, str], str]:
+    """Parse the TARGET_REPOS registry into a label -> raw-path dict.
+
+    Performs *structural* validation only — empty/duplicate labels,
+    malformed entries, label-character whitelist, DEFAULT_REPO present in
+    the registry. Filesystem and git-repository checks are deferred to
+    ``_validate_target_repos``, which ``load_config`` runs once the
+    rest of the config has been assembled.
+
+    Returns ({}, "") when raw is empty.
+    """
+    default_label = default_label.strip()
+    if not raw.strip():
+        if default_label:
+            raise ConfigError(
+                f"DEFAULT_REPO '{default_label}' is set but TARGET_REPOS is empty"
+            )
+        return {}, ""
+
+    repos: dict[str, str] = {}
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if "=" not in entry:
+            raise ConfigError(
+                f"TARGET_REPOS entry malformed (expected label=path, got: {entry!r})"
+            )
+        label, _, path_raw = entry.partition("=")
+        label = label.strip()
+        path_raw = path_raw.strip()
+        if not label:
+            raise ConfigError(
+                f"TARGET_REPOS entry has empty label (got: {entry!r})"
+            )
+        if not _TARGET_REPOS_LABEL_RE.match(label):
+            raise ConfigError(
+                f"TARGET_REPOS label '{label}' is invalid "
+                f"(allowed characters: A-Z a-z 0-9 . _ -)"
+            )
+        if not path_raw:
+            raise ConfigError(
+                f"TARGET_REPOS entry '{label}' has empty path"
+            )
+        if label in repos:
+            raise ConfigError(
+                f"TARGET_REPOS has duplicate label '{label}'"
+            )
+        repos[label] = path_raw
+
+    if default_label and default_label not in repos:
+        raise ConfigError(
+            f"DEFAULT_REPO '{default_label}' is not a key in TARGET_REPOS"
+        )
+
+    return repos, default_label
+
+
+def _validate_base_branch_in_repos(
+    repos: dict[str, str], base_branch: str
+) -> None:
+    """Confirm that ``base_branch`` exists in every registered repo.
+
+    Accepts either a local branch (``rev-parse --verify <branch>``) or a
+    remote-tracking ref (``rev-parse --verify origin/<branch>``) so that
+    a repo whose base branch only exists on the remote (no local
+    checkout yet) does not falsely fail validation. Collects every
+    failing repo into a single ``ConfigError`` so operators see the
+    full list rather than fixing them one at a time.
+
+    Only runs in multi-repo mode (when the registry is in use).
+    Single-repo deployments are unchanged.
+    """
+    if not repos:
+        return
+
+    missing: list[str] = []
+    for label, path in repos.items():
+        local = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--verify", base_branch],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        if local.returncode == 0:
+            continue
+        remote = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--verify", f"origin/{base_branch}"],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        if remote.returncode == 0:
+            continue
+        missing.append(f"{label} ({path})")
+
+    if missing:
+        raise ConfigError(
+            f"Base branch '{base_branch}' not found in: "
+            f"{', '.join(missing)}. Ensure the branch (or origin/{base_branch}) "
+            f"exists in every TARGET_REPOS entry."
+        )
+
+
+def _validate_target_repos(repos: dict[str, str]) -> dict[str, str]:
+    """Validate that each TARGET_REPOS path resolves to an existing git repo.
+
+    Applies ``_git_bash_to_windows`` to each path and returns a new dict
+    keyed by the same labels with the converted paths. Raises
+    ``ConfigError`` if any path is missing, not absolute, or not a git
+    repository. The check prefers the cheap ``(repo / ".git").exists()``
+    test (handles both regular checkouts and worktree pointer files) and
+    only shells out to ``git rev-parse`` for unusual layouts (e.g. bare
+    repositories) where ``.git`` is absent.
+    """
+    validated: dict[str, str] = {}
+    for label, path_raw in repos.items():
+        path_str = _git_bash_to_windows(path_raw)
+        repo_path = Path(path_str)
+
+        # Include the original raw path in error messages when conversion
+        # changed it, so Windows users who pasted a Git-Bash path can see
+        # what they typed.
+        path_display = path_raw if path_raw == path_str else f"{path_raw} -> {path_str}"
+
+        if not repo_path.is_absolute():
+            raise ConfigError(
+                f"TARGET_REPOS entry '{label}' must be an absolute path "
+                f"(got: {path_display})"
+            )
+        if not repo_path.is_dir():
+            raise ConfigError(
+                f"TARGET_REPOS entry '{label}' does not exist: {path_display}"
+            )
+
+        if not (repo_path / ".git").exists():
+            result = subprocess.run(
+                ["git", "-C", str(repo_path), "rev-parse", "--git-dir"],
+                capture_output=True, text=True, encoding="utf-8"
+            )
+            if result.returncode != 0:
+                raise ConfigError(
+                    f"TARGET_REPOS entry '{label}' is not a git repository: "
+                    f"{path_display}"
+                )
+        validated[label] = path_str
+    return validated
+
+
 def load_config(env_path: Path | None = None, sorta_root: Path | None = None) -> Config:
     """Load configuration from .env file and validate."""
     if sorta_root is None:
@@ -217,14 +566,114 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         raise ConfigError(f"BOARD_API_TOKEN not set (required for {adapter} adapter)")
 
     target_repo = _resolve_target_repo(env.get("TARGET_REPO", ""), sorta_root)
+    # Parse TARGET_REPOS structurally now; path/git validation runs at the
+    # end of load_config().
+    target_repos, default_repo = _parse_target_repos(
+        env.get("TARGET_REPOS", ""),
+        env.get("DEFAULT_REPO", ""),
+    )
 
     # Parse runners_enabled
     runners_raw = env.get("RUNNERS_ENABLED", "refine,code")
     runners_enabled = [r.strip() for r in runners_raw.split(",") if r.strip()]
 
+    # Parse deps booleans
+    deps_enabled = env.get("DEPS_CHECK_ENABLED", "false").lower() == "true"
+    deps_chain_enabled = env.get("DEPS_CHAIN_ENABLED", "false").lower() == "true"
+    deps_parents = env.get("DEPS_CHECK_PARENTS", "false").lower() == "true"
+
+    # Parse dry-run flag
+    dry_run = env.get("DRY_RUN", "false").lower() == "true"
+
+    # BYOK usage tracking.
+    byok_usage_tracking = env.get("BYOK_USAGE_TRACKING_ENABLED", "true").lower() == "true"
+    try:
+        byok_budget_usd_monthly = float(env.get("BYOK_BUDGET_USD_MONTHLY", "0") or "0")
+    except (TypeError, ValueError):
+        byok_budget_usd_monthly = 0.0
+    if byok_budget_usd_monthly < 0:
+        byok_budget_usd_monthly = 0.0
+    try:
+        byok_budget_alert_pct = int(env.get("BYOK_BUDGET_ALERT_PCT", "80") or "80")
+    except (TypeError, ValueError):
+        byok_budget_alert_pct = 80
+    if byok_budget_alert_pct < 0:
+        byok_budget_alert_pct = 0
+    if byok_budget_alert_pct > 100:
+        byok_budget_alert_pct = 100
+
     # Load adapter config
     adapter_config_path = sorta_root / "adapters" / f"{adapter}.config.sh"
     statuses, transitions = load_adapter_config(adapter_config_path)
+
+    team_server_url = env.get("SORTA_TEAM_SERVER_URL", "").strip()
+    try:
+        team_server_port = int(env.get("TEAM_SERVER_PORT", "8787"))
+    except ValueError:
+        team_server_port = 8787
+    team_server_enabled = bool(team_server_url)
+
+    team_config_enabled = env.get("TEAM_CONFIG_ENABLED", "false").lower() == "true"
+    cloud_companion_url = env.get("CLOUD_COMPANION_URL", "").strip()
+    cloud_companion_token = env.get("CLOUD_COMPANION_TOKEN", "").strip()
+    try:
+        team_config_sync_timeout = int(env.get("TEAM_CONFIG_SYNC_TIMEOUT", "10") or "10")
+    except (TypeError, ValueError):
+        team_config_sync_timeout = 10
+    if team_config_sync_timeout <= 0:
+        team_config_sync_timeout = 10
+
+    parallel_queue_enabled = env.get("PARALLEL_QUEUE_ENABLED", "false").lower() == "true"
+
+    team_analytics_enabled = env.get("TEAM_ANALYTICS_ENABLED", "true").lower() == "true"
+    try:
+        sprint_length_days = max(1, int(env.get("SPRINT_LENGTH_DAYS", "14") or "14"))
+    except (TypeError, ValueError):
+        sprint_length_days = 14
+
+    queue_priority_labels_raw = env.get(
+        "QUEUE_PRIORITY_LABELS", "priority,urgent,p0,priority:high",
+    )
+    queue_priority_labels = [
+        p.strip() for p in queue_priority_labels_raw.split(",") if p.strip()
+    ]
+
+    def _parse_float(name: str, default: float) -> float:
+        raw = env.get(name, "")
+        if not raw:
+            return default
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            from sortafit.utils import log_warn as _log_warn
+            _log_warn(
+                f"{name} is not a valid number ({raw!r}); defaulting to {default}."
+            )
+            return default
+
+    queue_label_weight = _parse_float("QUEUE_LABEL_WEIGHT", 1000.0)
+    queue_priority_field_weight = _parse_float("QUEUE_PRIORITY_FIELD_WEIGHT", 100.0)
+    queue_age_weight = _parse_float("QUEUE_AGE_WEIGHT", 1.0)
+    queue_bounce_penalty = _parse_float("QUEUE_BOUNCE_PENALTY", 50.0)
+    queue_verbose_logging = env.get("QUEUE_VERBOSE_LOGGING", "false").lower() == "true"
+
+    raw_concurrency = env.get("MAX_CONCURRENT_CARDS", "1") or "1"
+    try:
+        parsed_concurrency = int(raw_concurrency)
+    except (TypeError, ValueError):
+        from sortafit.utils import log_warn as _log_warn
+        _log_warn(
+            f"MAX_CONCURRENT_CARDS is not a valid integer ({raw_concurrency!r}); "
+            f"defaulting to 1."
+        )
+        parsed_concurrency = 1
+    if parsed_concurrency <= 0:
+        from sortafit.utils import log_warn as _log_warn
+        _log_warn(
+            f"MAX_CONCURRENT_CARDS must be >= 1 (got {parsed_concurrency}); "
+            f"coercing to 1."
+        )
+        parsed_concurrency = 1
 
     config = Config(
         board_adapter=adapter,
@@ -233,11 +682,18 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         board_api_token=api_token,
         board_email=env.get("BOARD_EMAIL", ""),
         target_repo=target_repo,
+        target_repos=target_repos,
+        default_repo=default_repo,
         git_base_branch=env.get("GIT_BASE_BRANCH", "main"),
         git_release_branch=env.get("GIT_RELEASE_BRANCH", ""),
+        setup_cmd=env.get("SETUP_CMD", "").strip(),
+        permission_precheck=env.get("PERMISSION_PRECHECK", "true").lower() == "true",
         poll_interval=int(env.get("POLL_INTERVAL", "3600")),
+        poll_interval_active=int(env.get("POLL_INTERVAL_ACTIVE", "0")) or int(env.get("POLL_INTERVAL", "0")) or 300,
+        poll_interval_idle=int(env.get("POLL_INTERVAL_IDLE", "0")) or int(env.get("POLL_INTERVAL", "0")) or 900,
         runners_enabled=runners_enabled,
         max_skip_retries=int(env.get("MAX_SKIP_RETRIES", "3")),
+        max_concurrent_cards=parsed_concurrency,
         max_cards_refine=int(env.get("MAX_CARDS_REFINE", "5")),
         max_cards_architect=int(env.get("MAX_CARDS_ARCHITECT", "5")),
         max_cards_code=int(env.get("MAX_CARDS_CODE", "2")),
@@ -267,7 +723,9 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         runner_bounce_from=env.get("RUNNER_BOUNCE_FROM", ""),
         runner_bounce_to=env.get("RUNNER_BOUNCE_TO", ""),
         max_bounces=int(env.get("MAX_BOUNCES", "3")),
+        max_conflict_bounces=int(env.get("MAX_CONFLICT_BOUNCES", "3")),
         runner_bounce_escalate=env.get("RUNNER_BOUNCE_ESCALATE", ""),
+        runner_bounce_to_architect=env.get("RUNNER_BOUNCE_TO_ARCHITECT", ""),
         runner_merge_from=env.get("RUNNER_MERGE_FROM", ""),
         runner_merge_to=env.get("RUNNER_MERGE_TO", ""),
         merge_strategy=env.get("MERGE_STRATEGY", "merge"),
@@ -277,15 +735,64 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         docs_organize_by=env.get("DOCS_ORGANIZE_BY", "feature"),
         runner_documenter_agent=env.get("RUNNER_DOCUMENTER_AGENT", ""),
         runner_release_notes_agent=env.get("RUNNER_RELEASE_NOTES_AGENT", ""),
+        max_diff_files=int(env.get("MAX_DIFF_FILES", "0")),
+        max_diff_lines=int(env.get("MAX_DIFF_LINES", "0")),
         review_max_diff_chars=int(env.get("REVIEW_MAX_DIFF_CHARS", "100000")),
+        git_protected_paths=[p.strip() for p in env.get("GIT_PROTECTED_PATHS", "").split(",") if p.strip()],
+        dashboard_enabled=env.get("DASHBOARD_ENABLED", "true").lower() == "true",
+        prompt_versioning=env.get("PROMPT_VERSIONING", "true").lower() == "true",
+        smart_retry=env.get("SMART_RETRY", "true").lower() == "true",
+        conflict_prevention=env.get("CONFLICT_PREVENTION", "true").lower() == "true",
+        team_analytics_enabled=team_analytics_enabled,
+        sprint_length_days=sprint_length_days,
+        team_dashboard_enabled=env.get("TEAM_DASHBOARD_ENABLED", "true").lower() == "true",
+        user_display_name=env.get("USER_DISPLAY_NAME", "").strip(),
+        user_email=env.get("USER_EMAIL", "").strip(),
+        team_config_enabled=team_config_enabled,
+        cloud_companion_url=cloud_companion_url,
+        cloud_companion_token=cloud_companion_token,
+        team_config_sync_timeout=team_config_sync_timeout,
+        parallel_queue_enabled=parallel_queue_enabled,
+        queue_priority_labels=queue_priority_labels,
+        queue_label_weight=queue_label_weight,
+        queue_priority_field_weight=queue_priority_field_weight,
+        queue_age_weight=queue_age_weight,
+        queue_bounce_penalty=queue_bounce_penalty,
+        queue_verbose_logging=queue_verbose_logging,
         claude_agent=env.get("CLAUDE_AGENT", ""),
+        anthropic_api_key=env.get("ANTHROPIC_API_KEY", "").strip(),
+        byok_usage_tracking_enabled=byok_usage_tracking,
+        byok_budget_usd_monthly=byok_budget_usd_monthly,
+        byok_budget_alert_pct=byok_budget_alert_pct,
         gh_app_id=env.get("GH_APP_ID", ""),
         gh_app_installation_id=env.get("GH_APP_INSTALLATION_ID", ""),
         gh_app_private_key_path=env.get("GH_APP_PRIVATE_KEY_PATH", ""),
         event_logging=env.get("EVENT_LOGGING", "on"),
+        slack_webhook_url=env.get("SLACK_WEBHOOK_URL", "").strip(),
+        teams_webhook_url=env.get("TEAMS_WEBHOOK_URL", "").strip(),
+        approval_gates=_parse_approval_gates(env.get("APPROVAL_GATES", "")),
+        team_server_url=team_server_url,
+        team_server_token=env.get("SORTA_TEAM_SERVER_TOKEN", "").strip(),
+        team_server_enabled=team_server_enabled,
+        team_server_port=team_server_port,
+        deps_check_enabled=deps_enabled,
+        deps_chain_enabled=deps_chain_enabled,
+        deps_done_statuses=env.get("DEPS_DONE_STATUSES", env.get("RUNNER_MERGE_TO", "")),
+        deps_comment_mode=env.get("DEPS_COMMENT_MODE", "first"),
+        deps_check_parents=deps_parents,
+        dry_run=dry_run,
         adapter_statuses=statuses,
         adapter_transitions=transitions,
         sorta_root=str(sorta_root),
+        explicit_env_keys=frozenset(env.keys()),
     )
+
+    config.machine_id = get_machine_id()
+
+    if config.target_repos:
+        config.target_repos = _validate_target_repos(config.target_repos)
+        _validate_base_branch_in_repos(
+            config.target_repos, config.git_base_branch,
+        )
 
     return config

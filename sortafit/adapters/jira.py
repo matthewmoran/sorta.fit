@@ -5,7 +5,7 @@ import re
 
 import requests
 
-from sortafit.adapters.base import BoardAdapter
+from sortafit.adapters.base import BoardAdapter, is_bot_comment
 from sortafit.adapters.jira_adf import adf_to_markdown, markdown_to_adf
 from sortafit.config import Config
 from sortafit.utils import log_error
@@ -24,6 +24,44 @@ class JiraAdapter(BoardAdapter):
             "Authorization": f"Basic {auth_b64}",
             "Content-Type": "application/json",
         })
+        # Per-card caches: each key is the issue key. Populated lazily by
+        # _get_issue/_get_raw_comments. Invalidated by write methods and
+        # cleared by BaseRunner.process_card via clear_cache() once a card
+        # is done. The comment cache stores the raw API list so both render
+        # paths (full and for-prompt) share one fetch.
+        self._issue_cache: dict[str, dict] = {}
+        self._comments_cache: dict[str, list[dict]] = {}
+
+    def _get_issue(self, issue_key: str) -> dict:
+        """Fetch the full issue payload, served from cache when possible."""
+        cached = self._issue_cache.get(issue_key)
+        if cached is not None:
+            return cached
+        data = self._request("GET", f"issue/{issue_key}")
+        self._issue_cache[issue_key] = data
+        return data
+
+    def _get_raw_comments(self, issue_key: str) -> list[dict]:
+        """Fetch the raw comment list, served from cache when possible."""
+        cached = self._comments_cache.get(issue_key)
+        if cached is not None:
+            return cached
+        data = self._request("GET", f"issue/{issue_key}/comment")
+        comments = data.get("comments", []) or []
+        self._comments_cache[issue_key] = comments
+        return comments
+
+    def clear_cache(self, issue_key: str | None = None) -> None:
+        """Clear cached issue/comments data.
+
+        Pass an issue_key to clear just that entry; pass None to clear all.
+        """
+        if issue_key is None:
+            self._issue_cache.clear()
+            self._comments_cache.clear()
+            return
+        self._issue_cache.pop(issue_key, None)
+        self._comments_cache.pop(issue_key, None)
 
     def _request(self, method: str, endpoint: str, **kwargs) -> dict:
         """Make a Jira API request with validation. Port of jira_curl()."""
@@ -58,41 +96,64 @@ class JiraAdapter(BoardAdapter):
         return [str(issue["id"]) for issue in data.get("issues", [])]
 
     def get_card_key(self, issue_id: str) -> str:
+        # Issue IDs (numeric) and issue keys (PROJ-N) hit the same endpoint.
+        # We don't cache by id since the canonical cache key is the issue key
+        # which we don't know yet — but warm the cache by key once we resolve it.
         data = self._request("GET", f"issue/{issue_id}")
-        return data["key"]
+        key = data["key"]
+        self._issue_cache.setdefault(key, data)
+        return key
 
     def get_card_title(self, issue_key: str) -> str:
-        data = self._request("GET", f"issue/{issue_key}")
-        return data["fields"]["summary"]
+        return self._get_issue(issue_key)["fields"]["summary"]
 
     def get_card_type(self, issue_key: str) -> str:
-        data = self._request("GET", f"issue/{issue_key}")
-        return data["fields"]["issuetype"]["name"]
+        return self._get_issue(issue_key)["fields"]["issuetype"]["name"]
 
     def get_card_description(self, issue_key: str) -> str:
-        data = self._request("GET", f"issue/{issue_key}")
-        desc = data["fields"].get("description")
+        desc = self._get_issue(issue_key)["fields"].get("description")
         if not desc:
             return ""
         return adf_to_markdown(desc)
 
-    def get_card_comments(self, issue_key: str) -> str:
-        data = self._request("GET", f"issue/{issue_key}/comment")
-        comments = data.get("comments", [])
+    def get_card_comments(self, issue_key: str, for_prompt: bool = False) -> str:
+        comments = self._get_raw_comments(issue_key)
         if not comments:
             return "No comments"
-        parts = []
+        parts: list[str] = []
         for c in comments:
+            body_text = adf_to_markdown(c.get("body"))
+            if for_prompt and is_bot_comment(body_text):
+                continue
             parts.append("---")
             author = c.get("author", {}).get("displayName", "Unknown")
             parts.append(f"Author: {author}")
-            parts.append(f"Date: {c.get('created', '')}")
-            body_text = adf_to_markdown(c.get("body"))
+            if not for_prompt:
+                parts.append(f"Date: {c.get('created', '')}")
             parts.append(body_text)
+        if not parts:
+            return "No comments"
         return "\n".join(parts)
 
+    def get_card_labels(self, issue_key: str) -> list[str]:
+        # The default issue payload already contains ``fields.labels`` —
+        # serve from the per-card cache so labels / priority / created
+        # share a single network call when called as scoring signals.
+        fields = self._get_issue(issue_key).get("fields") or {}
+        labels = fields.get("labels") or []
+        return [str(label) for label in labels]
+
+    def get_card_priority(self, issue_key: str) -> str:
+        fields = self._get_issue(issue_key).get("fields") or {}
+        priority = fields.get("priority") or {}
+        return str(priority.get("name", ""))
+
+    def get_card_created_at(self, issue_key: str) -> str:
+        fields = self._get_issue(issue_key).get("fields") or {}
+        return str(fields.get("created", ""))
+
     def get_card_summary(self, issue_key: str) -> str:
-        data = self._request("GET", f"issue/{issue_key}")
+        data = self._get_issue(issue_key)
         fields = data["fields"]
         return (
             f"Key: {data['key']}\n"
@@ -107,6 +168,8 @@ class JiraAdapter(BoardAdapter):
         self._request("PUT", f"issue/{issue_key}", json={
             "fields": {"description": adf_doc}
         })
+        # Description changed — invalidate cached issue payload.
+        self._issue_cache.pop(issue_key, None)
 
     def add_comment(self, issue_key: str, comment: str) -> None:
         self._request("POST", f"issue/{issue_key}/comment", json={
@@ -115,22 +178,27 @@ class JiraAdapter(BoardAdapter):
                 "content": [{"type": "paragraph", "content": [{"type": "text", "text": comment}]}]
             }
         })
+        # New comment — invalidate cached comment thread.
+        self._comments_cache.pop(issue_key, None)
 
     def transition(self, issue_key: str, transition_id: str) -> None:
         self._request("POST", f"issue/{issue_key}/transitions", json={
             "transition": {"id": transition_id}
         })
+        # Status changed — invalidate cached issue payload.
+        self._issue_cache.pop(issue_key, None)
 
     def get_card_status(self, issue_key: str) -> str:
-        data = self._request("GET", f"issue/{issue_key}?fields=status")
-        status = data.get("fields", {}).get("status")
+        # The default issue payload includes status; serve from cache.
+        status = self._get_issue(issue_key).get("fields", {}).get("status")
         if status:
             return f"{status['name']}|{status['id']}"
         return ""
 
     def get_card_links(self, issue_key: str) -> str:
-        data = self._request("GET", f"issue/{issue_key}?fields=issuelinks,parent,subtasks,labels")
-        fields = data.get("fields", {})
+        # The default issue payload includes issuelinks, parent, subtasks,
+        # and labels — no need for a separate fields= call.
+        fields = self._get_issue(issue_key).get("fields", {})
         lines = []
 
         # Issue links

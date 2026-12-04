@@ -161,6 +161,17 @@ class ReviewRunner(BaseRunner):
             return env
         return None
 
+    def _has_merge_conflicts(self, pr_url: str) -> bool:
+        """Check if a PR has merge conflicts via gh pr view."""
+        try:
+            result = subprocess.run(
+                [self._gh, "pr", "view", pr_url, "--json", "mergeable", "--jq", ".mergeable"],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            return result.stdout.strip() == "CONFLICTING"
+        except Exception:
+            return False
+
     def process_card(self, issue_key: str) -> str:
         try:
             comments = self.adapter.get_card_comments(issue_key)
@@ -195,6 +206,21 @@ class ReviewRunner(BaseRunner):
                     return "skipped"
                 log_info(f"{issue_key} has rework after last review. Re-reviewing.")
 
+        # Check for merge conflicts before reviewing
+        if self._has_merge_conflicts(pr_url):
+            log_warn(f"{issue_key} has merge conflicts. Requesting conflict resolution.")
+            if self.config.dry_run:
+                self._dry_run_log(issue_key, "pr_review",
+                                  pr_url=pr_url, review_event="request-changes",
+                                  reason="merge_conflicts")
+            else:
+                self.adapter.add_comment(
+                    issue_key,
+                    f"Sorta.Fit: PR has merge conflicts — resolve conflicts and push "
+                    f"before review can proceed. PR: {pr_url} ({self._timestamp()})",
+                )
+            return "skipped"
+
         log_step(f"Reviewing: {issue_key} -- {pr_url}")
 
         # Get PR diff
@@ -222,12 +248,15 @@ class ReviewRunner(BaseRunner):
         if raw_len != len(pr_diff):
             log_info(f"Diff prepared: {raw_len} -> {len(pr_diff)} chars (limit {max_chars})")
 
-        # Run Claude for review
+        # Run Claude for review in the target repo so it loads the target
+        # repo's CLAUDE.md / .claude / agents. Resolved here (after the skip
+        # gates) so skipped cards don't pay for a label fetch in multi-repo mode.
+        work_dir = self._resolve_work_dir(issue_key)
         rc, review = self._render_and_run_claude("review.md", {
             "CARD_KEY": issue_key,
             "PR_URL": pr_url,
             "PR_DIFF": pr_diff,
-        })
+        }, work_dir=work_dir, card_key=issue_key)
 
         if rc == 2:
             raise ClaudeRateLimited()
@@ -252,46 +281,51 @@ class ReviewRunner(BaseRunner):
         review_body = re.sub(r"^VERDICT: .*\n?", "", review, flags=re.MULTILINE)
 
         # Post to GitHub
-        log_info(f"Posting review ({review_event}) to {pr_url}...")
+        if self.config.dry_run:
+            log_info(f"[DRY-RUN] Would post review ({review_event}) to {pr_url}")
+            self._dry_run_log(issue_key, "pr_review",
+                              pr_url=pr_url, review_event=review_event)
+        else:
+            log_info(f"Posting review ({review_event}) to {pr_url}...")
 
-        review_body_file = Path(tempfile.mktemp(suffix=".review.md"))
-        try:
-            review_body_file.write_text(review_body, encoding="utf-8")
+            review_body_file = Path(tempfile.mktemp(suffix=".review.md"))
+            try:
+                review_body_file.write_text(review_body, encoding="utf-8")
 
-            bot_env = self._gh_review_env()
-            post_result = subprocess.run(
-                [self._gh, "pr", "review", pr_url, f"--{review_event}", "--body-file", str(review_body_file)],
-                capture_output=True, text=True, encoding="utf-8",
-                env=bot_env,
-            )
-            if post_result.returncode != 0:
-                # Can't review -- fallback to comment with verdict marker
-                log_info("Review submission failed — posting as comment with verdict marker.")
-                fallback_prefix = ""
-                if review_event == "request-changes":
-                    fallback_prefix = (
-                        "**[CHANGES REQUESTED]** _(posted as comment because "
-                        "the bot cannot submit a formal review on this PR)_\n\n"
-                    )
-                elif review_event == "approve":
-                    fallback_prefix = (
-                        "**[APPROVED]** _(posted as comment because "
-                        "the bot cannot submit a formal review on this PR)_\n\n"
-                    )
-                fallback_file = Path(tempfile.mktemp(suffix=".fallback.md"))
-                try:
-                    fallback_file.write_text(
-                        fallback_prefix + review_body, encoding="utf-8",
-                    )
-                    subprocess.run(
-                        [self._gh, "pr", "comment", pr_url, "--body-file", str(fallback_file)],
-                        capture_output=True, text=True, encoding="utf-8",
-                        env=bot_env,
-                    )
-                finally:
-                    fallback_file.unlink(missing_ok=True)
-        finally:
-            review_body_file.unlink(missing_ok=True)
+                bot_env = self._gh_review_env()
+                post_result = subprocess.run(
+                    [self._gh, "pr", "review", pr_url, f"--{review_event}", "--body-file", str(review_body_file)],
+                    capture_output=True, text=True, encoding="utf-8",
+                    env=bot_env,
+                )
+                if post_result.returncode != 0:
+                    # Can't review -- fallback to comment with verdict marker
+                    log_info("Review submission failed — posting as comment with verdict marker.")
+                    fallback_prefix = ""
+                    if review_event == "request-changes":
+                        fallback_prefix = (
+                            "**[CHANGES REQUESTED]** _(posted as comment because "
+                            "the bot cannot submit a formal review on this PR)_\n\n"
+                        )
+                    elif review_event == "approve":
+                        fallback_prefix = (
+                            "**[APPROVED]** _(posted as comment because "
+                            "the bot cannot submit a formal review on this PR)_\n\n"
+                        )
+                    fallback_file = Path(tempfile.mktemp(suffix=".fallback.md"))
+                    try:
+                        fallback_file.write_text(
+                            fallback_prefix + review_body, encoding="utf-8",
+                        )
+                        subprocess.run(
+                            [self._gh, "pr", "comment", pr_url, "--body-file", str(fallback_file)],
+                            capture_output=True, text=True, encoding="utf-8",
+                            env=bot_env,
+                        )
+                    finally:
+                        fallback_file.unlink(missing_ok=True)
+            finally:
+                review_body_file.unlink(missing_ok=True)
 
         # Post full review to card so board watchers see everything
         verdict_label = "Comment"
@@ -300,10 +334,26 @@ class ReviewRunner(BaseRunner):
         elif review_event == "request-changes":
             verdict_label = "Changes Requested"
 
-        self.adapter.add_comment(
-            issue_key,
-            f"Code Review \u2014 {verdict_label} ({pr_url})\n\n{review_body}",
-        )
+        if self.config.dry_run:
+            log_info(f"[DRY-RUN] Would add review comment to {issue_key}")
+            self._dry_run_log(issue_key, "add_comment",
+                              comment=f"Code Review — {verdict_label}")
+        else:
+            self.adapter.add_comment(
+                issue_key,
+                f"Code Review \u2014 {verdict_label} ({pr_url})\n\n{review_body}",
+            )
+
+        try:
+            from sortafit.notifications import notify
+            notify(
+                self.config, "review_posted",
+                card_key=issue_key, card_title="",
+                runner_name=self.name, pr_url=pr_url,
+                verdict=verdict_label,
+            )
+        except Exception:
+            pass
 
         # Transition based on verdict — approved cards move forward, rejected stay/go back
         if review_event == "approve":

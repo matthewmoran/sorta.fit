@@ -336,6 +336,12 @@ select option:disabled {
   color: var(--accent);
 }
 
+.msg-warning {
+  background: rgba(210, 153, 34, 0.1);
+  border: 1px solid rgba(210, 153, 34, 0.3);
+  color: var(--warning);
+}
+
 /* Summary table */
 .summary-section {
   margin-bottom: 20px;
@@ -488,15 +494,68 @@ select option:disabled {
 }
 
 /* Dashboard */
+.dashboard-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  margin: 16px 0;
+}
 
+.dashboard-status .status-text {
+  font-weight: 600;
+  font-size: 16px;
+}
 
+.dashboard-detail {
+  color: var(--text-muted);
+  font-size: 13px;
+  margin-top: 4px;
+}
 
+.dashboard-controls {
+  display: flex;
+  gap: 12px;
+  margin: 16px 0;
+}
 
 /* Dashboard grid */
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
 
+.dashboard-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 16px;
+}
 
+.dashboard-label {
+  color: var(--text-muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 6px;
+}
 
+.dashboard-value {
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+}
 
+.dashboard-value-muted {
+  color: var(--text-muted);
+  font-size: 14px;
+  font-style: italic;
+}
 
 .rate-limited-banner {
   border: 1px solid var(--warning);
@@ -581,6 +640,95 @@ select option:disabled {
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
   color: var(--text-muted);
+}
+
+/* Analytics */
+.analytics-section {
+  margin-top: 24px;
+}
+
+.analytics-section h3 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 12px;
+}
+
+.analytics-panel {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 16px;
+  margin-bottom: 12px;
+}
+
+.analytics-panel h4 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 10px;
+}
+
+.analytics-bar {
+  display: flex;
+  background: var(--border);
+  border-radius: 3px;
+  height: 8px;
+  margin: 6px 0;
+  overflow: hidden;
+}
+
+.analytics-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 0.3s ease;
+}
+
+.timeline-event {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px 0;
+  border-left: 2px solid var(--border);
+  padding-left: 16px;
+  margin-left: 8px;
+  position: relative;
+}
+
+.timeline-event::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 12px;
+  width: 8px;
+  height: 8px;
+  background: var(--accent);
+  border-radius: 50%;
+}
+
+.timeline-duration {
+  display: inline-block;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.search-input {
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 6px 10px;
+  font-size: 13px;
+  width: 160px;
+}
+
+.search-input:focus {
+  outline: none;
+  border-color: var(--accent);
 }
 
 /* Spinner */
@@ -751,9 +899,12 @@ select option:disabled {
     { label: "Runners" },
     { label: "Configure" },
     { label: "Git" },
+    { label: "Multi-Repo" },
     { label: "Review" },
     { label: "Running" }
   ];
+
+  var STEP_RUNNING = 8;
 
   var RUNNER_DEFS = [
     { id: "refine", name: "Refine", desc: "Break down cards into acceptance criteria and specs using AI analysis." },
@@ -783,6 +934,9 @@ select option:disabled {
       baseBranch: "main",
       pollInterval: 60,
       claudeAgent: "",
+      anthropicApiKey: "",
+      maxConcurrentCards: 1,
+      repos: [],
       runners: ["refine", "code"],
       routing: {
         refine:    { fromId: "", toId: "", maxCards: 5, agent: "" },
@@ -799,6 +953,10 @@ select option:disabled {
       running: false,
       pid: null,
       pollTimer: null,
+      dashboard: null,
+      analytics: null,
+      searchCardKey: "",
+      _lastAnalyticsFetch: 0
     }
   };
 
@@ -809,9 +967,12 @@ select option:disabled {
   }
 
   function escHtml(str) {
-    var d = document.createElement("div");
-    d.textContent = str;
-    return d.innerHTML;
+    if (!str) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
   }
 
   function showMsg(id, type, text) {
@@ -1491,6 +1652,38 @@ select option:disabled {
         '<span class="hint">Pre-configured Claude Code agent name for all runners (leave blank for CLI default). Per-runner overrides can be set in the Configure step.</span>' +
         '<input type="text" id="claudeAgent" value="' + escHtml(c.claudeAgent || '') + '" placeholder="(optional)" onchange="window._wizGitField(\'claudeAgent\', this.value)" />' +
       '</div>' +
+      '<div class="form-group">' +
+        '<label for="maxConcurrentCards">Concurrent Cards</label>' +
+        '<span class="hint">Number of cards processed in parallel by worktree runners (code, documenter). Cards predicted to touch overlapping files are serialized automatically.</span>' +
+        '<input type="number" id="maxConcurrentCards" min="1" value="' + (c.maxConcurrentCards || 1) + '"' +
+        ' onchange="window._wizGitField(\'maxConcurrentCards\', parseInt(this.value) || 1)" />' +
+      '</div>' +
+      '<div class="form-group" id="byokGroup">' +
+        '<label for="anthropicApiKey">Claude API Key (BYOK)</label>' +
+        '<span class="hint">Optional. Authenticate the Claude CLI using your Anthropic API key instead of the Claude Code subscription. Stored locally in .env and never logged.</span>' +
+        '<input type="password" id="anthropicApiKey" value="' + escHtml(c.anthropicApiKey || '') + '"' +
+          ' placeholder="sk-ant-..." onchange="window._wizGitField(\'anthropicApiKey\', this.value)" autocomplete="off" />' +
+        '<div style="margin-top:8px">' +
+          '<button type="button" class="btn btn-secondary"' +
+            ' onclick="window._wizTestAnthropicKey()">Test API key</button>' +
+          '<span id="byokTestMsg" style="margin-left:12px;font-size:13px"></span>' +
+        '</div>' +
+        '<div style="margin-top:16px;padding:12px;border:1px solid var(--border);border-radius:6px">' +
+          '<div style="font-weight:600;margin-bottom:8px">Cost tracking &amp; budget alerts</div>' +
+          '<div class="form-group">' +
+            '<label for="byokBudgetUsdMonthly">Monthly USD budget (0 disables alerts)</label>' +
+            '<input type="number" min="0" step="1" id="byokBudgetUsdMonthly" value="' +
+              escHtml(String(c.byokBudgetUsdMonthly || '0')) +
+              '" onchange="window._wizGitField(\'byokBudgetUsdMonthly\', this.value)" />' +
+          '</div>' +
+          '<div class="form-group">' +
+            '<label for="byokBudgetAlertPct">Alert threshold (% of budget)</label>' +
+            '<input type="number" min="0" max="100" step="1" id="byokBudgetAlertPct" value="' +
+              escHtml(String(c.byokBudgetAlertPct || '80')) +
+              '" onchange="window._wizGitField(\'byokBudgetAlertPct\', this.value)" />' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
       '<h3 style="margin-top:24px;margin-bottom:8px;">Dependency Detection</h3>' +
       '<p style="color:var(--text-muted);margin-bottom:16px;">When enabled, the code and architect runners will skip cards with unresolved blocking dependencies (issue links, parent tickets, depends-on labels).</p>' +
       '<div class="form-group">' +
@@ -1543,6 +1736,32 @@ select option:disabled {
     }
   };
 
+  window._wizTestAnthropicKey = async function() {
+    var msgEl = document.getElementById('byokTestMsg');
+    if (!msgEl) return;
+    var key = (state.config.anthropicApiKey || '').trim();
+    if (!key) {
+      msgEl.style.color = 'var(--warning)';
+      msgEl.textContent = 'Enter an API key first.';
+      return;
+    }
+    msgEl.style.color = 'var(--text-muted)';
+    msgEl.textContent = 'Testing...';
+    try {
+      var result = await apiPost('/api/test-anthropic-key', { apiKey: key });
+      if (result.success) {
+        msgEl.style.color = 'var(--success)';
+        msgEl.textContent = 'API key is valid.';
+      } else {
+        msgEl.style.color = 'var(--error)';
+        msgEl.textContent = result.message || 'API key validation failed.';
+      }
+    } catch (e) {
+      msgEl.style.color = 'var(--error)';
+      msgEl.textContent = 'Test failed: ' + e.message;
+    }
+  };
+
   window._wizToggleDoneStatus = function(statusId, checked) {
     var current = (state.config.depsDoneStatuses || '').split(',').map(function(s) { return s.trim(); }).filter(Boolean);
     if (checked) {
@@ -1566,7 +1785,166 @@ select option:disabled {
     goNext();
   };
 
-  // ---- Step 6: Review & Save ----
+  // ---- Step 6: Multi-Repo ----
+
+  function _renderRepoRow(repo, idx) {
+    var label = repo.label || "";
+    var path = repo.path || "";
+    var isDefault = !!repo.default;
+    var lastTest = repo.lastTest || null;
+
+    var testHtml = '';
+    if (lastTest) {
+      var statusColor = lastTest.success ? 'var(--success)' : 'var(--error)';
+      var statusText = lastTest.success ? 'All checks passed' : 'Some checks failed';
+      var checks = (lastTest.checks || []).map(function(c) {
+        var icon = c.ok ? '&#10003;' : '&#10007;';
+        var color = c.ok ? 'var(--success)' : 'var(--error)';
+        return '<div style="font-size:12px;color:' + color + '">' + icon + ' ' +
+          escHtml(c.name) + ': ' + escHtml(c.message || '') + '</div>';
+      }).join('');
+      testHtml = '<div style="margin-top:6px;color:' + statusColor + ';font-size:13px">' +
+        escHtml(statusText) + '</div>' + checks;
+    }
+
+    return '<div class="form-group" data-repo-idx="' + idx + '" style="border:1px solid var(--border);padding:12px;border-radius:6px;margin-bottom:8px">' +
+      '<div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">' +
+        '<input type="text" placeholder="label" value="' + escHtml(label) +
+        '" style="flex:0 0 160px" onchange="window._wizRepoSet(' + idx + ', \'label\', this.value)" />' +
+        '<input type="text" placeholder="/absolute/path/to/repo" value="' + escHtml(path) +
+        '" style="flex:1" onchange="window._wizRepoSet(' + idx + ', \'path\', this.value)" />' +
+      '</div>' +
+      '<div style="display:flex;gap:12px;align-items:center;font-size:13px">' +
+        '<label style="cursor:pointer">' +
+          '<input type="radio" name="repoDefault"' + (isDefault ? ' checked' : '') +
+          ' onchange="window._wizRepoSetDefault(' + idx + ')" /> Default repo' +
+        '</label>' +
+        '<button class="btn btn-secondary" type="button" onclick="window._wizRepoTest(' + idx + ')">Test connectivity</button>' +
+        '<button class="btn btn-danger" type="button" onclick="window._wizRepoRemove(' + idx + ')">Remove</button>' +
+      '</div>' +
+      testHtml +
+      '</div>';
+  }
+
+  function renderMultiRepo() {
+    var c = state.config;
+
+    var html = '<h2>Multi-Repo Registry</h2>' +
+      '<p>Map labels to absolute repository paths. Cards are routed to the matching repo based on their board labels; one entry must be marked as the default.</p>';
+
+    html += '<div id="repoList">';
+    if (!c.repos || c.repos.length === 0) {
+      html += '<p style="color:var(--text-muted)">No repos configured. Click "Add repo" to start.</p>';
+    } else {
+      for (var i = 0; i < c.repos.length; i++) {
+        html += _renderRepoRow(c.repos[i], i);
+      }
+    }
+    html += '</div>' +
+      '<div id="multiRepoMsg" class="msg"></div>' +
+      '<div class="btn-row">' +
+        backBtn() +
+        '<div class="btn-row-right">' +
+          '<button class="btn btn-secondary" onclick="window._wizRepoAdd()">Add repo</button>' +
+          '<button class="btn btn-primary" onclick="window._wizNextMultiRepo()">Next</button>' +
+        '</div>' +
+      '</div>';
+    return html;
+  }
+
+  window._wizRepoAdd = function() {
+    if (!state.config.repos) state.config.repos = [];
+    var hasDefault = state.config.repos.some(function(r) { return r.default; });
+    state.config.repos.push({ label: "", path: "", default: !hasDefault, lastTest: null });
+    renderCard();
+  };
+
+  window._wizRepoRemove = function(idx) {
+    if (!state.config.repos) return;
+    var removed = state.config.repos.splice(idx, 1)[0];
+    if (removed && removed.default && state.config.repos.length > 0) {
+      state.config.repos[0].default = true;
+    }
+    renderCard();
+  };
+
+  window._wizRepoSet = function(idx, field, val) {
+    if (!state.config.repos || !state.config.repos[idx]) return;
+    if (field === 'label') {
+      val = String(val || '').trim().toLowerCase();
+    } else {
+      val = String(val || '').trim();
+    }
+    state.config.repos[idx][field] = val;
+    state.config.repos[idx].lastTest = null;
+  };
+
+  window._wizRepoSetDefault = function(idx) {
+    if (!state.config.repos) return;
+    for (var i = 0; i < state.config.repos.length; i++) {
+      state.config.repos[i].default = (i === idx);
+    }
+  };
+
+  window._wizRepoTest = async function(idx) {
+    if (!state.config.repos || !state.config.repos[idx]) return;
+    var repo = state.config.repos[idx];
+    if (!repo.path) {
+      showMsg("multiRepoMsg", "error", "Set a path before testing connectivity.");
+      return;
+    }
+    showMsg("multiRepoMsg", "info", "Testing " + (repo.label || "(unlabeled)") + "...");
+    try {
+      var result = await apiPost("/api/test-repo-connectivity", {
+        path: repo.path,
+        base_branch: state.config.baseBranch || "main"
+      });
+      repo.lastTest = result;
+      hideMsg("multiRepoMsg");
+      renderCard();
+    } catch(e) {
+      showMsg("multiRepoMsg", "error", "Connectivity test failed: " + e.message);
+    }
+  };
+
+  window._wizNextMultiRepo = function() {
+    var c = state.config;
+    var repos = c.repos || [];
+    if (repos.length === 0) {
+      goNext();
+      return;
+    }
+
+    var seen = {};
+    var defaultCount = 0;
+    var labelRe = /^[a-z0-9_-]+$/;
+    for (var i = 0; i < repos.length; i++) {
+      var r = repos[i];
+      if (!r.label || !labelRe.test(r.label)) {
+        showMsg("multiRepoMsg", "error", "Invalid label '" + (r.label || "(empty)") + "'. Allowed: lowercase letters, digits, hyphen, underscore.");
+        return;
+      }
+      if (seen[r.label]) {
+        showMsg("multiRepoMsg", "error", "Duplicate label: '" + r.label + "'.");
+        return;
+      }
+      seen[r.label] = true;
+      if (!r.path) {
+        showMsg("multiRepoMsg", "error", "Path is required for '" + r.label + "'.");
+        return;
+      }
+      if (r.default) defaultCount++;
+    }
+    if (defaultCount !== 1) {
+      showMsg("multiRepoMsg", "error", "Exactly one repo must be marked as default.");
+      return;
+    }
+
+    hideMsg("multiRepoMsg");
+    goNext();
+  };
+
+  // ---- Step 7: Review & Save ----
 
   function renderReview() {
     var c = state.config;
@@ -1593,11 +1971,32 @@ select option:disabled {
         '<tr><td>Base Branch</td><td>' + escHtml(c.baseBranch) + '</td></tr>' +
         '<tr><td>Poll Interval</td><td>' + c.pollInterval + ' minutes</td></tr>' +
         (c.claudeAgent ? '<tr><td>Default Claude Agent</td><td>' + escHtml(c.claudeAgent) + '</td></tr>' : '') +
+        (c.anthropicApiKey ? '<tr><td>Claude API Key (BYOK)</td><td>********</td></tr>' : '') +
         '<tr><td>Dependency Detection</td><td>' + (c.depsEnabled ? 'Enabled' : 'Disabled') + '</td></tr>' +
         (c.depsEnabled && c.depsDoneStatuses ? '<tr><td>Done Statuses</td><td>' + escHtml(c.depsDoneStatuses) + '</td></tr>' : '') +
         (c.depsEnabled ? '<tr><td>Comment Mode</td><td>' + escHtml(c.depsCommentMode || 'first') + '</td></tr>' : '') +
         (c.depsEnabled && c.depsCheckParents ? '<tr><td>Check Parents</td><td>Yes</td></tr>' : '') +
       '</table></div>';
+
+    // Multi-repo registry summary
+    if (c.repos && c.repos.length > 0) {
+      var reposHtml = '<div class="summary-section">' +
+        '<h3>Multi-Repo Registry</h3>' +
+        '<table class="summary-table">' +
+          '<tr><th style="text-align:left">Label</th><th style="text-align:left">Path</th><th style="text-align:left">Default</th><th style="text-align:left">Last test</th></tr>';
+      for (var ri = 0; ri < c.repos.length; ri++) {
+        var rr = c.repos[ri];
+        var testLabel = rr.lastTest ? (rr.lastTest.success ? 'pass' : 'fail') : '-';
+        reposHtml += '<tr>' +
+          '<td>' + escHtml(rr.label || '') + '</td>' +
+          '<td>' + escHtml(rr.path || '') + '</td>' +
+          '<td>' + (rr.default ? 'yes' : '') + '</td>' +
+          '<td>' + testLabel + '</td>' +
+          '</tr>';
+      }
+      reposHtml += '</table></div>';
+      html += reposHtml;
+    }
 
     // Runners & routing
     html += '<div class="summary-section">' +
@@ -1651,10 +2050,40 @@ select option:disabled {
         RUNNERS_ENABLED: (c.runners || []).join(",")
       };
 
+      // Multi-repo registry (server re-validates labels and paths).
+      var repoEntries = [];
+      var defaultLabel = "";
+      var repos = c.repos || [];
+      for (var ri = 0; ri < repos.length; ri++) {
+        var rr = repos[ri];
+        if (rr.label && rr.path) {
+          repoEntries.push(rr.label + "=" + rr.path);
+          if (rr.default) defaultLabel = rr.label;
+        }
+      }
+      env["TARGET_REPOS"] = repoEntries.join(",");
+      env["DEFAULT_REPO"] = defaultLabel;
+
       // Global Claude agent
       env["CLAUDE_AGENT"] = c.claudeAgent || "";
 
+      // BYOK -- Anthropic API key (optional)
+      env["ANTHROPIC_API_KEY"] = c.anthropicApiKey || "";
+
+      // BYOK budget alerts (ignored without ANTHROPIC_API_KEY)
+      if (c.anthropicApiKey) {
+        env["BYOK_BUDGET_USD_MONTHLY"] = c.byokBudgetUsdMonthly || "0";
+        env["BYOK_BUDGET_ALERT_PCT"] = c.byokBudgetAlertPct || "80";
+      }
+
+      // Parallel card processing
+      env["MAX_CONCURRENT_CARDS"] = String(c.maxConcurrentCards || 1);
+
       // Dependency detection
+      env["DEPS_CHECK_ENABLED"] = c.depsEnabled ? "true" : "false";
+      env["DEPS_DONE_STATUSES"] = c.depsDoneStatuses || "";
+      env["DEPS_COMMENT_MODE"] = c.depsCommentMode || "first";
+      env["DEPS_CHECK_PARENTS"] = c.depsCheckParents ? "true" : "false";
 
       // Add per-runner routing, max cards, and agent
       var runnerIds = ["refine", "architect", "code", "review", "triage", "bounce", "merge", "documenter"];
@@ -1695,8 +2124,13 @@ select option:disabled {
         showMsg("saveMsg", "error", result.message || "Failed to save.");
         return;
       }
-      showMsg("saveMsg", "success", "Configuration saved successfully.");
-      setTimeout(goNext, 1000);
+      var successText = "Configuration saved successfully.";
+      if (result.warning) {
+        showMsg("saveMsg", "warning", successText + " " + result.warning);
+      } else {
+        showMsg("saveMsg", "success", successText);
+      }
+      setTimeout(goNext, 1500);
     } catch(e) {
       showMsg("saveMsg", "error", "Failed to save: " + e.message);
     }
@@ -1716,26 +2150,41 @@ select option:disabled {
     return Math.floor(diff / 86400) + "d ago";
   }
 
+  function _formatDuration(seconds) {
+    if (seconds == null || seconds <= 0) return "0s";
+    if (seconds < 60) return Math.round(seconds) + "s";
+    if (seconds < 3600) return Math.floor(seconds / 60) + "m " + Math.round(seconds % 60) + "s";
+    var h = Math.floor(seconds / 3600);
+    var m = Math.floor((seconds % 3600) / 60);
+    return h + "h " + m + "m";
+  }
+
   function renderRunning() {
     var r = state.runner;
+    var d = r.dashboard;
     var dotCls = r.running ? "dot-green" : "dot-red";
     var statusLabel = r.running ? "Runner is active" : "Runner is stopped";
     var pidText = r.pid ? "PID: " + r.pid : "No process running";
 
-    var html = '<h2>Runner</h2>' +
+    var html = '<h2>Runner Dashboard</h2>' +
       '<p>Control the Sorta.Fit automation runner.</p>';
 
+    // Rate-limited banner
+    if (d && d.rate_limited) {
+      html += '<div class="rate-limited-banner">Rate limited — the runner is paused until the rate limit resets.</div>';
+    }
+
     // Status bar
-    html += '<div style="display:flex;align-items:center;gap:12px;padding:16px;background:var(--bg);border:1px solid var(--border);border-radius:8px;margin-bottom:16px">' +
+    html += '<div class="dashboard-status">' +
         '<span class="dot ' + dotCls + (r.running ? ' dot-pulse' : '') + '"></span>' +
         '<div>' +
-          '<div style="font-weight:600">' + escHtml(statusLabel) + '</div>' +
-          '<div style="font-size:13px;color:var(--text-muted)">' + escHtml(pidText) + '</div>' +
+          '<div class="status-text">' + escHtml(statusLabel) + '</div>' +
+          '<div class="dashboard-detail">' + escHtml(pidText) + '</div>' +
         '</div>' +
       '</div>';
 
     // Controls
-    html += '<div style="display:flex;gap:8px;margin-bottom:16px">';
+    html += '<div class="dashboard-controls">';
     if (!r.running) {
       html += '<button class="btn btn-success" onclick="window._wizStartRunner(false)">Start Runner</button>' +
         '<button class="btn btn-secondary" onclick="window._wizStartRunner(true)" title="Run without a visible window">Start in Background</button>';
@@ -1746,6 +2195,204 @@ select option:disabled {
       '<button class="btn btn-secondary" onclick="window._wizViewLogs()">View Logs</button>' +
       '</div>' +
       '<div id="runnerMsg" class="msg"></div>';
+
+    // Dashboard metric cards
+    html += '<div class="dashboard-grid">';
+
+    // Active runner
+    html += '<div class="dashboard-card">' +
+      '<div class="dashboard-label">Active Runner</div>';
+    if (d && d.active_runner) {
+      html += '<div class="dashboard-value"><span class="dot dot-green dot-pulse"></span>' + escHtml(d.active_runner) + '</div>';
+    } else {
+      html += '<div class="dashboard-value-muted">Idle</div>';
+    }
+    html += '</div>';
+
+    // Last poll time
+    html += '<div class="dashboard-card">' +
+      '<div class="dashboard-label">Last Poll</div>';
+    if (d && d.last_poll_time) {
+      html += '<div class="dashboard-value">' + escHtml(_timeAgo(d.last_poll_time)) + '</div>' +
+        '<div class="dashboard-detail">' + escHtml(new Date(d.last_poll_time).toLocaleTimeString()) + '</div>';
+    } else {
+      html += '<div class="dashboard-value-muted">No data</div>';
+    }
+    html += '</div>';
+
+    // Cards in progress
+    html += '<div class="dashboard-card">' +
+      '<div class="dashboard-label">Cards This Cycle</div>';
+    if (d && d.cards_in_progress && d.cards_in_progress.length > 0) {
+      html += '<div class="dashboard-value">' + d.cards_in_progress.length + '</div>';
+      var cardKeys = d.cards_in_progress.map(function(c) { return c.card_key; }).join(", ");
+      html += '<div class="dashboard-detail">' + escHtml(cardKeys) + '</div>';
+    } else {
+      html += '<div class="dashboard-value-muted">None</div>';
+    }
+    html += '</div>';
+
+    // Last cycle outcome
+    html += '<div class="dashboard-card">' +
+      '<div class="dashboard-label">Last Cycle</div>';
+    if (d && d.last_cycle) {
+      var outcomeColor = d.last_cycle.outcome === "completed" ? "var(--success)" : "var(--error)";
+      html += '<div class="dashboard-value" style="color:' + outcomeColor + '">' + escHtml(d.last_cycle.outcome) + '</div>';
+    } else {
+      html += '<div class="dashboard-value-muted">No data</div>';
+    }
+    html += '</div>';
+
+    html += '</div>'; // close dashboard-grid
+
+    // Last cycle runner breakdown
+    if (d && d.last_cycle && d.last_cycle.runners && d.last_cycle.runners.length > 0) {
+      html += '<div class="cycle-summary">' +
+        '<div class="cycle-summary-header">' +
+          '<span style="font-weight:600;font-size:14px">Last Cycle Breakdown</span>' +
+        '</div>';
+      for (var i = 0; i < d.last_cycle.runners.length; i++) {
+        var cr = d.last_cycle.runners[i];
+        html += '<div class="cycle-runner-row">' +
+          '<span>' + escHtml(cr.name) + '</span>' +
+          '<span>' + cr.cards_processed + ' card' + (cr.cards_processed !== 1 ? 's' : '') + '</span>' +
+          '</div>';
+      }
+      html += '</div>';
+    }
+
+    // Enabled runners table
+    if (d && d.enabled_runners && d.enabled_runners.length > 0) {
+      html += '<div style="margin-top:16px">' +
+        '<h3 style="font-size:15px;font-weight:600;color:var(--accent);margin-bottom:8px">Enabled Runners</h3>' +
+        '<table class="runner-table">' +
+          '<thead><tr><th>Runner</th><th>From Lane</th><th>To Lane</th></tr></thead><tbody>';
+      for (var j = 0; j < d.enabled_runners.length; j++) {
+        var er = d.enabled_runners[j];
+        html += '<tr>' +
+          '<td style="font-weight:600">' + escHtml(er.name) + '</td>' +
+          '<td>' + escHtml(er.from_status || '-') + '</td>' +
+          '<td>' + escHtml(er.to_status || '-') + '</td>' +
+          '</tr>';
+      }
+      html += '</tbody></table></div>';
+    }
+
+    // Recent events
+    if (d && d.recent_events && d.recent_events.length > 0) {
+      html += '<details style="margin-top:16px">' +
+        '<summary style="cursor:pointer;font-weight:600;font-size:14px;color:var(--text)">Recent Events (' + d.recent_events.length + ')</summary>' +
+        '<div style="margin-top:8px;max-height:300px;overflow-y:auto">' +
+        '<table class="events-table">' +
+          '<thead><tr><th>Time</th><th>Event</th><th>Runner</th><th>Details</th></tr></thead><tbody>';
+      var eventsToShow = d.recent_events.slice(-20).reverse();
+      for (var k = 0; k < eventsToShow.length; k++) {
+        var ev = eventsToShow[k];
+        var details = "";
+        if (ev.data) {
+          if (ev.data.card_key) details = ev.data.card_key;
+          else if (ev.data.outcome) details = ev.data.outcome;
+          else if (ev.data.cards_processed) details = ev.data.cards_processed + " cards";
+        }
+        html += '<tr>' +
+          '<td>' + escHtml(_timeAgo(ev.timestamp)) + '</td>' +
+          '<td>' + escHtml(ev.event || '') + '</td>' +
+          '<td>' + escHtml(ev.runner || '') + '</td>' +
+          '<td>' + escHtml(details) + '</td>' +
+          '</tr>';
+      }
+      html += '</tbody></table></div></details>';
+    }
+
+    // Analytics section
+    var a = state.runner.analytics && state.runner.analytics.analytics ? state.runner.analytics.analytics : null;
+    html += '<div class="analytics-section"><h3>Analytics</h3>';
+
+    // Cycle Efficiency
+    html += '<div class="analytics-panel"><h4>Cycle Efficiency</h4>';
+    if (a && a.cycle_efficiency && a.cycle_efficiency.total_cycles > 0) {
+      var ce = a.cycle_efficiency;
+      html += '<div class="dashboard-grid" style="margin:0">' +
+        '<div class="dashboard-card"><div class="dashboard-label">Active Cycles</div><div class="dashboard-value" style="color:var(--success)">' + ce.active_cycles + ' <span style="font-size:12px;font-weight:400">(' + ce.active_percentage + '%)</span></div></div>' +
+        '<div class="dashboard-card"><div class="dashboard-label">Idle Cycles</div><div class="dashboard-value" style="color:var(--text-muted)">' + ce.idle_cycles + ' <span style="font-size:12px;font-weight:400">(' + ce.idle_percentage + '%)</span></div></div>' +
+        '<div class="dashboard-card"><div class="dashboard-label">Rate Limited</div><div class="dashboard-value" style="color:var(--warning)">' + ce.rate_limited_cycles + ' <span style="font-size:12px;font-weight:400">(' + ce.rate_limited_percentage + '%)</span></div></div>' +
+        '<div class="dashboard-card"><div class="dashboard-label">Total Cycles</div><div class="dashboard-value">' + ce.total_cycles + '</div></div>' +
+        '</div>';
+      var activeW = Math.round(ce.active_percentage);
+      var rlW = Math.round(ce.rate_limited_percentage);
+      html += '<div class="analytics-bar"><div class="analytics-bar-fill" style="width:' + activeW + '%;background:var(--success)"></div><div class="analytics-bar-fill" style="width:' + rlW + '%;background:var(--warning)"></div></div>';
+    } else {
+      html += '<div class="dashboard-value-muted">Not enough data</div>';
+    }
+    html += '</div>';
+
+    // Runner Health
+    html += '<div class="analytics-panel"><h4>Runner Health</h4>';
+    if (a && a.runner_health && Object.keys(a.runner_health).length > 0) {
+      html += '<table class="runner-table"><thead><tr><th>Runner</th><th>Success</th><th>Failed</th><th>Skipped</th><th>Rate</th><th>Avg Claude</th><th>Trend</th></tr></thead><tbody>';
+      var runners = Object.keys(a.runner_health);
+      for (var ri = 0; ri < runners.length; ri++) {
+        var rn = runners[ri];
+        var rh = a.runner_health[rn];
+        var trendIcon = rh.trend === "improving" ? "\u2191" : rh.trend === "degrading" ? "\u2193" : "\u2192";
+        var trendColor = rh.trend === "improving" ? "var(--success)" : rh.trend === "degrading" ? "var(--error)" : "var(--text-muted)";
+        html += '<tr><td>' + escHtml(rn) + '</td><td style="color:var(--success)">' + rh.success + '</td><td style="color:var(--error)">' + rh.failed + '</td><td style="color:var(--warning)">' + rh.skipped + '</td><td>' + rh.success_rate + '%</td><td>' + (rh.avg_claude_seconds > 0 ? rh.avg_claude_seconds + 's' : '-') + '</td><td style="color:' + trendColor + '">' + trendIcon + '</td></tr>';
+      }
+      html += '</tbody></table>';
+    } else {
+      html += '<div class="dashboard-value-muted">Not enough data</div>';
+    }
+    html += '</div>';
+
+    // Bottleneck Detection
+    html += '<div class="analytics-panel"><h4>Bottleneck Detection</h4>';
+    if (a && a.bottleneck_detection && a.bottleneck_detection.length > 0) {
+      var maxDur = a.bottleneck_detection[0].avg_duration_seconds || 1;
+      for (var bi = 0; bi < a.bottleneck_detection.length; bi++) {
+        var bn = a.bottleneck_detection[bi];
+        var barW = Math.round((bn.avg_duration_seconds / maxDur) * 100);
+        html += '<div style="margin-bottom:8px"><div style="display:flex;justify-content:space-between;font-size:13px"><span>' + escHtml(bn.runner) + '</span><span style="color:var(--text-muted)">' + bn.avg_duration_seconds + 's avg | ' + bn.failure_rate + '% fail</span></div><div class="analytics-bar"><div class="analytics-bar-fill" style="width:' + barW + '%;background:var(--accent)"></div></div></div>';
+      }
+    } else {
+      html += '<div class="dashboard-value-muted">Not enough data</div>';
+    }
+    html += '</div>';
+
+    // Rate Limit Impact
+    html += '<div class="analytics-panel"><h4>Rate Limit Impact</h4>';
+    if (a && a.rate_limit_impact && a.rate_limit_impact.total_cycles_affected > 0) {
+      var rl = a.rate_limit_impact;
+      html += '<div class="dashboard-grid" style="margin:0">' +
+        '<div class="dashboard-card"><div class="dashboard-label">Time Lost</div><div class="dashboard-value" style="color:var(--error)">' + _formatDuration(rl.total_time_lost_seconds) + '</div></div>' +
+        '<div class="dashboard-card"><div class="dashboard-label">Cycles Affected</div><div class="dashboard-value">' + rl.total_cycles_affected + '</div></div>' +
+        '<div class="dashboard-card"><div class="dashboard-label">% of Cycles</div><div class="dashboard-value">' + rl.percentage_of_cycles + '%</div></div>' +
+        '</div>';
+    } else {
+      html += '<div class="dashboard-value-muted">No rate limiting detected</div>';
+    }
+    html += '</div>';
+
+    // Card Journey Search
+    html += '<div class="analytics-panel"><h4>Card Journey</h4>' +
+      '<div style="display:flex;gap:8px;margin-bottom:12px">' +
+      '<input class="search-input" type="text" placeholder="e.g. SF-42" value="' + escHtml(state.runner.searchCardKey) + '" id="analyticsCardSearch" />' +
+      '<button class="btn btn-small" onclick="window._wizSearchCard()">Search</button>' +
+      '</div>';
+    if (a && a.card_journey && a.card_journey.total_events > 0) {
+      var cj = a.card_journey;
+      html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + cj.total_events + ' events | Total: ' + _formatDuration(cj.total_wall_clock_seconds) + '</div>';
+      for (var ci = 0; ci < cj.events.length; ci++) {
+        var cev = cj.events[ci];
+        var durLabel = cev.seconds_since_previous != null ? '<span class="timeline-duration">' + _formatDuration(cev.seconds_since_previous) + ' since prev</span>' : '';
+        var outcomeColor = cev.outcome === "success" ? "var(--success)" : cev.outcome === "failed" ? "var(--error)" : "var(--text-muted)";
+        html += '<div class="timeline-event"><div><strong style="color:var(--text)">' + escHtml(cev.runner) + '</strong> <span style="color:' + outcomeColor + '">' + escHtml(cev.outcome) + '</span><br/><span style="font-size:11px;color:var(--text-muted)">' + escHtml(cev.timestamp) + '</span><br/>' + durLabel + '</div></div>';
+      }
+    } else if (state.runner.searchCardKey) {
+      html += '<div class="dashboard-value-muted">No events found for ' + escHtml(state.runner.searchCardKey) + '</div>';
+    } else {
+      html += '<div class="dashboard-value-muted">Enter a card key to view its journey</div>';
+    }
+    html += '</div></div>';
 
     // Claude permissions check
     html += '<div style="margin-top:24px">' +
@@ -1842,12 +2489,28 @@ select option:disabled {
 
   window._wizCheckStatus = async function() {
     try {
+      var data = await apiPost("/api/dashboard");
       state.runner.running = !!data.running;
       state.runner.pid = data.pid || null;
-      // status loaded
+      state.runner.dashboard = data;
       renderCard();
     } catch(e) {
       showMsg("runnerMsg", "error", "Failed to fetch status: " + e.message);
+    }
+  };
+
+  window._wizSearchCard = async function() {
+    var input = document.getElementById("analyticsCardSearch");
+    state.runner.searchCardKey = input ? input.value.trim() : "";
+    try {
+      var data = await apiPost("/api/analytics", {card_key: state.runner.searchCardKey});
+      state.runner.analytics = data;
+      state.runner._lastAnalyticsFetch = Date.now();
+      renderCard();
+      var restored = document.getElementById("analyticsCardSearch");
+      if (restored) restored.focus();
+    } catch(e) {
+      showMsg("runnerMsg", "error", "Failed to load analytics: " + e.message);
     }
   };
 
@@ -1889,10 +2552,16 @@ select option:disabled {
     stopStatusPolling();
     state.runner.pollTimer = setInterval(async function() {
       try {
+        var data = await apiPost("/api/dashboard");
         state.runner.running = !!data.running;
         state.runner.pid = data.pid || null;
-        // status loaded
-        if (state.currentStep === 7) {
+        state.runner.dashboard = data;
+        if (state.currentStep === STEP_RUNNING) {
+          if (!state.runner.analytics || Date.now() - (state.runner._lastAnalyticsFetch || 0) > 30000) {
+            var analyticsData = await apiPost("/api/analytics", {card_key: state.runner.searchCardKey || ""});
+            state.runner.analytics = analyticsData;
+            state.runner._lastAnalyticsFetch = Date.now();
+          }
           renderCard();
         }
         if (!state.runner.running) {
@@ -1918,6 +2587,7 @@ select option:disabled {
     renderSelectRunners,
     renderConfigureRunners,
     renderGit,
+    renderMultiRepo,
     renderReview,
     renderRunning
   ];
@@ -1934,13 +2604,13 @@ select option:disabled {
       window._wizCheckDeps();
     }
 
-    if (state.currentStep === 7 && state.runner.running) {
+    if (state.currentStep === STEP_RUNNING && state.runner.running) {
       startStatusPolling();
-    } else if (state.currentStep !== 7) {
+    } else if (state.currentStep !== STEP_RUNNING) {
       stopStatusPolling();
     }
 
-    if (state.currentStep === 7) {
+    if (state.currentStep === STEP_RUNNING) {
       window._wizCheckStatus();
     }
   }
@@ -1978,8 +2648,15 @@ select option:disabled {
         }
 
         state.config.claudeAgent = env.CLAUDE_AGENT || "";
+        state.config.anthropicApiKey = env.ANTHROPIC_API_KEY || "";
+        state.config.byokBudgetUsdMonthly = env.BYOK_BUDGET_USD_MONTHLY || "0";
+        state.config.byokBudgetAlertPct = env.BYOK_BUDGET_ALERT_PCT || "80";
 
         // Dependency detection
+        state.config.depsEnabled = env.DEPS_CHECK_ENABLED === "true";
+        state.config.depsDoneStatuses = env.DEPS_DONE_STATUSES || "";
+        state.config.depsCommentMode = env.DEPS_COMMENT_MODE || "first";
+        state.config.depsCheckParents = env.DEPS_CHECK_PARENTS === "true";
 
         var runnerIds = ["refine", "architect", "code", "review", "triage", "bounce", "merge", "documenter"];
         for (var i = 0; i < runnerIds.length; i++) {
@@ -2009,6 +2686,31 @@ select option:disabled {
             return { id: t.transitionId, name: "", toName: "", toId: t.statusId };
           });
         }
+
+        state.config.maxConcurrentCards = parseInt(env.MAX_CONCURRENT_CARDS || "1") || 1;
+
+        // Multi-repo registry round-trip from .env
+        var repoEntries = (env.TARGET_REPOS || "").split(",");
+        var defaultLabel = (env.DEFAULT_REPO || "").trim();
+        var loadedRepos = [];
+        for (var ridx = 0; ridx < repoEntries.length; ridx++) {
+          var raw = repoEntries[ridx].trim();
+          if (!raw || raw.indexOf("=") === -1) continue;
+          var eq = raw.indexOf("=");
+          var lbl = raw.substring(0, eq).trim();
+          var pth = raw.substring(eq + 1).trim();
+          if (!lbl || !pth) continue;
+          loadedRepos.push({
+            label: lbl,
+            path: pth,
+            default: lbl === defaultLabel,
+            lastTest: null
+          });
+        }
+        if (loadedRepos.length > 0 && !loadedRepos.some(function(r) { return r.default; })) {
+          loadedRepos[0].default = true;
+        }
+        state.config.repos = loadedRepos;
       }
     } catch(e) {
       // No existing config -- proceed with defaults

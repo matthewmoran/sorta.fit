@@ -80,3 +80,40 @@ class TestValidateMode:
         with pytest.raises(SystemExit) as exc_info:
             validate_runners(config)
         assert exc_info.value.code == 0
+
+
+class TestValidateModeAuthMode:
+    def test_reports_subscription_when_no_key(self, tmp_path, capsys):
+        config = _make_config(tmp_path)
+        (tmp_path / "adapters" / "jira.config.sh").write_text("")
+        with pytest.raises(SystemExit) as exc_info:
+            validate_runners(config)
+        assert exc_info.value.code == 0
+        captured = capsys.readouterr()
+        assert "subscription" in captured.out
+
+    def test_reports_byok_and_validates(self, tmp_path, capsys, mocker):
+        config = _make_config(tmp_path)
+        config.anthropic_api_key = "sk-ant-test-do-not-use"
+        (tmp_path / "adapters" / "jira.config.sh").write_text("")
+        mocker.patch(
+            "sortafit.loop.validate_anthropic_key", return_value=(True, "ok")
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            validate_runners(config)
+        assert exc_info.value.code == 0
+        captured = capsys.readouterr()
+        assert "API key (BYOK)" in captured.out
+        assert "sk-ant-test-do-not-use" not in captured.out
+
+    def test_byok_validation_failure_exits_nonzero(self, tmp_path, mocker):
+        config = _make_config(tmp_path)
+        config.anthropic_api_key = "sk-ant-bad-do-not-use"
+        (tmp_path / "adapters" / "jira.config.sh").write_text("")
+        mocker.patch(
+            "sortafit.loop.validate_anthropic_key",
+            return_value=(False, "Invalid API key (HTTP 401)"),
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            validate_runners(config)
+        assert exc_info.value.code == 1

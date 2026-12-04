@@ -4,7 +4,7 @@ import re
 
 import requests
 
-from sortafit.adapters.base import BoardAdapter
+from sortafit.adapters.base import BoardAdapter, is_bot_comment
 from sortafit.config import Config
 from sortafit.utils import log_error
 
@@ -21,6 +21,21 @@ class LinearAdapter(BoardAdapter):
             "Authorization": f"Bearer {config.board_api_token}",
             "Content-Type": "application/json",
         })
+        # Per-card caches. Keyed by issue identifier (e.g. TEAM-42). The node
+        # cache stores Linear issue node dicts; we dedupe by the set of fields
+        # already requested so different getters can share the same fetch.
+        # Cleared by BaseRunner.process_card via clear_cache() once a card is
+        # done; invalidated by write methods on that card.
+        self._node_cache: dict[str, dict] = {}
+        self._id_cache: dict[str, str] = {}
+
+    def clear_cache(self, issue_key: str | None = None) -> None:
+        if issue_key is None:
+            self._node_cache.clear()
+            self._id_cache.clear()
+            return
+        self._node_cache.pop(issue_key, None)
+        self._id_cache.pop(issue_key, None)
 
     def _graphql(self, query: str, variables: dict | None = None) -> dict:
         """Execute a GraphQL query. Port of linear_graphql()."""
@@ -48,19 +63,47 @@ class LinearAdapter(BoardAdapter):
 
         return data
 
-    def _query_issue(self, issue_key: str, fields: str) -> dict | None:
-        """Query a Linear issue by identifier with given fields."""
+    # Superset of fields used by every read getter. We always fetch this set
+    # and cache the response so distinct getters share a single network call.
+    # ``createdAt`` is the issue-level created timestamp consumed by the
+    # priority card queue's age signal — kept distinct from the per-comment
+    # ``createdAt`` nested under ``comments.nodes``.
+    _ISSUE_FIELDS = (
+        "id identifier title description priorityLabel createdAt "
+        "state { id name } "
+        "labels { nodes { name } } "
+        "comments { nodes { body user { displayName } createdAt } }"
+    )
+
+    def _query_issue(self, issue_key: str, fields: str | None = None) -> dict | None:
+        """Query a Linear issue by identifier; results cached per card.
+
+        ``fields`` is accepted for backward compatibility but is ignored — we
+        always request the superset so different getters share one fetch.
+        """
+        cached = self._node_cache.get(issue_key)
+        if cached is not None:
+            return cached
+
         num = int(issue_key.rsplit("-", 1)[-1])
         data = self._graphql(
-            f"query($teamKey: String!, $num: Float!) {{ issues(filter: {{ team: {{ key: {{ eq: $teamKey }} }}, number: {{ eq: $num }} }}, first: 1) {{ nodes {{ {fields} }} }} }}",
+            f"query($teamKey: String!, $num: Float!) {{ issues(filter: {{ team: {{ key: {{ eq: $teamKey }} }}, number: {{ eq: $num }} }}, first: 1) {{ nodes {{ {self._ISSUE_FIELDS} }} }} }}",
             {"teamKey": self.config.board_project_key, "num": float(num)},
         )
         nodes = data.get("data", {}).get("issues", {}).get("nodes", [])
-        return nodes[0] if nodes else None
+        node = nodes[0] if nodes else None
+        if node is not None:
+            self._node_cache[issue_key] = node
+            if node.get("id"):
+                self._id_cache[issue_key] = node["id"]
+        return node
 
     def _resolve_id(self, issue_key: str) -> str:
         """Resolve an issue identifier to its internal UUID."""
-        node = self._query_issue(issue_key, "id")
+        cached_id = self._id_cache.get(issue_key)
+        if cached_id:
+            return cached_id
+        node = self._query_issue(issue_key)
         return node["id"] if node else ""
 
     def get_cards_in_status(self, status: str, max_count: int = 10, start_at: int = 0) -> list[str]:
@@ -97,21 +140,46 @@ class LinearAdapter(BoardAdapter):
         node = self._query_issue(issue_key, "description")
         return (node.get("description") or "") if node else ""
 
-    def get_card_comments(self, issue_key: str) -> str:
-        node = self._query_issue(issue_key, "comments { nodes { body user { displayName } createdAt } }")
+    def get_card_comments(self, issue_key: str, for_prompt: bool = False) -> str:
+        node = self._query_issue(issue_key)
         if not node:
             return "No comments"
         comments = (node.get("comments") or {}).get("nodes", [])
         if not comments:
             return "No comments"
-        parts = []
+        parts: list[str] = []
         for c in comments:
+            body = c.get("body", "") or ""
+            if for_prompt and is_bot_comment(body):
+                continue
             parts.append("---")
             author = (c.get("user") or {}).get("displayName", "Unknown")
             parts.append(f"Author: {author}")
-            parts.append(f"Date: {c.get('createdAt', '')}")
-            parts.append(c.get("body", ""))
+            if not for_prompt:
+                parts.append(f"Date: {c.get('createdAt', '')}")
+            parts.append(body)
+        if not parts:
+            return "No comments"
         return "\n".join(parts)
+
+    def get_card_labels(self, issue_key: str) -> list[str]:
+        node = self._query_issue(issue_key, "labels { nodes { name } }")
+        if not node:
+            return []
+        nodes = (node.get("labels") or {}).get("nodes") or []
+        return [n["name"] for n in nodes if n.get("name")]
+
+    def get_card_priority(self, issue_key: str) -> str:
+        node = self._query_issue(issue_key, "priorityLabel")
+        if not node:
+            return ""
+        return str(node.get("priorityLabel") or "")
+
+    def get_card_created_at(self, issue_key: str) -> str:
+        node = self._query_issue(issue_key, "createdAt")
+        if not node:
+            return ""
+        return str(node.get("createdAt") or "")
 
     def get_card_summary(self, issue_key: str) -> str:
         node = self._query_issue(issue_key, "identifier title state { name } priorityLabel labels { nodes { name } }")
@@ -138,6 +206,8 @@ class LinearAdapter(BoardAdapter):
             "mutation($id: String!, $desc: String!) { issueUpdate(id: $id, input: { description: $desc }) { success } }",
             {"id": issue_id, "desc": markdown},
         )
+        # Description changed — drop cached node.
+        self._node_cache.pop(issue_key, None)
 
     def add_comment(self, issue_key: str, comment: str) -> None:
         issue_id = self._resolve_id(issue_key)
@@ -148,6 +218,8 @@ class LinearAdapter(BoardAdapter):
             "mutation($issueId: String!, $body: String!) { commentCreate(input: { issueId: $issueId, body: $body }) { success } }",
             {"issueId": issue_id, "body": comment},
         )
+        # Comments changed — drop cached node so next read re-fetches.
+        self._node_cache.pop(issue_key, None)
 
     def transition(self, issue_key: str, transition_id: str) -> None:
         issue_id = self._resolve_id(issue_key)
@@ -158,6 +230,8 @@ class LinearAdapter(BoardAdapter):
             "mutation($id: String!, $stateId: String!) { issueUpdate(id: $id, input: { stateId: $stateId }) { success } }",
             {"id": issue_id, "stateId": transition_id},
         )
+        # State changed — drop cached node.
+        self._node_cache.pop(issue_key, None)
 
     def discover(self) -> str:
         parts = ["=== Statuses (Workflow States) ==="]

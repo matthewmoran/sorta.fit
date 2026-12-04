@@ -167,3 +167,81 @@ class TestRateLimited:
         is_rate_limited(str(tmp_path))
         captured = capsys.readouterr()
         assert "remaining" in captured.err.lower()
+
+
+class TestLogContext:
+    def test_no_prefix_by_default(self, capsys):
+        from sortafit.utils import clear_log_context, log_info
+        clear_log_context()
+        log_info("hello")
+        captured = capsys.readouterr()
+        assert captured.out == "[INFO] hello\n"
+
+    def test_prefix_added_when_set(self, capsys):
+        from sortafit.utils import set_log_context, clear_log_context, log_info
+        set_log_context("SF-41")
+        try:
+            log_info("hello")
+            captured = capsys.readouterr()
+            assert captured.out == "[INFO] [SF-41] hello\n"
+        finally:
+            clear_log_context()
+
+    def test_prefix_applies_to_warn_error_step(self, capsys):
+        from sortafit.utils import set_log_context, clear_log_context, log_warn, log_error, log_step
+        set_log_context("SF-9")
+        try:
+            log_warn("a warn")
+            log_error("an error")
+            log_step("a step")
+            captured = capsys.readouterr()
+            assert "[WARN] [SF-9] a warn" in captured.err
+            assert "[ERROR] [SF-9] an error" in captured.err
+            assert "[STEP] [SF-9] a step" in captured.out
+        finally:
+            clear_log_context()
+
+    def test_prefix_is_per_thread(self, capsys):
+        import threading
+        from sortafit.utils import set_log_context, clear_log_context, _get_log_prefix
+
+        clear_log_context()
+        seen = {}
+
+        def worker(name: str) -> None:
+            set_log_context(name)
+            seen[name] = _get_log_prefix()
+
+        t1 = threading.Thread(target=worker, args=("A",))
+        t2 = threading.Thread(target=worker, args=("B",))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        assert seen == {"A": "A", "B": "B"}
+        # Main thread context untouched
+        assert _get_log_prefix() == ""
+
+    def test_clear_resets_prefix(self):
+        from sortafit.utils import set_log_context, clear_log_context, _get_log_prefix
+        set_log_context("X")
+        assert _get_log_prefix() == "X"
+        clear_log_context()
+        assert _get_log_prefix() == ""
+
+
+class TestSetRateLimitedIdempotent:
+    def test_does_not_overwrite_later_epoch(self, tmp_path):
+        from sortafit.utils import set_rate_limited
+        later = int(time.time()) + 7200
+        earlier = int(time.time()) + 600
+        set_rate_limited(str(tmp_path), later)
+        set_rate_limited(str(tmp_path), earlier)
+        rate_file = tmp_path / ".rate-limited"
+        assert int(rate_file.read_text().strip()) == later
+
+    def test_overwrites_when_new_is_later(self, tmp_path):
+        from sortafit.utils import set_rate_limited
+        earlier = int(time.time()) + 600
+        later = int(time.time()) + 7200
+        set_rate_limited(str(tmp_path), earlier)
+        set_rate_limited(str(tmp_path), later)
+        rate_file = tmp_path / ".rate-limited"
+        assert int(rate_file.read_text().strip()) == later

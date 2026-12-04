@@ -119,7 +119,9 @@ The architect runner appends its output below the existing refined description, 
 - Follow the repository pattern already in src/db/
 ```
 
+### Dependency Detection
 
+When [dependency detection](dependency-detection.md) is enabled (`DEPS_CHECK_ENABLED=true`), the architect runner checks each card for unresolved blockers before generating an implementation plan. Cards whose dependencies are still in-flight are skipped and retried on the next polling cycle. This prevents architecture plans from being built on assumptions about code that hasn't landed yet.
 
 ### Skipping Transition
 

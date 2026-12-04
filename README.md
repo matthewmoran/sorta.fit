@@ -10,43 +10,51 @@ It runs in the background on your computer -- as long as it's on, your board kee
 
 ## Why Sorta.Fit
 
-- **No API token costs** — Sorta.Fit uses the Claude Code CLI, not the API. You're running on your existing Claude subscription, not paying per-token.
+- **No API token costs** — Sorta.Fit uses the Claude Code CLI, not the API. You're running on your existing Claude subscription, not paying per-token. (Prefer API billing? [Bring your own key](docs/features/byok-api-key.md).)
 - **Works with free tools** — Jira is free for up to 10 users. GitHub free tier covers everything you need. There's nothing extra to buy.
 - **Runs on your machine** — No cloud infrastructure, no CI minutes, no hosted agents. It runs in the background on your computer using your local environment.
-- **Works with your board** — Sorta.Fit connects to the board you already use. Jira Cloud is supported today, with Linear and GitHub Issues planned.
+- **Works with your board** — Sorta.Fit connects to the board you already use: Jira Cloud, Linear, or GitHub Issues.
 
 ## How It Works
 
-Sorta.Fit runs from **inside your project repository** so it can read your code, run your tests, and commit to branches. Drop the `sorta-fit` folder into your repo and run the setup from there.
+Sorta.Fit can live anywhere on your machine. Point `TARGET_REPO` (or `TARGET_REPOS` for several repos) at the project it should work on; it reads your code, runs your tests, and commits to `claude/*` branches in isolated worktrees there.
 
-1. **Loop** (`core/loop.sh`) starts a polling loop that fires every `POLL_INTERVAL` seconds.
+1. **Loop** (`sortafit/loop.py`) starts a polling loop that runs every `POLL_INTERVAL_ACTIVE` seconds when there was work and every `POLL_INTERVAL_IDLE` seconds when there wasn't.
 2. Each cycle, it runs the enabled **runners** in order.
 3. Each runner queries your issue board for cards in its pickup lane using the **adapter** interface.
 4. For each card, the runner renders a **prompt template** with the card's details and passes it to Claude Code CLI.
 5. Claude's output is written back to the board (updated descriptions, comments, transitions) and/or to GitHub (branches, PRs, reviews).
 
-The adapter layer means Sorta.Fit is not tied to any one board. Implement the `board_*` functions for your platform and everything else works unchanged.
+The adapter layer means Sorta.Fit is not tied to any one board. Implement the `BoardAdapter` interface (`sortafit/adapters/base.py`) for your platform and everything else works unchanged — see [Board adapters](docs/adapters.md).
 
 ## Requirements
 
-- **Git** (with Git Bash on Windows -- included with [Git for Windows](https://git-scm.com/downloads))
-- **Node.js** ([nodejs.org](https://nodejs.org))
+- **Python 3.10+** ([python.org](https://python.org))
+- **Git** ([git-scm.com](https://git-scm.com/downloads); on Windows, Git for Windows)
 - **Claude Code CLI** ([claude.ai/code](https://claude.ai/code))
 - **GitHub CLI** ([cli.github.com](https://cli.github.com))
 
-On Windows, the runner and all scripts run inside Git Bash. Git for Windows includes this automatically.
+Install the Python dependencies once from the repo root:
+
+```bash
+pip install -e .
+```
+
+On Windows, the `.bat` launchers (`setup.bat`, `run.bat`, `dashboard.bat`) call Python directly.
 
 ### Claude Code Permissions
 
-Sorta.Fit runs Claude Code in isolated worktrees to implement cards. Claude Code requires a `.claude/settings.local.json` file to have permission to write files, run commands, and use git. Without it, Claude will read the spec but won't be able to create any code.
+Sorta.Fit runs Claude Code in isolated worktrees to implement cards. Claude Code runs **headless** (`claude -p`) with no interactive approver, so it needs the **target repo** to grant `Write`/`Edit` (and the bash commands it uses) via `.claude/settings.local.json`. Without those grants Claude reads the spec but can't create any code — so the `code` and `documenter` runners run a **write-permission precheck** and fail the card loudly with instructions rather than producing a silent zero-commit run. (Set `PERMISSION_PRECHECK=false` only if writes are granted by a source the precheck can't see, e.g. a managed policy.)
 
-Copy the example file to get started:
+Copy the example file into **each target repo** to get started:
 
 ```bash
 cp .claude/settings.local.json.example .claude/settings.local.json
 ```
 
-This file is gitignored (it's user-specific) so each developer needs their own copy.
+This file is gitignored (it's user-specific) so each developer needs their own copy. See [Runners → Write-permission precheck](docs/runners.md#write-permission-precheck) and [`SETUP_CMD`](docs/runners.md#dependency-setup) for how the runner installs the target's toolchain (e.g. when the JS project isn't at the repo root).
+
+Everything Claude loads comes from the **target repo**, not sorta.fit: its `CLAUDE.md`, `.claude/settings.local.json`, and `.claude/agents/`. If you configure `CLAUDE_AGENT`/`RUNNER_*_AGENT`, put the agent files in the target repo's `.claude/agents/` (or `~/.claude/agents/`) — see [Custom agents](docs/features/custom-agents.md). When a card fails, the reason is recorded in `.sorta/failures.log` (and `.sorta/events.jsonl`) so you can review it without opening the board — see [Reviewing failures](docs/runners.md#reviewing-failures).
 
 ## Quick Start
 
@@ -71,15 +79,15 @@ Once complete, it writes your `.env` and adapter config files.
 ### Manual Setup
 
 1. Copy `.env.example` to `.env` and fill in your values.
-2. Copy `adapters/jira.config.sh.example` to `adapters/jira.config.sh` and fill in your status and transition IDs (run `bash -c "source core/config.sh && source adapters/jira.sh && board_discover"` to find them).
-3. Start the runner:
+2. Copy `adapters/<board>.config.sh.example` (e.g. `adapters/jira.config.sh.example`) to `adapters/<board>.config.sh` and fill in your status and transition IDs. The setup wizard's board-discovery step finds these IDs for you.
+3. Check the configuration, then start the runner:
 
-**Windows:** Double-click `run.bat` or run `bash run.sh` from Git Bash
-
-**macOS / Linux:**
 ```bash
-bash run.sh
+python -m sortafit --validate
+python run.py
 ```
+
+**Windows:** you can also double-click `run.bat`. **macOS / Linux:** `bash run.sh` does the same.
 
 For a complete reference of every configuration variable, see the [Setup Guide](docs/setup-guide.md).
 
@@ -100,6 +108,25 @@ For a complete reference of every configuration variable, see the [Setup Guide](
 Each runner's pickup and result lanes are configurable -- the defaults above match the suggested human-gates workflow.
 
 Full documentation: [docs/runners.md](docs/runners.md)
+
+## Features
+
+Most features are opt-in via `.env` -- each page lists its settings.
+
+- **[Local dashboard](docs/features/local-dashboard.md)** — live runner status, event log, analytics, and raw logs at `http://127.0.0.1:3456/dashboard`.
+- **[Smart retry & failure classification](docs/features/failure-classification.md)** — classifies why a card failed and picks the retry strategy most likely to fix it.
+- **[Dry-run mode](docs/features/dry-run-mode.md)** — run the full pipeline with every push, PR, and board write suppressed and recorded to a report.
+- **[Prompt versioning & rollback](docs/features/prompt-versioning.md)** — automatic prompt snapshots plus `sortafit prompt-history` / `prompt-rollback`.
+- **[Diff-size limits & protected paths](docs/features/diff-size-limits.md)** — reject oversized PRs and changes to files a human should own.
+- **[Dependency detection](docs/features/dependency-detection.md)** — skip cards whose blockers are still open, with optional stacked-branch chaining.
+- **[Parallel card processing](docs/features/parallel-card-processing.md)** — work several cards at once in isolated worktrees, with [conflict detection](docs/features/implicit-conflict-detection.md) serializing cards that touch the same files.
+- **[Priority queue](docs/features/parallel-queue.md)** — order each batch by priority labels, board priority, age, and bounce count.
+- **[Multi-repo routing](docs/features/multi-repo-routing.md)** — drive several repositories from one board using `repo:<name>` labels.
+- **[BYOK](docs/features/byok-api-key.md) with [usage & budget tracking](docs/features/byok-usage-tracking.md)** — use your own Anthropic API key and track per-card cost against a monthly budget.
+- **[Slack](docs/features/slack-notifications.md) & [Teams](docs/features/teams-notifications.md) notifications** — post card pickups, PRs, reviews, bounces, and errors to chat.
+- **[Approval gates](docs/features/approval-gates.md)** — pause before opening a PR or merging until a human approves.
+- **[Self-hosted team server](docs/features/team-dashboard.md)** — aggregate events from multiple machines into one shared team dashboard.
+- **[Team analytics](docs/features/team-analytics.md)** — sprint-level KPIs (throughput, cycle time, bounce rate, cost per sprint) in the dashboard.
 
 ## Workflow Options
 
@@ -124,8 +151,8 @@ Everything automated end-to-end. The merge runner closes the loop by merging app
 | Board | Status |
 |-------|--------|
 | Jira Cloud | Ready |
-| Linear | Planned |
-| GitHub Issues | Planned |
+| Linear | Ready |
+| GitHub Issues | Ready |
 
 Adapter documentation and how to write your own: [docs/adapters.md](docs/adapters.md)
 

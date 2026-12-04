@@ -54,6 +54,7 @@ For each card in the source lane, the runner:
 
 ### Dependency Chain Retargeting
 
+When `DEPS_CHAIN_ENABLED=true`, child cards may have PRs that target a dependency's branch instead of `GIT_BASE_BRANCH` (see [Dependency Detection & Branch Chaining](dependency-detection.md#retargeting-after-merge)). After merging a PR, the merge runner automatically finds and retargets any child PRs that were based on the merged branch:
 
 1. Retrieves the merged PR's head branch name
 2. Searches for open PRs targeting that branch
@@ -62,6 +63,10 @@ For each card in the source lane, the runner:
 5. Logs a `dep_chain_retargeted` event
 
 Retarget failures are non-fatal — they are logged as warnings but do not prevent the parent card from completing.
+
+### Pre-Merge Approval Gate
+
+When `APPROVAL_GATES` includes `merge:pre-merge`, the runner pauses immediately before invoking `gh pr merge` and waits for an explicit human sign-off. The card stays in the source lane until somebody approves or rejects via card comment, chat reply, or the `sortafit approve` / `sortafit reject` CLI. See [Approval Gates](approval-gates.md) for the full flow and recording transports.
 
 ### Promotion PRs
 

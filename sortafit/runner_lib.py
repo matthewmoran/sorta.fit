@@ -1,15 +1,475 @@
 """Sorta.Fit shared runner library — port of core/runner-lib.sh"""
+import json
 import os
 import re
 import shutil
 import subprocess
 import time
+from datetime import datetime, timezone
+from fnmatch import fnmatch
 from pathlib import Path
 
-from sortafit.claude import run_claude
+from sortafit.claude import get_last_usage, run_claude
 from sortafit.config import Config
 from sortafit.events import log_event
+from sortafit.pricing import estimate_cost, format_cost, is_byok_active
 from sortafit.utils import find_gh, log_error, log_info, log_warn
+
+
+class WorktreeSetupError(Exception):
+    """A worktree setup step failed in a way that should fail the card.
+
+    Carries an operator-facing, actionable message (``str(exc)``) that runners
+    post as a card comment instead of a misleading generic error.
+    """
+
+
+class SetupCommandError(WorktreeSetupError):
+    """The dependency setup command (``SETUP_CMD`` or the default npm install)
+    exited non-zero. Distinct from a worktree-creation failure so the runner
+    can explain that the toolchain, not git, is the problem.
+    """
+
+
+# Comment marker appended to every deterministic-failure card comment. The
+# runners look for it (with no newer human ``---`` reply) to avoid re-running a
+# card whose failure will repeat identically on the next cycle.
+DETERMINISTIC_BLOCK_MARKER = (
+    "blocked — deterministic failure, awaiting human input"
+)
+
+
+def _user_settings_path() -> Path:
+    """Path to the user-level Claude settings file.
+
+    Factored out so tests can point the write-permission precheck away from the
+    developer's real ``~/.claude`` without monkeypatching ``Path.home``.
+    """
+    return Path.home() / ".claude" / "settings.json"
+
+
+def _read_allow_list(path: Path) -> list[str]:
+    """Return the ``permissions.allow`` entries from a Claude settings file.
+
+    Returns an empty list if the file is missing, unreadable, not JSON, or
+    lacks a ``permissions.allow`` array.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    perms = data.get("permissions")
+    if not isinstance(perms, dict):
+        return []
+    allow = perms.get("allow")
+    if not isinstance(allow, list):
+        return []
+    return [entry for entry in allow if isinstance(entry, str)]
+
+
+def _grants_from_allow(allow: list[str]) -> tuple[bool, bool]:
+    """Return ``(grants_write, grants_edit)`` for one allow-list.
+
+    An entry grants a tool when its tool name (the token before any ``(``)
+    matches. ``Write(*)``, a bare ``Write``, and ``MultiEdit(...)`` all count.
+    """
+    grants_write = False
+    grants_edit = False
+    for entry in allow:
+        tool = entry.split("(", 1)[0].strip()
+        if tool == "Write":
+            grants_write = True
+        elif tool in ("Edit", "MultiEdit"):
+            grants_edit = True
+    return grants_write, grants_edit
+
+
+def missing_write_permissions(repo_root: str, config: Config) -> list[str]:
+    """Return which write tools (``Write``/``Edit``) no settings source grants.
+
+    Checks the settings sources a headless ``claude -p`` run in the worktree
+    would merge: the target repo's ``.claude/settings.local.json`` and
+    ``.claude/settings.json`` (the local file is copied into the worktree by
+    ``setup_worktree``) plus the user-level ``~/.claude/settings.json``. A tool
+    granted by *any* source is considered granted.
+
+    Returns ``[]`` when the precheck is disabled
+    (``config.permission_precheck`` is False) or when both tools are granted.
+    """
+    if not getattr(config, "permission_precheck", True):
+        return []
+
+    candidates = [
+        Path(repo_root) / ".claude" / "settings.local.json",
+        Path(repo_root) / ".claude" / "settings.json",
+        _user_settings_path(),
+    ]
+    grants_write = False
+    grants_edit = False
+    for path in candidates:
+        w, e = _grants_from_allow(_read_allow_list(path))
+        grants_write = grants_write or w
+        grants_edit = grants_edit or e
+
+    missing = []
+    if not grants_write:
+        missing.append("Write")
+    if not grants_edit:
+        missing.append("Edit")
+    return missing
+
+
+def write_permission_error_message(repo_root: str, missing: list[str]) -> str:
+    """Build the actionable card comment for a missing-write-permission block."""
+    tools = "/".join(missing)
+    return (
+        f"Sorta.Fit: Claude Code has no {tools} permission for {repo_root} in "
+        f"headless mode, so it cannot create or modify files and the card would "
+        f"produce zero commits. Under `claude -p` there is no interactive "
+        f"approver — tools absent from the settings allow-list are "
+        f"auto-denied.\n\n"
+        f"Fix: add Write/Edit to {repo_root}/.claude/settings.local.json, e.g.\n"
+        f'  {{ "permissions": {{ "allow": ["Write(*)", "Edit(*)", "Bash(git *)", "Bash(npm *)"] }} }}\n'
+        f"then move the card back to retry. Or set PERMISSION_PRECHECK=false in "
+        f".env to bypass this check.\n\n"
+        f"({DETERMINISTIC_BLOCK_MARKER})"
+    )
+
+
+def is_deterministically_blocked(comments: str | None) -> bool:
+    """True when the last deterministic-block marker has no newer human reply.
+
+    The runners post ``DETERMINISTIC_BLOCK_MARKER`` when a card fails for a
+    reason that will repeat identically (missing write permission, setup
+    command failure, or the model stalling with no progress). On the next cycle
+    they call this to avoid burning tokens re-running the same failure. A
+    card-commentary line (starting ``---`` — the human-reply convention from
+    CLAUDE.md) appearing after the marker un-blocks the card.
+    """
+    if not comments or not isinstance(comments, str):
+        return False
+    marker_pos = comments.rfind(DETERMINISTIC_BLOCK_MARKER)
+    if marker_pos == -1:
+        return False
+    # Text after the marker line; a human ``---`` reply here means proceed.
+    tail = comments[marker_pos:].splitlines()[1:]
+    for line in tail:
+        if line.lstrip().startswith("---"):
+            return False
+    return True
+
+
+def _ensure_worktrees_ignored(repo_root: str, worktree_dir: str) -> None:
+    """Add the worktree base to the target repo's ``.git/info/exclude``.
+
+    With worktrees relocated under the target repo (so Claude runs from the
+    target, not sorta.fit), the ``.worktrees/`` directory sits inside the main
+    working tree and would otherwise show up as untracked content — polluting
+    ``git status`` and risking an accidental ``git add``. Excluding it locally
+    (never touching the committed ``.gitignore``) keeps the target clean.
+
+    Best-effort: any failure is swallowed. No-op when the worktree base is not
+    inside ``repo_root`` (e.g. the legacy sorta_root location or a test path).
+    """
+    try:
+        rel = os.path.relpath(worktree_dir, repo_root)
+    except (ValueError, TypeError):
+        return
+    if rel.startswith("..") or os.path.isabs(rel):
+        return
+    top = rel.replace("\\", "/").split("/", 1)[0]
+    if not top or top == ".":
+        return
+    entry = f"/{top}/"
+    exclude_path = Path(repo_root) / ".git" / "info" / "exclude"
+    try:
+        existing = (
+            exclude_path.read_text(encoding="utf-8")
+            if exclude_path.exists() else ""
+        )
+        lines = {ln.strip() for ln in existing.splitlines()}
+        if entry in lines or top in lines or f"{top}/" in lines:
+            return
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        with open(exclude_path, "a", encoding="utf-8") as f:
+            f.write(f"{prefix}# Added by Sorta.Fit — card worktrees\n{entry}\n")
+    except Exception:
+        return
+
+
+def _run_setup_command(card_worktree: str, config: Config) -> None:
+    """Install dependencies in a freshly-created worktree.
+
+    Behaviour:
+      * ``SETUP_CMD`` set   -> run it (shell) in the worktree; a non-zero exit
+        raises ``SetupCommandError``.
+      * ``SETUP_CMD`` unset, no root ``package.json`` -> skip cleanly (info
+        log). Pure-Python / non-npm targets are not treated as failures.
+      * ``SETUP_CMD`` unset, root ``package.json`` present -> ``npm ci`` then a
+        ``npm install`` fallback; if both fail, raise ``SetupCommandError``
+        (the total failure is no longer swallowed with ``|| true``).
+
+    ``shell=True`` is required on Windows where ``npm`` resolves to ``npm.cmd``.
+    """
+    setup_cmd = (getattr(config, "setup_cmd", "") or "").strip()
+
+    if setup_cmd:
+        log_info(f"Running setup command: {setup_cmd}")
+        try:
+            result = subprocess.run(
+                setup_cmd, cwd=card_worktree, shell=True,
+                capture_output=True, text=True, encoding="utf-8",
+            )
+        except Exception as exc:
+            raise SetupCommandError(
+                f"Setup command could not be run ({setup_cmd!r}): {exc}"
+            ) from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise SetupCommandError(
+                f"Setup command failed (exit {result.returncode}): {setup_cmd}\n"
+                f"{detail[:800]}"
+            )
+        return
+
+    if not os.path.isfile(os.path.join(card_worktree, "package.json")):
+        log_info(
+            "No root package.json and no SETUP_CMD set — skipping dependency "
+            "install."
+        )
+        return
+
+    log_info("Installing dependencies (npm ci)...")
+    result = subprocess.run(
+        "npm ci --silent", cwd=card_worktree, shell=True,
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    if result.returncode == 0:
+        return
+
+    log_info("npm ci failed, trying npm install...")
+    result = subprocess.run(
+        "npm install --silent", cwd=card_worktree, shell=True,
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise SetupCommandError(
+            "Dependency install failed: both `npm ci` and `npm install` "
+            f"returned non-zero in {card_worktree}. Set SETUP_CMD in .env to "
+            "control how this target installs dependencies (e.g. when the JS "
+            "project is not at the repo root), or fix package.json.\n"
+            f"{detail[:800]}"
+        )
+
+
+def dry_run_log(
+    config: Config,
+    runner_name: str,
+    card_key: str,
+    action: str,
+    **details: str,
+) -> None:
+    """Log a suppressed action to the dry-run report file.
+
+    Standalone function for use by runners and other shared code.
+    """
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "runner": runner_name,
+        "card_key": card_key,
+        "action": action,
+        "details": {k: str(v) for k, v in details.items()},
+    }
+    try:
+        report_dir = Path(config.sorta_root) / ".sorta"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        with open(report_dir / "dry-run-report.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except Exception:
+        pass
+
+
+def resolve_chain_base(
+    issue_key: str,
+    adapter,
+    config: Config,
+    repo_root: str,
+    repo_label: str = "",
+) -> str | None:
+    """Resolve and fetch a dependency branch for chaining.
+
+    When dependency chaining is enabled and all of a card's blocking
+    dependencies have open PRs, resolves the dependency branch, fetches it
+    from remote, and posts a comment on the card.
+
+    ``repo_root`` and ``repo_label`` scope the lookup to the per-card
+    resolved repo so dependency PRs from another repo's branches are
+    never picked up. ``repo_label`` is empty for legacy single-repo
+    deployments; multi-repo callers pass the registry key so the dep
+    resolver searches for ``claude/{repo_label}/{dep_key}-`` branches
+    instead of the legacy ``claude/{dep_key}-`` pattern.
+
+    Returns the dependency branch name on success, None if no chaining
+    should occur. Callers derive base_ref, effective_base, and pr_base
+    from the returned branch name.
+    """
+    from sortafit.deps import resolve_dependency_branch
+
+    dep_branch = resolve_dependency_branch(
+        issue_key, adapter, config,
+        repo_root=repo_root, repo_label=repo_label,
+    )
+    if not dep_branch:
+        return None
+
+    result = subprocess.run(
+        ["git", "-C", repo_root, "fetch", "origin", dep_branch],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        log_warn(
+            f"Could not fetch dependency branch {dep_branch}. "
+            f"Falling back to {config.git_base_branch}."
+        )
+        return None
+
+    try:
+        existing_comments = adapter.get_card_comments(issue_key)
+    except Exception:
+        existing_comments = ""
+    if "dependency chain active" not in existing_comments:
+        if config.dry_run:
+            log_info(f"[DRY-RUN] Would post chain comment on {issue_key}")
+            dry_run_log(config, "runner_lib", issue_key, "add_comment",
+                        comment=f"dependency chain active for {dep_branch}")
+        else:
+            try:
+                adapter.add_comment(
+                    issue_key,
+                    f"Sorta.Fit: branched off {dep_branch} \u2014 dependency chain active",
+                )
+            except Exception:
+                pass
+
+    return dep_branch
+
+
+_REPO_LABEL_PREFIX = "repo:"
+
+
+def resolve_repo_label_and_path(
+    issue_key: str,
+    adapter,
+    config: Config,
+) -> tuple[str, str]:
+    """Resolve which target repo a card belongs to, returning ``(label, path)``.
+
+    ``label`` is the registry key (e.g. ``"frontend"``) the card resolved
+    to and is used to disambiguate worktree directories and branch names
+    in multi-repo mode. ``path`` is the absolute repo path. When the
+    registry is empty (single-repo mode: no ``TARGET_REPOS`` configured)
+    the label is ``""`` and the
+    path is ``config.target_repo`` so callers can keep the legacy
+    single-repo branch/path conventions.
+
+    See ``resolve_repo_for_card`` for the full fallback chain; this
+    helper applies the same rules and exposes the resolved label so
+    callers can build paths like
+    ``{sorta_root}/.worktrees/{label}/{ISSUE_KEY}`` and branches like
+    ``claude/{label}/{ISSUE_KEY}-{slug}``.
+    """
+    registry = getattr(config, "target_repos", {}) or {}
+    if not registry:
+        return "", config.target_repo
+
+    default_key = (getattr(config, "default_repo", "") or "").strip()
+
+    try:
+        labels = adapter.get_card_labels(issue_key) or []
+    except Exception as exc:
+        log_warn(
+            f"Failed to fetch labels for {issue_key} ({exc}); "
+            f"falling back to default repo."
+        )
+        labels = []
+
+    repo_keys: list[str] = []
+    for label in labels:
+        if not isinstance(label, str):
+            continue
+        lowered = label.lower()
+        if lowered.startswith(_REPO_LABEL_PREFIX):
+            key = label[len(_REPO_LABEL_PREFIX):].strip()
+            if key:
+                repo_keys.append(key)
+
+    if len(repo_keys) > 1:
+        log_warn(
+            f"{issue_key} has multiple repo: labels ({', '.join(repo_keys)}); "
+            f"using the first match."
+        )
+
+    # Map lower-cased keys back to the canonical (case-preserved) label so
+    # downstream branch / path segments match what the operator typed in
+    # ``TARGET_REPOS``.
+    registry_lookup = {key.lower(): (key, path) for key, path in registry.items()}
+
+    if repo_keys:
+        first_key = repo_keys[0]
+        match = registry_lookup.get(first_key.lower())
+        if match:
+            return match
+        log_warn(
+            f"{issue_key} references unknown repo key '{first_key}'; "
+            f"falling back to default repo."
+        )
+
+    if default_key:
+        match = registry_lookup.get(default_key.lower())
+        if match:
+            return match
+        log_warn(
+            f"default_repo '{default_key}' is not present in target_repos "
+            f"registry; falling back to config.target_repo."
+        )
+
+    return "", config.target_repo
+
+
+def resolve_repo_for_card(
+    issue_key: str,
+    adapter,
+    config: Config,
+) -> str:
+    """Resolve which target repo a card belongs to.
+
+    Honours the multi-repo registry introduced by TEAM-1
+    (``config.target_repos``) by reading the card's labels through the
+    adapter and matching any ``repo:<key>`` label against the registry.
+
+    Falls back to ``config.target_repo`` (single-repo mode) when:
+      * the registry is empty (no ``TARGET_REPOS`` configured);
+      * the card has no ``repo:`` label and ``default_repo`` is unset or
+        not present in the registry;
+      * the ``repo:`` label points at an unknown registry key (logs a
+        warning);
+      * the adapter raises while fetching labels (logs a warning so the
+        outage is visible).
+
+    Multiple ``repo:`` labels resolve to the first match in label order
+    and emit a warning. Matching is case-insensitive on both the
+    ``repo:`` prefix and the key, so ``repo:Frontend`` and
+    ``repo:frontend`` both route to the ``frontend`` registry entry.
+
+    Use ``resolve_repo_label_and_path`` when the caller also needs the
+    matched registry label (e.g. to segment worktree paths or branch
+    names per repo).
+    """
+    return resolve_repo_label_and_path(issue_key, adapter, config)[1]
 
 
 def runner_transition(
@@ -29,6 +489,16 @@ def runner_transition(
     transition_var = f"TRANSITION_TO_{safe_status}"
     transition_id = config.adapter_transitions.get(transition_var, "")
 
+    if config.dry_run:
+        log_info(f"[DRY-RUN] Would transition {issue_key} to {target_status} ({verb})")
+        dry_run_log(config, "runner_lib", issue_key, "transition",
+                    target_status=target_status, verb=verb,
+                    transition_id=transition_id)
+        log_event("card_transitioned", config, card_key=issue_key,
+                  target_status=target_status,
+                  transition_configured="true" if transition_id else "false")
+        return
+
     if transition_id:
         adapter.transition(issue_key, transition_id)
         log_info(f"Done: {issue_key} {verb} and moved to {target_status}")
@@ -44,6 +514,7 @@ def setup_worktree(
     repo_root: str,
     worktree_dir: str,
     config: Config,
+    base_ref: str | None = None,
 ) -> str | None:
     """Set up a git worktree for a card. Port of setup_worktree().
 
@@ -75,7 +546,7 @@ def setup_worktree(
         ["git", "-C", repo_root, "rev-parse", "--verify", branch_name],
         capture_output=True, text=True, encoding="utf-8"
     )
-    effective_base = f"origin/{config.git_base_branch}"
+    effective_base = base_ref or f"origin/{config.git_base_branch}"
 
     branch_existed = result.returncode == 0
     if branch_existed:
@@ -90,7 +561,10 @@ def setup_worktree(
             log_error(f"Could not create branch: {result.stderr}")
             return None
 
-    # Create worktree
+    # Create worktree. When the worktree base lives inside the target repo
+    # (worktrees relocated so Claude runs from the target, not sorta.fit),
+    # exclude it locally so it never pollutes the target's git status.
+    _ensure_worktrees_ignored(repo_root, worktree_dir)
     os.makedirs(worktree_dir, exist_ok=True)
     subprocess.run(["git", "-C", repo_root, "worktree", "prune"], capture_output=True)
     result = subprocess.run(
@@ -134,26 +608,90 @@ def setup_worktree(
         os.makedirs(settings_dst_dir, exist_ok=True)
         shutil.copy2(settings_src, os.path.join(settings_dst_dir, "settings.local.json"))
     else:
-        log_warn("Missing .claude/settings.local.json — Claude Code won't have permissions.")
-
-    # Install dependencies (non-fatal — worktree is already created)
-    # shell=True needed on Windows where npm is npm.cmd
-    log_info("Installing dependencies...")
-    try:
-        result = subprocess.run(
-            "npm ci --silent", cwd=card_worktree, shell=True,
-            capture_output=True, text=True, encoding="utf-8"
+        log_warn(
+            f"Missing .claude/settings.local.json in {repo_root} — "
+            f"Claude Code will rely on other settings sources for permissions "
+            f"(see the write-permission precheck)."
         )
-        if result.returncode != 0:
-            log_info("npm ci failed, trying npm install...")
-            subprocess.run(
-                "npm install --silent", cwd=card_worktree, shell=True,
-                capture_output=True, text=True, encoding="utf-8"
-            )
-    except Exception as e:
-        log_warn(f"Dependency install failed: {e}")
+
+    # Copy Claude agents (role definitions like the coder/reviewer agents).
+    # Like settings.local.json these are often gitignored / machine-local, so a
+    # fresh worktree checkout of the feature branch would not include them —
+    # copy the target repo's ``.claude/agents/`` so a configured ``--agent``
+    # resolves in the headless run. The target's own agents win; sorta.fit never
+    # imposes its own agents on another repo.
+    agents_src = os.path.join(repo_root, ".claude", "agents")
+    if os.path.isdir(agents_src):
+        agents_dst = os.path.join(card_worktree, ".claude", "agents")
+        try:
+            os.makedirs(os.path.dirname(agents_dst), exist_ok=True)
+            shutil.copytree(agents_src, agents_dst, dirs_exist_ok=True)
+        except Exception as exc:
+            log_warn(f"Could not copy .claude/agents into worktree: {exc}")
+
+    # Install dependencies. A hard failure removes the worktree we just
+    # created and raises SetupCommandError so the runner fails the card with an
+    # actionable message instead of proceeding with an empty toolchain (which
+    # previously surfaced only as a misleading "No commits on branch").
+    try:
+        _run_setup_command(card_worktree, config)
+    except SetupCommandError:
+        subprocess.run(
+            ["git", "-C", repo_root, "worktree", "remove", card_worktree, "--force"],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        raise
 
     return card_worktree
+
+
+def emit_claude_usage(
+    config: Config | None,
+    runner_name: str,
+    card_key: str = "",
+) -> None:
+    """Emit a ``claude_usage`` event after a successful Claude run.
+
+    No-ops when BYOK is not active, when ``config`` is None, when usage
+    tracking has been gated off (``byok_usage_tracking_enabled`` is
+    False), or when the most recent run produced no parseable usage data.
+    Token counts and the model name come from
+    :func:`sortafit.claude.get_last_usage`; cost comes from
+    :func:`sortafit.pricing.estimate_cost`.
+
+    Subscription mode (no ``ANTHROPIC_API_KEY``) is skipped intentionally
+    because the per-token rates do not apply to a flat-rate subscription.
+    """
+    if config is None:
+        return
+    if not getattr(config, "byok_usage_tracking_enabled", False):
+        return
+    if not is_byok_active(config):
+        return
+
+    usage = get_last_usage()
+    if not usage:
+        return
+
+    cost = estimate_cost(usage.get("model", ""), usage)
+    kwargs = {
+        "model": usage.get("model", "unknown"),
+        "input_tokens": str(usage.get("input_tokens", 0)),
+        "output_tokens": str(usage.get("output_tokens", 0)),
+        "cache_creation_tokens": str(usage.get("cache_creation_tokens", 0)),
+        "cache_read_tokens": str(usage.get("cache_read_tokens", 0)),
+        "cost_usd": format_cost(cost),
+    }
+    if card_key:
+        kwargs["card_key"] = card_key
+
+    log_event(
+        "claude_usage",
+        config,
+        runner_name=runner_name,
+        cycle_id=getattr(config, "current_cycle_id", "") or "",
+        **kwargs,
+    )
 
 
 def run_claude_safe(
@@ -163,8 +701,14 @@ def run_claude_safe(
     agent: str = "",
     config: Config | None = None,
     runner_name: str = "",
+    api_key: str = "",
+    card_key: str = "",
 ) -> int:
     """Run Claude with cleanup on failure. Port of run_claude_safe().
+
+    When BYOK is configured on ``config.anthropic_api_key``, the key is
+    forwarded to ``run_claude()``.  An explicit
+    ``api_key`` argument takes precedence for callers that need to override.
 
     Returns 0=success, 1=error, 2=rate-limited.
     """
@@ -172,18 +716,284 @@ def run_claude_safe(
     if config:
         log_event("claude_started", config, runner_name=runner_name)
 
-    rc = run_claude(prompt_file, result_file, work_dir, agent)
+    effective_key = api_key or (config.anthropic_api_key if config else "")
+    rc = run_claude(prompt_file, result_file, work_dir, agent, api_key=effective_key)
 
     if config:
         duration = int(time.time()) - start_time
         log_event("claude_completed", config, runner_name=runner_name,
                   duration_s=str(duration), exit_code=str(rc))
+        if rc == 0:
+            emit_claude_usage(config, runner_name, card_key=card_key)
 
     if rc != 0:
         prompt_file.unlink(missing_ok=True)
         result_file.unlink(missing_ok=True)
 
     return rc
+
+
+def check_diff_size(
+    repo_root: str,
+    base_ref: str,
+    branch_name: str,
+    max_files: int,
+    max_lines: int,
+) -> tuple[int, int]:
+    """Measure diff size between base_ref and branch_name.
+
+    Returns (files_changed, lines_changed). When both limits are 0 the
+    check is skipped entirely and (0, 0) is returned without running git.
+    Binary files (shown as ``-\\t-\\tfilename`` in --numstat output) count
+    as 1 file but 0 lines. Returns (-1, -1) if the git command fails.
+    """
+    if max_files == 0 and max_lines == 0:
+        return (0, 0)
+
+    result = subprocess.run(
+        ["git", "-C", repo_root, "diff", "--numstat", f"{base_ref}..{branch_name}"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+
+    if result.returncode != 0:
+        log_warn(f"git diff --numstat failed (rc={result.returncode}): {result.stderr.strip()}")
+        return (-1, -1)
+
+    files_changed = 0
+    lines_changed = 0
+    for line in result.stdout.strip().splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        files_changed += 1
+        if parts[0] != "-":
+            lines_changed += int(parts[0]) + int(parts[1])
+
+    return (files_changed, lines_changed)
+
+
+def enforce_diff_limits(
+    repo_root: str,
+    base_ref: str,
+    branch_name: str,
+    config: Config,
+    adapter,
+    issue_key: str,
+    runner_name: str,
+) -> bool:
+    """Check diff size and reject if limits are exceeded.
+
+    Returns True if limits were exceeded (caller should fail the card).
+    Returns False if within limits, limits are disabled, or the git
+    command failed (fail-open with a warning).
+    """
+    files_changed, lines_changed = check_diff_size(
+        repo_root, base_ref, branch_name,
+        config.max_diff_files, config.max_diff_lines,
+    )
+
+    if files_changed < 0 or lines_changed < 0:
+        log_warn(f"Diff size check failed for {issue_key}. Skipping size enforcement.")
+        return False
+
+    files_exceeded = config.max_diff_files > 0 and files_changed > config.max_diff_files
+    lines_exceeded = config.max_diff_lines > 0 and lines_changed > config.max_diff_lines
+
+    if not (files_exceeded or lines_exceeded):
+        return False
+
+    parts = []
+    if files_exceeded:
+        parts.append(f"{files_changed} files changed (limit: {config.max_diff_files})")
+    if lines_exceeded:
+        parts.append(f"{lines_changed} lines changed (limit: {config.max_diff_lines})")
+
+    adapter.add_comment(
+        issue_key,
+        f"Sorta.Fit: PR too large \u2014 {', '.join(parts)}. "
+        f"Break this card into smaller pieces.",
+    )
+    log_event(
+        "diff_size_exceeded", config,
+        runner_name=runner_name,
+        card_key=issue_key,
+        files_changed=str(files_changed),
+        lines_changed=str(lines_changed),
+        max_files=str(config.max_diff_files),
+        max_lines=str(config.max_diff_lines),
+    )
+    return True
+
+
+def predict_modified_files(
+    description: str | None,
+    comments: str | None,
+) -> set[str] | None:
+    """Best-effort prediction of which files a card is likely to touch.
+
+    Parses the architect plan's ``## Relevant Files`` section (rendered as
+    bullets like ``- path/to/file.py -- ...``) and the refined spec's
+    "Relevant files" Technical Context bullets (often nested with backticks).
+
+    Returns a set of POSIX-normalized paths, or ``None`` when no
+    recognizable block was found. Callers treat ``None`` as "unknown" and
+    serialize the card conservatively against all in-flight work.
+    """
+    sources: list[str] = []
+    if description:
+        sources.append(description)
+    if comments:
+        sources.append(comments)
+
+    if not sources:
+        return None
+
+    paths: set[str] = set()
+    found_block = False
+
+    # Match a "Relevant Files" section heading. Three forms are accepted:
+    #   * markdown headings (``## Relevant Files``)
+    #   * plain text on its own line (``Relevant files:``)
+    #   * a bullet at any indent (``- Relevant files:``) -- the refined-spec
+    #     Technical Context list renders this way, with sub-bullets nested
+    #     underneath at deeper indentation.
+    # We keep the bullet+heading parse separate from the path-bullet parse so
+    # ``- Relevant files:`` isn't accidentally mined for a path called
+    # "Relevant".
+    heading_re = re.compile(
+        r"^\s*(?:[-*]\s+)?(?:#{1,6}\s*)?relevant\s+files\b[:\s]*$",
+        re.IGNORECASE,
+    )
+    bullet_re = re.compile(
+        r"""^\s*[-*]\s+              # leading bullet
+            `?([^\s`]+?)`?           # path (optionally backtick-wrapped)
+            (?:\s+(?:—|–|--|-|:)\s+|\s*$|:\s+)  # em/en-dash/double-dash/colon separator OR end of line
+        """,
+        re.VERBOSE,
+    )
+
+    for source in sources:
+        in_block = False
+        for raw_line in source.splitlines():
+            line = raw_line.rstrip()
+            if heading_re.match(line):
+                in_block = True
+                found_block = True
+                continue
+            if not in_block:
+                continue
+
+            if not line.strip():
+                # Blank lines do NOT terminate the block -- the spec
+                # often has blank lines between bullets (architect plan).
+                continue
+
+            # A markdown heading ends the block.
+            if line.lstrip().startswith("#"):
+                in_block = False
+                continue
+
+            match = bullet_re.match(line)
+            if match:
+                path = match.group(1).strip().strip("`")
+                if path:
+                    # Normalize backslashes to forward slashes.
+                    path = path.replace("\\", "/")
+                    paths.add(path)
+                continue
+
+            # Non-bullet, non-blank, non-heading line: terminate the block.
+            # Empirically, architect plans put trailing prose right after the
+            # bullets, so we stop accumulating here to avoid grabbing prose.
+            in_block = False
+
+    if not found_block:
+        return None
+    return paths or set()
+
+
+def check_protected_paths(
+    repo_root: str,
+    base_ref: str,
+    branch_name: str,
+    protected_globs: list[str],
+) -> list[str]:
+    """Return the list of changed files that match any protected glob.
+
+    ``protected_globs`` entries can be plain filenames (``".env"``),
+    basename patterns (``"*.pem"``), or path-prefixed globs
+    (``"terraform/production/**"``). Matching uses fnmatch on both the
+    full relative path and the basename, so entries like ``".env"``
+    match an ``.env`` file anywhere in the tree.
+
+    Returns an empty list when no files are protected, when the glob
+    list is empty, or when the git command fails (fail-open).
+    """
+    if not protected_globs:
+        return []
+
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo_root, "diff", "--name-only", f"{base_ref}..{branch_name}"],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+    except Exception:
+        return []
+
+    if result.returncode != 0:
+        return []
+
+    changed = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    violations: list[str] = []
+    for path in changed:
+        basename = path.rsplit("/", 1)[-1]
+        for glob in protected_globs:
+            if fnmatch(path, glob) or fnmatch(basename, glob):
+                violations.append(path)
+                break
+
+    return violations
+
+
+def enforce_protected_paths(
+    repo_root: str,
+    base_ref: str,
+    branch_name: str,
+    config: Config,
+    adapter,
+    issue_key: str,
+    runner_name: str,
+) -> bool:
+    """Fail the card if any protected paths were modified.
+
+    Returns True when the diff touched a protected path (caller should
+    fail the card). Returns False when the diff is clean, when protected
+    paths are disabled (empty list), or when the git command fails.
+    """
+    violations = check_protected_paths(
+        repo_root, base_ref, branch_name, config.git_protected_paths,
+    )
+    if not violations:
+        return False
+
+    file_list = ", ".join(violations[:10])
+    if len(violations) > 10:
+        file_list += f", and {len(violations) - 10} more"
+
+    adapter.add_comment(
+        issue_key,
+        f"Sorta.Fit: PR blocked \u2014 changes to protected paths are not "
+        f"allowed: {file_list}. A human must make these changes.",
+    )
+    log_event(
+        "protected_paths_violated", config,
+        runner_name=runner_name,
+        card_key=issue_key,
+        violations=str(len(violations)),
+        files=file_list,
+    )
+    log_warn(f"Protected path violation for {issue_key}: {file_list}")
+    return True
 
 
 def check_pr_review_state(pr_url: str, expected: str) -> bool:

@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sorta.Fit - Team Dashboard</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg: #0d1117;
+  --card: #161b22;
+  --border: #30363d;
+  --text: #e6edf3;
+  --text-muted: #8b949e;
+  --accent: #58a6ff;
+  --accent-hover: #79b8ff;
+  --success: #3fb950;
+  --error: #f85149;
+  --warning: #d29922;
+  --hover-bg: #1c2129;
+  --input-bg: #0d1117;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+  min-height: 100vh;
+  padding: 24px 16px;
+}
+
+.container { max-width: 1200px; margin: 0 auto; }
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+h1 { font-size: 1.5rem; font-weight: 600; }
+.subtitle { color: var(--text-muted); font-size: 0.9rem; margin-top: 2px; }
+
+.identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.btn {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  font-family: var(--font);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.btn:hover { background: var(--hover-bg); border-color: var(--accent); }
+
+.btn-primary {
+  background: var(--accent);
+  color: #0d1117;
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+.summary-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.summary-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+
+.summary-label {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 6px;
+}
+
+.summary-value {
+  font-size: 1.4rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.machine-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 14px;
+}
+
+.machine-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.machine-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.machine-id {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+
+.status-running {
+  color: var(--success);
+  background: rgba(63, 185, 80, 0.12);
+  border: 1px solid rgba(63, 185, 80, 0.35);
+}
+
+.status-idle {
+  color: var(--text-muted);
+  background: rgba(139, 148, 158, 0.12);
+  border: 1px solid rgba(139, 148, 158, 0.3);
+}
+
+.status-rate-limited {
+  color: var(--warning);
+  background: rgba(210, 153, 34, 0.12);
+  border: 1px solid rgba(210, 153, 34, 0.35);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 130px 1fr;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+
+.row dt { color: var(--text-muted); }
+.row dd { color: var(--text); word-break: break-word; }
+
+.cards-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.card-chip {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  padding: 2px 8px;
+  background: rgba(88, 166, 255, 0.1);
+  border: 1px solid rgba(88, 166, 255, 0.3);
+  color: var(--accent);
+  border-radius: 4px;
+}
+
+.empty-state, .loading-state, .error-state {
+  text-align: center;
+  padding: 48px 24px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-muted);
+}
+
+.error-state { color: var(--error); border-color: rgba(248, 81, 73, 0.45); }
+
+.spinner {
+  display: inline-block;
+  width: 28px;
+  height: 28px;
+  border: 3px solid rgba(255,255,255,0.1);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  margin-bottom: 12px;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.login-card {
+  max-width: 420px;
+  margin: 64px auto;
+  padding: 28px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.login-card h2 { font-size: 1.2rem; margin-bottom: 6px; }
+.login-card p { color: var(--text-muted); font-size: 0.85rem; margin-bottom: 18px; }
+
+.login-card label {
+  display: block;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.login-card input {
+  width: 100%;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-family: ui-monospace, monospace;
+  font-size: 0.85rem;
+  margin-bottom: 14px;
+}
+
+.login-card input:focus { outline: none; border-color: var(--accent); }
+
+.login-card .err {
+  color: var(--error);
+  font-size: 0.8rem;
+  margin-bottom: 12px;
+  min-height: 1.2em;
+}
+
+.hidden { display: none !important; }
+
+@media (max-width: 900px) {
+  .summary-row { grid-template-columns: repeat(2, 1fr); }
+  .machine-grid { grid-template-columns: 1fr; }
+  header { flex-direction: column; align-items: flex-start; }
+}
+
+@media (max-width: 600px) {
+  body { padding: 16px 10px; }
+  .summary-row { grid-template-columns: 1fr; }
+  .row { grid-template-columns: 100px 1fr; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+
+  <div id="login" class="login-card hidden">
+    <h2>Team dashboard</h2>
+    <p>Sign in with your team access token (the same value runners use as <code>SORTA_TEAM_SERVER_TOKEN</code>) to view aggregated runner activity across your team's machines.</p>
+    <label for="key-input">Team access token</label>
+    <input id="key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your team access token">
+    <label class="remember-row" for="remember-input" style="display:flex; align-items:center; gap:8px; text-transform:none; letter-spacing:normal; font-size:0.8rem; color:var(--text-muted); margin-bottom:14px;">
+      <input id="remember-input" type="checkbox" style="width:auto; margin:0;">
+      <span>Remember on this device (uses <code>localStorage</code>)</span>
+    </label>
+    <div id="login-err" class="err"></div>
+    <button id="login-btn" class="btn btn-primary" type="button">Sign in</button>
+  </div>
+
+  <div id="app" class="hidden">
+    <header>
+      <div>
+        <h1>Sorta.Fit team dashboard</h1>
+        <div class="subtitle">Team <span id="team-id" class="machine-id">—</span></div>
+      </div>
+      <div class="identity">
+        <span id="last-update">last update —</span>
+        <button id="refresh-btn" class="btn" type="button">Refresh</button>
+        <button id="signout-btn" class="btn" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="summary-row">
+      <div class="summary-card">
+        <div class="summary-label">Machines</div>
+        <div class="summary-value" id="sum-machines">—</div>
+      </div>
+      <div class="summary-card">
+        <div class="summary-label">Active runners</div>
+        <div class="summary-value" id="sum-active">—</div>
+      </div>
+      <div class="summary-card">
+        <div class="summary-label">Cards in progress</div>
+        <div class="summary-value" id="sum-cards">—</div>
+      </div>
+      <div class="summary-card">
+        <div class="summary-label">Rate limited</div>
+        <div class="summary-value" id="sum-ratelimited">—</div>
+      </div>
+    </div>
+
+    <div id="content"></div>
+  </div>
+
+</div>
+
+<script>
+(function() {
+  const STORAGE_KEY = "sorta_team_key";
+  const POLL_INTERVAL_MS = 5000;
+  const loginEl = document.getElementById("login");
+  const appEl = document.getElementById("app");
+  const loginBtn = document.getElementById("login-btn");
+  const keyInput = document.getElementById("key-input");
+  const rememberInput = document.getElementById("remember-input");
+  const loginErr = document.getElementById("login-err");
+  const signoutBtn = document.getElementById("signout-btn");
+  const refreshBtn = document.getElementById("refresh-btn");
+  const teamIdEl = document.getElementById("team-id");
+  const lastUpdateEl = document.getElementById("last-update");
+  const contentEl = document.getElementById("content");
+
+  let pollTimer = null;
+
+  // sessionStorage is preferred — it clears when the tab closes, which
+  // limits exfiltration risk if attacker-controlled JS ever loads on this
+  // origin. localStorage is opt-in via the "Remember on this device"
+  // checkbox.
+  function getKey() {
+    try {
+      const v = sessionStorage.getItem(STORAGE_KEY);
+      if (v) return v;
+    } catch (e) { /* ignore */ }
+    try { return localStorage.getItem(STORAGE_KEY) || ""; }
+    catch (e) { return ""; }
+  }
+
+  function setKey(value, remember) {
+    try { sessionStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
+    if (!value) return;
+    try {
+      if (remember) localStorage.setItem(STORAGE_KEY, value);
+      else sessionStorage.setItem(STORAGE_KEY, value);
+    } catch (e) { /* ignore */ }
+  }
+
+  function showLogin() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    appEl.classList.add("hidden");
+    loginEl.classList.remove("hidden");
+    keyInput.value = "";
+    loginErr.textContent = "";
+    setTimeout(() => keyInput.focus(), 50);
+  }
+
+  function showApp() {
+    loginEl.classList.add("hidden");
+    appEl.classList.remove("hidden");
+    contentEl.innerHTML = '<div class="loading-state"><div class="spinner"></div><div>Loading dashboard…</div></div>';
+    refresh();
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(refresh, POLL_INTERVAL_MS);
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function shortMachineId(id) {
+    if (!id) return "—";
+    return id.length > 12 ? id.slice(0, 8) + "…" + id.slice(-4) : id;
+  }
+
+  function renderTotals(payload) {
+    const t = payload.totals || {};
+    document.getElementById("sum-machines").textContent = t.machine_count != null ? t.machine_count : "0";
+    document.getElementById("sum-active").textContent = (t.active_runners || []).length;
+    document.getElementById("sum-cards").textContent = t.cards_in_progress != null ? t.cards_in_progress : "0";
+    document.getElementById("sum-ratelimited").textContent = t.rate_limited_machines != null ? t.rate_limited_machines : "0";
+    teamIdEl.textContent = payload.team_id || "—";
+    lastUpdateEl.textContent = "updated " + new Date().toLocaleTimeString();
+  }
+
+  function renderMachines(payload) {
+    const machines = payload.machines || [];
+    if (!machines.length) {
+      contentEl.innerHTML = '<div class="empty-state"><h3>No machines have reported events yet</h3><p>Start the runner with <code>SORTA_TEAM_SERVER_URL</code> and <code>SORTA_TEAM_SERVER_TOKEN</code> set on at least one machine to populate this view.</p></div>';
+      return;
+    }
+    const cards = machines.map(function(m) {
+      let pillClass = "status-idle", pillText = "idle";
+      if (m.rate_limited) { pillClass = "status-rate-limited"; pillText = "rate limited"; }
+      else if (m.active_runner) { pillClass = "status-running"; pillText = "running"; }
+      const cardChips = (m.cards_in_progress || []).map(function(c) {
+        return '<span class="card-chip">' + escapeHtml(c.card_key) + '</span>';
+      }).join("");
+      const lastCycleOutcome = m.last_cycle ? escapeHtml(m.last_cycle.outcome || "—") : "—";
+      return [
+        '<div class="machine-card">',
+        '  <div class="machine-head">',
+        '    <span class="machine-id" title="', escapeHtml(m.machine_id), '">', escapeHtml(shortMachineId(m.machine_id)), '</span>',
+        '    <span class="status-pill ', pillClass, '">', pillText, '</span>',
+        '  </div>',
+        '  <dl class="row"><dt>Active runner</dt><dd>', escapeHtml(m.active_runner || "—"), '</dd></dl>',
+        '  <dl class="row"><dt>Cards in progress</dt><dd>', (cardChips || '<span style="color:var(--text-muted)">none</span>'), '</dd></dl>',
+        '  <dl class="row"><dt>Last cycle</dt><dd>', lastCycleOutcome, '</dd></dl>',
+        '  <dl class="row"><dt>Last poll</dt><dd>', escapeHtml(m.last_poll_time || "—"), '</dd></dl>',
+        '</div>',
+      ].join("");
+    }).join("");
+    contentEl.innerHTML = '<div class="machine-grid">' + cards + '</div>';
+  }
+
+  function refresh() {
+    const key = getKey();
+    if (!key) { showLogin(); return; }
+    fetch("/api/v1/dashboard", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + key,
+      },
+      body: "{}",
+    }).then(function(resp) {
+      if (resp.status === 401) {
+        setKey("", false);
+        showLogin();
+        loginErr.textContent = "Your team access token was rejected. Please sign in again.";
+        return null;
+      }
+      if (!resp.ok) {
+        throw new Error("HTTP " + resp.status);
+      }
+      return resp.json();
+    }).then(function(data) {
+      if (!data) return;
+      renderTotals(data);
+      renderMachines(data);
+    }).catch(function(err) {
+      contentEl.innerHTML = '<div class="error-state"><h3>Couldn’t reach the team server</h3><p>' + escapeHtml(err.message || err) + '</p><button id="retry-btn" class="btn">Retry</button></div>';
+      const r = document.getElementById("retry-btn");
+      if (r) r.addEventListener("click", refresh);
+    });
+  }
+
+  loginBtn.addEventListener("click", function() {
+    const value = (keyInput.value || "").trim();
+    if (!value) { loginErr.textContent = "Please paste a team access token."; return; }
+    setKey(value, !!(rememberInput && rememberInput.checked));
+    showApp();
+  });
+
+  keyInput.addEventListener("keydown", function(e) {
+    if (e.key === "Enter") loginBtn.click();
+  });
+
+  signoutBtn.addEventListener("click", function() {
+    setKey("", false);
+    showLogin();
+  });
+
+  refreshBtn.addEventListener("click", refresh);
+
+  if (getKey()) showApp();
+  else showLogin();
+})();
+</script>
+</body>
+</html>

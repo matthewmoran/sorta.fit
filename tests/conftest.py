@@ -35,7 +35,14 @@ def valid_env_file(test_env):
 
 @pytest.fixture
 def test_git_repo(tmp_path):
-    """Create a minimal git repository for testing."""
+    """Create a minimal git repository for testing.
+
+    The initial branch is forced to ``main`` so the SF-38 base-branch
+    validator (which expects ``GIT_BASE_BRANCH`` to exist locally or as
+    ``origin/<branch>`` in every registered repo) is satisfied. Older
+    git versions default to ``master`` and CI runners may not have
+    ``init.defaultBranch`` configured.
+    """
     repo = tmp_path / "test-repo"
     repo.mkdir()
     subprocess.run(["git", "init", "--quiet"], cwd=repo, check=True)
@@ -49,5 +56,8 @@ def test_git_repo(tmp_path):
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(
         ["git", "commit", "-qm", "init"], cwd=repo, check=True
+    )
+    subprocess.run(
+        ["git", "branch", "-M", "main"], cwd=repo, check=True,
     )
     return repo

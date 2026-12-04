@@ -6,7 +6,7 @@ from urllib.parse import quote
 
 import requests
 
-from sortafit.adapters.base import BoardAdapter
+from sortafit.adapters.base import BoardAdapter, is_bot_comment
 from sortafit.config import Config
 from sortafit.utils import find_gh, log_error
 
@@ -42,6 +42,44 @@ class GitHubIssuesAdapter(BoardAdapter):
         })
         if config.board_api_token:
             self.session.headers["Authorization"] = f"token {config.board_api_token}"
+
+        # Per-card caches. Cleared by BaseRunner.process_card via
+        # clear_cache(); invalidated by write methods on that card. The
+        # comment cache stores the raw API list so both render paths
+        # (full and for-prompt) share one fetch.
+        self._issue_cache: dict[str, dict] = {}
+        self._comments_cache: dict[str, list[dict]] = {}
+
+    def clear_cache(self, issue_key: str | None = None) -> None:
+        if issue_key is None:
+            self._issue_cache.clear()
+            self._comments_cache.clear()
+            return
+        # Cache keys are stripped issue numbers; normalize before popping.
+        num = self._issue_number(issue_key)
+        self._issue_cache.pop(num, None)
+        self._comments_cache.pop(num, None)
+
+    def _get_issue(self, issue_key_or_num: str) -> dict:
+        """Fetch the issue payload, served from cache when possible."""
+        num = self._issue_number(issue_key_or_num)
+        cached = self._issue_cache.get(num)
+        if cached is not None:
+            return cached
+        data = self._api("GET", f"/repos/{self.repo}/issues/{num}")
+        if isinstance(data, dict):
+            self._issue_cache[num] = data
+            return data
+        return {}
+
+    def _get_raw_comments(self, num: str) -> list[dict]:
+        cached = self._comments_cache.get(num)
+        if cached is not None:
+            return cached
+        data = self._api("GET", f"/repos/{self.repo}/issues/{num}/comments?per_page=100")
+        comments = data if isinstance(data, list) else []
+        self._comments_cache[num] = comments
+        return comments
 
     def _api(self, method: str, endpoint: str, data: str = "") -> dict | list:
         """Make a GitHub API request. Port of github_api()."""
@@ -119,18 +157,17 @@ class GitHubIssuesAdapter(BoardAdapter):
         return all_numbers[start_at:start_at + max_count]
 
     def get_card_key(self, issue_id: str) -> str:
+        # Warm the cache by issue number so subsequent getters reuse this fetch.
         data = self._api("GET", f"/repos/{self.repo}/issues/{issue_id}")
+        if isinstance(data, dict) and data.get("number") is not None:
+            self._issue_cache.setdefault(str(data["number"]), data)
         return f"GH-{data['number']}"
 
     def get_card_title(self, issue_key: str) -> str:
-        num = self._issue_number(issue_key)
-        data = self._api("GET", f"/repos/{self.repo}/issues/{num}")
-        return data["title"]
+        return self._get_issue(issue_key).get("title", "")
 
     def get_card_type(self, issue_key: str) -> str:
-        num = self._issue_number(issue_key)
-        data = self._api("GET", f"/repos/{self.repo}/issues/{num}")
-        labels = data.get("labels", [])
+        labels = self._get_issue(issue_key).get("labels", [])
         type_labels = ["bug", "feature", "task", "enhancement"]
         for label in labels:
             name = label["name"] if isinstance(label, dict) else label
@@ -139,27 +176,53 @@ class GitHubIssuesAdapter(BoardAdapter):
         return "Issue"
 
     def get_card_description(self, issue_key: str) -> str:
-        num = self._issue_number(issue_key)
-        data = self._api("GET", f"/repos/{self.repo}/issues/{num}")
-        return data.get("body") or ""
+        return self._get_issue(issue_key).get("body") or ""
 
-    def get_card_comments(self, issue_key: str) -> str:
+    def get_card_comments(self, issue_key: str, for_prompt: bool = False) -> str:
         num = self._issue_number(issue_key)
-        data = self._api("GET", f"/repos/{self.repo}/issues/{num}/comments?per_page=100")
-        if not isinstance(data, list) or not data:
+        comments = self._get_raw_comments(num)
+        if not comments:
             return "No comments"
-        parts = []
-        for c in data:
+        parts: list[str] = []
+        for c in comments:
+            body = c.get("body", "") or ""
+            if for_prompt and is_bot_comment(body):
+                continue
             parts.append("---")
             author = (c.get("user") or {}).get("login", "Unknown")
             parts.append(f"Author: {author}")
-            parts.append(f"Date: {c.get('created_at', '')}")
-            parts.append(c.get("body", ""))
+            if not for_prompt:
+                parts.append(f"Date: {c.get('created_at', '')}")
+            parts.append(body)
+        if not parts:
+            return "No comments"
         return "\n".join(parts)
 
+    def get_card_labels(self, issue_key: str) -> list[str]:
+        # Use the cached issue payload — labels live on the default
+        # ``/issues/{num}`` response, so the queue's three signal getters
+        # (labels / priority / created_at) all share one network call.
+        data = self._get_issue(issue_key)
+        labels = data.get("labels") or []
+        return [l["name"] if isinstance(l, dict) else l for l in labels]
+
+    def get_card_priority(self, issue_key: str) -> str:
+        # GitHub label names are case-insensitive in the UI but preserved
+        # as typed in the API, so match the prefix case-insensitively.
+        data = self._get_issue(issue_key)
+        labels = data.get("labels") or []
+        names = [l["name"] if isinstance(l, dict) else l for l in labels]
+        prefix = "priority:"
+        for name in names:
+            if isinstance(name, str) and name.lower().startswith(prefix):
+                return name[len(prefix):]
+        return ""
+
+    def get_card_created_at(self, issue_key: str) -> str:
+        return str(self._get_issue(issue_key).get("created_at") or "")
+
     def get_card_summary(self, issue_key: str) -> str:
-        num = self._issue_number(issue_key)
-        data = self._api("GET", f"/repos/{self.repo}/issues/{num}")
+        data = self._get_issue(issue_key)
         labels = data.get("labels", [])
         label_names = [l["name"] if isinstance(l, dict) else l for l in labels]
         status_label = next((n for n in label_names if n.startswith("status:")), None)
@@ -179,21 +242,24 @@ class GitHubIssuesAdapter(BoardAdapter):
         num = self._issue_number(issue_key)
         self._api("PATCH", f"/repos/{self.repo}/issues/{num}",
                   json.dumps({"body": markdown}))
+        self._issue_cache.pop(num, None)
 
     def add_comment(self, issue_key: str, comment: str) -> None:
         num = self._issue_number(issue_key)
         self._api("POST", f"/repos/{self.repo}/issues/{num}/comments",
                   json.dumps({"body": comment}))
+        self._comments_cache.pop(num, None)
 
     def transition(self, issue_key: str, transition_id: str) -> None:
         num = self._issue_number(issue_key)
-        data = self._api("GET", f"/repos/{self.repo}/issues/{num}")
+        data = self._get_issue(issue_key)
         labels = data.get("labels", [])
         label_names = [l["name"] if isinstance(l, dict) else l for l in labels]
         new_labels = [n for n in label_names if not n.startswith("status:")]
         new_labels.append(transition_id)
         self._api("PATCH", f"/repos/{self.repo}/issues/{num}",
                   json.dumps({"labels": new_labels}))
+        self._issue_cache.pop(num, None)
 
     def discover(self) -> str:
         parts = ["=== Statuses (Labels) ==="]

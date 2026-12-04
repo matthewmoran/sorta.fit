@@ -1,8 +1,10 @@
 """Unit tests for review runner diff preparation logic."""
 import textwrap
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sortafit.config import Config
 from sortafit.runners.review import NOISE_PATTERNS, parse_diff_files, prepare_diff
 
 
@@ -184,3 +186,77 @@ class TestPrepareDiff:
         result = prepare_diff(huge, max_chars=limit)
         assert len(result) <= limit
         assert "huge.py" in result
+
+
+def _review_config(tmp_path, **overrides):
+    kwargs = dict(
+        board_adapter="jira",
+        board_domain="test.atlassian.net",
+        board_project_key="TEST",
+        board_api_token="test-token-do-not-use",
+        target_repo=str(tmp_path),
+        sorta_root=str(tmp_path),
+    )
+    kwargs.update(overrides)
+    return Config(**kwargs)
+
+
+def _review_subprocess_side_effect():
+    """Mock gh subprocess calls: not conflicting, a small diff, review posts."""
+    def _side_effect(cmd, **kwargs):
+        if "view" in cmd and "mergeable" in " ".join(str(c) for c in cmd):
+            return MagicMock(returncode=0, stdout="MERGEABLE", stderr="")
+        if "diff" in cmd:
+            diff = _make_file_diff("src/app.py", 5)
+            return MagicMock(returncode=0, stdout=diff, stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+    return _side_effect
+
+
+class TestReviewWorkDir:
+    """SF-56: review runner must run Claude in the resolved target repo."""
+
+    @patch("sortafit.runners.review.find_gh", return_value="gh")
+    def test_runs_claude_in_target_repo(self, mock_find_gh, tmp_path):
+        from sortafit.runners.review import ReviewRunner
+
+        config = _review_config(tmp_path)
+        adapter = MagicMock()
+        adapter.get_card_comments.return_value = (
+            "PR: https://github.com/org/repo/pull/1"
+        )
+        runner = ReviewRunner(config, adapter)
+
+        with patch("sortafit.runners.review.subprocess.run",
+                   side_effect=_review_subprocess_side_effect()), \
+             patch.object(runner, "_render_and_run_claude",
+                          return_value=(0, "VERDICT: APPROVE\n\nLooks good")) as mock_claude, \
+             patch.object(runner, "_transition") as mock_transition:
+            outcome = runner.process_card("TEST-1")
+
+        assert outcome == "success"
+        assert mock_claude.call_args.kwargs["work_dir"] == str(tmp_path)
+        mock_transition.assert_called_once_with("TEST-1", "reviewed")
+
+    @patch("sortafit.runners.review.find_gh", return_value="gh")
+    def test_multi_repo_routes_to_labeled_repo(self, mock_find_gh, tmp_path):
+        from sortafit.runners.review import ReviewRunner
+
+        fe_path = str(tmp_path / "frontend")
+        config = _review_config(tmp_path, target_repos={"frontend": fe_path})
+        adapter = MagicMock()
+        adapter.get_card_comments.return_value = (
+            "PR: https://github.com/org/repo/pull/1"
+        )
+        adapter.get_card_labels.return_value = ["repo:frontend"]
+        runner = ReviewRunner(config, adapter)
+
+        with patch("sortafit.runners.review.subprocess.run",
+                   side_effect=_review_subprocess_side_effect()), \
+             patch.object(runner, "_render_and_run_claude",
+                          return_value=(0, "VERDICT: APPROVE\n\nLooks good")) as mock_claude, \
+             patch.object(runner, "_transition"):
+            outcome = runner.process_card("TEST-2")
+
+        assert outcome == "success"
+        assert mock_claude.call_args.kwargs["work_dir"] == fe_path

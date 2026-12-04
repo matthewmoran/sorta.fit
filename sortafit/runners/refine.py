@@ -40,7 +40,7 @@ class RefineRunner(BaseRunner):
             return "skipped"
 
         try:
-            comments = self.adapter.get_card_comments(issue_key)
+            comments = self.adapter.get_card_comments(issue_key, for_prompt=True)
         except Exception:
             log_warn(f"Failed to fetch comments for {issue_key}. Skipping.")
             return "skipped"
@@ -52,7 +52,7 @@ class RefineRunner(BaseRunner):
             "CARD_TITLE": title,
             "CARD_DESCRIPTION": description,
             "CARD_COMMENTS": comments,
-        })
+        }, work_dir=self._resolve_work_dir(issue_key), card_key=issue_key)
 
         if rc == 2:
             raise ClaudeRateLimited()
@@ -63,12 +63,20 @@ class RefineRunner(BaseRunner):
             log_error(f"Empty response for {issue_key}, skipping")
             return "failed"
 
-        self.adapter.update_description(issue_key, result)
-        self.adapter.add_comment(
-            issue_key,
-            f"Card refined by Sorta.Fit on {self._timestamp()}. "
-            f"Review and move to Agent lane when ready.",
-        )
+        if self.config.dry_run:
+            log_info(f"[DRY-RUN] Would update description for {issue_key}")
+            self._dry_run_log(issue_key, "update_description",
+                              content_length=str(len(result)))
+            log_info(f"[DRY-RUN] Would add refinement comment to {issue_key}")
+            self._dry_run_log(issue_key, "add_comment",
+                              comment="Card refined by Sorta.Fit")
+        else:
+            self.adapter.update_description(issue_key, result)
+            self.adapter.add_comment(
+                issue_key,
+                f"Card refined by Sorta.Fit on {self._timestamp()}. "
+                f"Review and move to Agent lane when ready.",
+            )
 
         self._transition(issue_key, "refined")
         return "success"

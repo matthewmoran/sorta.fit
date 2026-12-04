@@ -5,7 +5,11 @@ import sys
 import time
 from pathlib import Path
 
+from sortafit import team_event_uploader
 from sortafit.adapters import ADAPTER_REGISTRY
+from sortafit.byok import validate_anthropic_key
+from sortafit.byok_budget import evaluate_budget
+from sortafit.cloud_config_sync import sync_team_config
 from sortafit.config import Config
 from sortafit.events import log_event
 from sortafit.gh_auth import refresh_gh_token
@@ -42,6 +46,18 @@ def create_runner(name: str, config: Config, adapter):
     return cls(config, adapter)
 
 
+def _next_sleep(config: Config, cards_processed: int, elapsed: float) -> int:
+    """Compute seconds to sleep before the next cycle.
+
+    Uses the active interval when work was found, idle when not.
+    Subtracts elapsed cycle time so long-running cycles don't add
+    unnecessary delay.  Returns 0 (run immediately) when the cycle
+    took longer than the chosen interval.
+    """
+    interval = config.poll_interval_active if cards_processed > 0 else config.poll_interval_idle
+    return max(0, int(interval - elapsed))
+
+
 def print_banner(config: Config) -> None:
     """Print the startup banner."""
     print("================================================")
@@ -50,9 +66,24 @@ def print_banner(config: Config) -> None:
     print(f"  Adapter:  {config.board_adapter}")
     print(f"  Project:  {config.board_project_key}")
     print(f"  Target:   {config.target_repo}")
+    if config.target_repos:
+        default_label = config.default_repo or "none"
+        print(f"  Repos:    {len(config.target_repos)} (default: {default_label})")
     print(f"  Runners:  {','.join(config.runners_enabled)}")
-    print(f"  Interval: {config.poll_interval // 60} minutes")
+    print(f"  Interval: {config.poll_interval_active // 60}m active / {config.poll_interval_idle // 60}m idle")
     print(f"  Base branch: {config.git_base_branch}")
+    if config.dry_run:
+        print("  DRY_RUN:  ON")
+    auth_mode = "API key (BYOK)" if config.anthropic_api_key else "subscription"
+    print(f"  Auth:     {auth_mode}")
+    if config.team_server_enabled and config.team_server_url:
+        print(f"  Team upload: enabled ({config.team_server_url})")
+    else:
+        print("  Team upload: disabled")
+    if config.max_concurrent_cards == 1:
+        print("  Concurrency: 1 (sequential)")
+    else:
+        print(f"  Concurrency: {config.max_concurrent_cards} cards in parallel")
     print("================================================")
     print()
 
@@ -80,6 +111,28 @@ def validate_runners(config: Config) -> None:
         if not from_val:
             log_warn(f"Runner '{runner_name}': RUNNER_{runner_name.upper()}_FROM is not set — runner will not know which lane to read from")
 
+    if config.max_concurrent_cards == 1:
+        log_info("Concurrency: 1 (sequential)")
+    else:
+        log_info(f"Concurrency: {config.max_concurrent_cards} cards in parallel")
+
+    if config.target_repos:
+        default_label = config.default_repo or "none"
+        log_info(
+            f"Multi-repo registry: {len(config.target_repos)} repos "
+            f"(default: {default_label})"
+        )
+
+    auth_mode = "API key (BYOK)" if config.anthropic_api_key else "subscription"
+    log_info(f"Auth mode: {auth_mode}")
+    if config.anthropic_api_key:
+        ok, message = validate_anthropic_key(config.anthropic_api_key)
+        if ok:
+            log_info("BYOK validation: ok")
+        else:
+            log_error(f"BYOK validation failed: {message}")
+            failed = True
+
     if failed:
         log_error("Validation failed.")
         sys.exit(1)
@@ -89,7 +142,14 @@ def validate_runners(config: Config) -> None:
 
 
 def _sleep_until_reset(config: Config) -> None:
-    """Sleep until the rate limit resets, then resume."""
+    """Sleep until the rate limit resets, then resume.
+
+    Logs the reset time in BOTH the operator's local timezone AND UTC so a
+    timezone mismatch is visible before the sleep begins. After the initial
+    sleep, re-checks ``time.time() >= reset_epoch`` and sleeps any remaining
+    delta — this prevents tripping the rate limit again on early wake-ups
+    caused by clock skew or short sleeps.
+    """
     reset_epoch = get_rate_limit_reset_epoch(config.sorta_root)
     if not reset_epoch:
         # No parsed reset time — fall back to poll interval
@@ -98,15 +158,42 @@ def _sleep_until_reset(config: Config) -> None:
 
     now = int(time.time())
     wait = reset_epoch - now
+
+    local_str = time.strftime("%H:%M %Z", time.localtime(reset_epoch))
+    utc_str = time.strftime("%H:%M UTC", time.gmtime(reset_epoch))
+
     if wait <= 0:
-        log_info("Rate limit has already reset.")
+        log_info(
+            f"Rate limit has already reset (epoch={reset_epoch}, "
+            f"local: {local_str} / {utc_str})."
+        )
+        rate_file = Path(config.sorta_root) / ".rate-limited"
+        rate_file.unlink(missing_ok=True)
         return
 
     minutes = wait // 60
-    reset_str = time.strftime("%H:%M", time.localtime(reset_epoch))
-    log_info(f"Sleeping {minutes}m until rate limit resets at {reset_str}...")
-    time.sleep(wait)
-    log_info("Rate limit window passed. Resuming.")
+    log_info(
+        f"Rate-limited sleep starting. Reset epoch={reset_epoch} "
+        f"(local: {local_str} / {utc_str}). Sleeping {minutes}m."
+    )
+
+    # Verify-loop: sleep until we are genuinely past reset_epoch. A single
+    # time.sleep() can return early on some platforms or after a clock jump,
+    # so re-check and sleep any remainder rather than racing the next cycle
+    # straight into another rate-limit hit.
+    first = True
+    while True:
+        remaining = reset_epoch - int(time.time())
+        if remaining <= 0:
+            break
+        if not first:
+            log_info(f"Wake-up early by {remaining}s — sleeping remainder.")
+        first = False
+        time.sleep(remaining)
+
+    log_info(
+        f"Rate limit window passed at {time.strftime('%H:%M:%S')}. Resuming."
+    )
 
     # Clear the rate file
     rate_file = Path(config.sorta_root) / ".rate-limited"
@@ -117,9 +204,25 @@ def run_loop(config: Config, validate: bool = False) -> None:
     """Main polling loop. Port of core/loop.sh."""
     print_banner(config)
 
+    try:
+        team_event_uploader.start(config)
+    except Exception as exc:
+        log_warn(f"Team event uploader failed to start: {exc}")
+
     if validate:
         validate_runners(config)
         return
+
+    auth_mode = "api_key" if config.anthropic_api_key else "subscription"
+    log_event("auth_mode_selected", config, runner_name="loop", auth_mode=auth_mode)
+
+    if config.anthropic_api_key:
+        ok, message = validate_anthropic_key(config.anthropic_api_key)
+        if not ok:
+            log_error(f"BYOK validation failed: {message}")
+            sys.exit(1)
+        log_info("BYOK validation succeeded.")
+        log_event("byok_enabled", config, runner_name="loop")
 
     if not preflight_check():
         sys.exit(1)
@@ -130,16 +233,26 @@ def run_loop(config: Config, validate: bool = False) -> None:
     cycle_id = ""
     runner_name = "loop"
 
-    def run_cycle():
+    def run_cycle() -> tuple[int, bool]:
+        """Run one polling cycle. Returns (cards_processed, was_rate_limited)."""
         nonlocal cycle_id, runner_name
-        if is_rate_limited(config.sorta_root):
-            return
 
         if not lock_acquire(lock_path):
-            return
+            return 0, False
 
         try:
+            try:
+                sync_team_config(config)
+            except Exception as exc:
+                log_warn(f"Team config sync raised an unexpected error: {exc}")
+
+            if config.dry_run:
+                report_path = Path(config.sorta_root) / ".sorta" / "dry-run-report.jsonl"
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                report_path.write_text("")
+
             cycle_id = f"{os.getpid()}-{int(time.time())}"
+            config.current_cycle_id = cycle_id
             runner_name = "loop"
 
             if not refresh_gh_token(config):
@@ -147,7 +260,7 @@ def run_loop(config: Config, validate: bool = False) -> None:
                     log_error("GitHub App token refresh failed — skipping cycle (bot auth required)")
                     log_event("cycle_completed", config, runner_name=runner_name,
                               cycle_id=cycle_id, outcome="auth_failed")
-                    return
+                    return 0, False
                 log_warn("GitHub App token refresh failed — falling back to default auth")
 
             log_event("cycle_started", config, runner_name=runner_name, cycle_id=cycle_id)
@@ -156,38 +269,66 @@ def run_loop(config: Config, validate: bool = False) -> None:
             runners_list = config.runners_enabled
             total = len(runners_list)
             rate_limited = False
+            total_cards = 0
             for i, name in enumerate(runners_list, 1):
                 name = name.strip()
                 log_step(f"[{i}/{total}] Running: {name}")
                 runner_name = name
                 try:
                     runner = create_runner(name, config, adapter)
-                    runner.run()
+                    total_cards += runner.run()
                 except ClaudeRateLimited:
                     log_warn(f"Rate limited during '{name}' — stopping remaining runners.")
                     rate_limited = True
                     break
                 except Exception as e:
                     log_warn(f"Runner '{name}' encountered an error: {e}")
+                    try:
+                        from sortafit.notifications import notify
+                        notify(
+                            config, "runner_error",
+                            runner_name=name, card_key="", card_title="",
+                            error=str(e)[:500],
+                        )
+                    except Exception:
+                        pass
 
             runner_name = "loop"
             if rate_limited:
                 log_event("cycle_completed", config, runner_name=runner_name,
                           cycle_id=cycle_id, outcome="rate_limited")
-                _sleep_until_reset(config)
             else:
                 log_event("cycle_completed", config, runner_name=runner_name, cycle_id=cycle_id)
-                log_info(f"Cycle complete at {time.strftime('%Y-%m-%d %H:%M:%S')}. Next run in {config.poll_interval // 60} minutes.")
+
+            try:
+                evaluate_budget(config)
+            except Exception as exc:
+                log_warn(f"BYOK budget evaluation failed: {exc}")
+
+            return total_cards, rate_limited
         finally:
             lock_release(lock_path)
 
     # Run immediately
-    run_cycle()
+    cycle_start = time.monotonic()
+    cards, was_rate_limited = run_cycle()
+    elapsed = time.monotonic() - cycle_start
 
     # Then loop
     try:
         while True:
-            time.sleep(config.poll_interval)
-            run_cycle()
+            if was_rate_limited or is_rate_limited(config.sorta_root):
+                _sleep_until_reset(config)
+            else:
+                wait = _next_sleep(config, cards, elapsed)
+                if wait > 0:
+                    log_info(f"Next cycle in {wait // 60}m {wait % 60}s ({'active' if cards else 'idle'}).")
+                    time.sleep(wait)
+                else:
+                    log_info("Cycle took longer than interval — starting next cycle immediately.")
+
+            cycle_start = time.monotonic()
+            cards, was_rate_limited = run_cycle()
+            elapsed = time.monotonic() - cycle_start
     except KeyboardInterrupt:
         log_info("Loop stopped.")

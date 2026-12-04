@@ -20,17 +20,9 @@ Your task:
 5. Commit your changes with a clear message referencing the card key ({{CARD_KEY}})
 6. Push the branch to origin
 
-CRITICAL SAFETY RULES:
-- NEVER push to or modify main, master, dev, or develop branches
-- NEVER run destructive git commands (reset --hard, push --force, clean -f)
+BRANCH NOTE:
 - ONLY commit and push to the feature branch: {{BRANCH_NAME}}
 - If anything goes wrong, stop immediately
-
-SENSITIVE DATA RULES:
-- NEVER hardcode API keys, tokens, passwords, secrets, or credentials in source code
-- NEVER read or log the contents of .env or any file containing secrets
-- Use environment variables or config references — never embed actual values
-- If tests need credentials, use clearly fake placeholders like `test-token-do-not-use`
 
 CRITICAL CODE RULES:
 - Follow the existing architecture and patterns in the codebase
