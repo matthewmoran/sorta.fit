@@ -2,27 +2,34 @@
 
 ## Overview
 
-Implicit conflict detection is a guardrail that analyzes a batch
-of cards *before* the parallel scheduler dispatches them and serializes
-any pair that is likely to touch overlapping files — even when the board
-has no explicit dependency link between the two cards. Unlike the runtime
-`ConflictTracker` described in
-[Parallel Card Processing](parallel-card-processing.md), this layer is a
-pure planner: it inspects card descriptions, the architect runner's
-appended plan, and an optional historical signal source, then returns a
-list of `(card_a, card_b, reason)` pairs that must run sequentially.
+Implicit conflict detection widens what the parallel scheduler treats as
+"these two cards touch the same files" — even when the board has no
+explicit dependency link between them. It inspects each card's
+description, the architect runner's appended plan, and an optional
+historical signal source, and turns them into a **file footprint**
+(`conflict.card_footprint()`).
 
-The two layers are complementary:
+When `CONFLICT_PREVENTION` is on, the parallel dispatcher
+(`BaseRunner._run_batch_parallel` → `concurrency.dispatch_cards`) unions
+that footprint into each card's predicted files, and the runtime
+`ConflictTracker` (see [Parallel Card Processing](parallel-card-processing.md))
+compares predictions **glob-aware**. Two cards whose footprints overlap
+therefore never run at the same time; the second waits for the first to
+finish and a `cards_serialized_for_conflict` event is logged.
 
 | Layer | Module | When it runs | What it catches |
 |---|---|---|---|
-| Implicit detection (this doc) | `sortafit/conflict.py` | Once, before a batch is dispatched | Pairs predicted to overlap from card text / plan / history |
-| Runtime conflict tracker | `sortafit/concurrency.py` | Continuously, as workers register and release | Live overlaps between in-flight cards (catches anything the planner missed) |
-| Explicit dependency check | `sortafit/deps.py` | Per-card, before processing | Jira "blocks" / parent / `depends-on:` label links |
+| Relevant Files prediction | `sortafit/runner_lib.py` (`predict_modified_files`) | Per card, as the worker fetches it | Files listed in the architect plan's `## Relevant Files` block / `Files:` line |
+| Implicit footprint (this doc) | `sortafit/conflict.py` (`card_footprint`) | Same moment, only with `CONFLICT_PREVENTION=true` | Paths mentioned in the description / plan / history |
+| Runtime conflict tracker | `sortafit/concurrency.py` | Continuously, as workers register and release | Any overlap between a candidate's prediction and an in-flight card's |
+| Explicit dependency check | `sortafit/deps.py` | Per-card, inside `process_card` | Jira "blocks" / parent / `depends-on:` label links (blocked cards are skipped) |
 
-A pair already covered by an explicit blocking link is intentionally
-excluded from implicit detection so the same conflict isn't surfaced
-twice.
+`detect_conflicts()` is the batch-level, pairwise form of the same
+analysis (with explicit-link and cross-project exclusions and
+`conflict_detected` / `conflict_check_passed` events). The dispatcher does
+**not** call it — it works per card from data it has already fetched — so
+`detect_conflicts()` is an analysis/reporting helper; see
+[`detect_conflicts`](#sortafitconflictdetect_conflictscards-adapter-config---listtuplestr-str-str).
 
 ## Usage
 
@@ -41,9 +48,15 @@ CONFLICT_PREVENTION=true
 | `CONFLICT_PREVENTION` | bool | `true` | Master toggle for the implicit conflict detector. |
 
 The detector is on by default. Set `CONFLICT_PREVENTION=false` to turn
-it off: `config.conflict_prevention` is then `False` and
+it off: `config.conflict_prevention` is then `False`, the dispatcher
+uses only the Relevant Files prediction with exact-path overlap, and
 `detect_conflicts()` short-circuits to an empty list with no events
 logged.
+
+The footprint can only **add** serialization. A card with no
+`## Relevant Files` block is already "unknown" and serialized against
+every in-flight card; stray path mentions in its description never relax
+that to a known file set.
 
 ### Signal Sources
 
@@ -56,14 +69,18 @@ three sources, in order of preference:
    (`tests/unit/test_foo.py`), and glob patterns (`sortafit/runners/*.py`,
    `**/__init__.py`). Tokens without either a path separator or a file
    extension are rejected, so English words like "system" or "config"
-   never get matched as paths.
+   never get matched as paths. Prose that merely contains a dot is
+   rejected too — abbreviations (`e.g.`, `i.e.`), version numbers
+   (`v1.2.3`), URLs, and capitalized `Brand.Name` tokens (`Sorta.Fit`)
+   unless backtick-fenced — so they don't serialize unrelated cards.
 2. **`architect_plan`** — the section appended by the architect runner
    under the literal heading `## Architecture Plan (Sorta)`. The parser
    first looks for an explicit `Files: <comma-separated paths or globs>`
    line (a deterministic contract requested in
-   [`prompts/architect.md`](../../prompts/architect.md)). If no
-   `Files:` line is present, it falls back to the same path-extraction
-   regex used for free-form text over the section body.
+   [`prompts/architect.md`](../../prompts/architect.md)), parsed by
+   `parse_files_line()` — the same parser `predict_modified_files()` uses.
+   If no `Files:` line is present, it falls back to the same
+   path-extraction regex used for free-form text over the section body.
 3. **`history`** — an optional, monkeypatchable hook
    (`extract_files_from_history(card_key, config) -> set[str]`). The
    default implementation returns an empty set so behavior is
@@ -107,6 +124,24 @@ present) or `conflict_check_passed` (overlap empty) is emitted.
 
 ## How It Works
 
+### In the parallel scheduler
+
+```
+dispatch worker (per card)
+  -> description, comments = fetched once (reused by process_card)
+  -> predicted = predict_modified_files(description, comments)
+       (Relevant Files bullets + the "- Files: a, b" line; None = unknown)
+  -> if CONFLICT_PREVENTION and predicted is not None:
+       predicted |= card_footprint(card_key, description, config)
+  -> ConflictTracker(glob_aware=CONFLICT_PREVENTION).wait_and_register(...)
+       waits while the prediction overlaps any in-flight card's
+       (exact path, glob or basename match), logging
+       cards_serialized_for_conflict once if it had to wait
+  -> process_card
+```
+
+### `detect_conflicts()` (pairwise analysis)
+
 ```
 detect_conflicts(cards, adapter, config)
   -> if not config.conflict_prevention: return []
@@ -142,27 +177,47 @@ detector in well under a second on a developer laptop — see
 
 ### Integration with the Parallel Scheduler
 
-`detect_conflicts()` is intended to be called by the parallel scheduler
-before it dispatches a batch. The scheduler walks the returned pair
-list and serializes each pair (running the two cards back-to-back in
-the order produced) while letting non-conflicting cards run in true
-parallel via the worker pool described in
-[Parallel Card Processing](parallel-card-processing.md). The runtime
-`ConflictTracker` remains the final safety net for anything the planner
-missed (e.g., a card with no description, no architect plan, and no
-history signal).
+The scheduler consumes the footprint, not the pair list: each worker
+computes `card_footprint()` from the description it already fetched (no
+extra adapter calls), unions it into the card's prediction, and lets the
+`ConflictTracker` serialize overlapping cards as they are dispatched.
+Non-conflicting cards keep running in true parallel via the worker pool
+described in [Parallel Card Processing](parallel-card-processing.md).
+Explicitly linked cards don't need special handling there: the
+dependency check inside `process_card` skips the blocked card.
 
 When `config.max_concurrent_cards == 1` (sequential mode) or the
-runner does not opt into parallel dispatch, the detector's output is
-unused — there is nothing to parallelize, so the implicit-conflict
-layer becomes a no-op.
+runner does not opt into parallel dispatch, there is nothing to
+parallelize, so the implicit-conflict layer is a no-op.
 
 ## API
 
+### `sortafit.conflict.card_footprint(card_key, description, config) -> set[str]`
+
+The footprint the parallel dispatcher unions into a card's predicted
+files when `CONFLICT_PREVENTION` is on: description path mentions, the
+architect plan's `Files:` line (or its path mentions), and
+`extract_files_from_history()`. Pure function of the already-fetched
+description — no adapter calls.
+
+### `sortafit.conflict.files_overlap(set_a, set_b) -> set[str]`
+
+Glob-aware overlap between two footprints (identical paths, `fnmatch`
+in either direction, basename matches). Returns overlap descriptors;
+empty when disjoint. Used by `ConflictTracker(glob_aware=True)`.
+
+### `sortafit.conflict.parse_files_line(line) -> set[str] | None`
+
+Parses an architect-plan `Files: a, b, c` line (bullet or bare form):
+strips backticks and trailing punctuation, normalizes `\` to `/`, drops
+non-path tokens. Returns `None` when the line is not a `Files:` line.
+Shared by `extract_files_from_architect_plan()` and
+`runner_lib.predict_modified_files()`.
+
 ### `sortafit.conflict.detect_conflicts(cards, adapter, config) -> list[tuple[str, str, str]]`
 
-Main entry point. Returns the list of card pairs that must be
-serialized.
+Pairwise analysis helper (not called by the dispatcher). Returns the list
+of card pairs whose footprints overlap.
 
 Each entry is `(card_a, card_b, reason)` where:
 
@@ -328,15 +383,17 @@ descriptions touch the same file. No `conflict_detected` or
 CONFLICT_PREVENTION=false
 ```
 
-After startup, `config.conflict_prevention` is `False` and every call
-to `detect_conflicts()` short-circuits to `[]` without writing any
-events. The runtime `ConflictTracker` still serializes live overlaps
-between in-flight cards.
+After startup, `config.conflict_prevention` is `False`: the dispatcher no
+longer adds the footprint and the `ConflictTracker` compares predictions
+by exact path only, and every call to `detect_conflicts()` short-circuits
+to `[]` without writing any events. The `ConflictTracker` still
+serializes cards whose Relevant Files overlap, and still serializes
+"unknown" cards against everything.
 
 ## Related Features
 
 - [Parallel Card Processing](parallel-card-processing.md) — the worker
-  pool and runtime `ConflictTracker` that consume the planner's output.
+  pool and runtime `ConflictTracker` that consume the footprint.
 - [Dependency Detection & Branch Chaining](dependency-detection.md) —
   explicit Jira link / parent / label dependency handling. Pairs
   already covered by an explicit blocking link are excluded here.

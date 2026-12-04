@@ -4,7 +4,7 @@
 
 When the Claude Code CLI returns a rate-limit error, Sorta.Fit pauses the polling loop until the limit resets and then resumes automatically. The flow has three pieces:
 
-1. **Detection** — `sortafit/claude.py` recognises rate-limit signals in Claude's stderr/stdout (exit code `2`, or text patterns like `"rate limit"`, `"too many requests"`, `"hit your limit"`).
+1. **Detection** — `sortafit/claude.py` recognises the CLI's own usage-limit messages (`"You've hit your limit · resets …"`, `"Claude AI usage limit reached|<epoch>"`, `API Error: 429`, `rate_limit_error`) in stderr, an error `result` event, or a CLI-generated (`<synthetic>`) message — never in the model's narration — and `run_claude()` returns `2`.
 2. **Reset-time parsing** — `parse_rate_limit_reset()` extracts the wall-clock reset time and named timezone from messages like `"resets 1:30pm (America/Los_Angeles)"` and converts them to a Unix epoch.
 3. **Sleep-until-reset** — the main loop persists the parsed epoch to `.rate-limited` and `_sleep_until_reset()` blocks the loop until the window expires, with a verify-loop that re-checks the wall clock so the next cycle never starts before the reset.
 
@@ -12,21 +12,27 @@ This document describes how the parser, the persistence file, and the sleep beha
 
 ## Detection
 
-`run_claude()` in `sortafit/claude.py` shells out to `claude -p --verbose --output-format stream-json` and inspects both the process exit code and the captured text:
+`run_claude()` in `sortafit/claude.py` shells out to `claude -p --verbose --output-format stream-json` and returns:
 
-- Exit code `0` — success.
-- Exit code `1` — generic failure.
-- Exit code `2` — rate limit (returned to the caller).
+- `0` — success (the final `result` event's text is written to the result file).
+- `1` — failure: non-zero CLI exit, a `result` event flagged `is_error`, a run that ended without a `result` event, a missing CLI, or a timeout (`CLAUDE_TIMEOUT_MINUTES`).
+- `2` — rate limit.
+- `3` — non-progress abort (the model repeated itself with no tool use).
 
-In addition to exit code `2`, `run_claude()` scans both stderr and the assistant's text output against `_RATE_LIMIT_RE`:
+When the run failed, `run_claude()` checks **only CLI-originated text** against `_RATE_LIMIT_RE`:
+
+- the CLI's stderr,
+- the final `result` event's text when it is flagged `is_error` (or its `subtype` starts with `error`),
+- assistant messages the CLI generated itself (`"model": "<synthetic>"` — API errors and usage-limit notices).
 
 ```
-rate.limit | too.many.requests | usage.limit | capacity | throttl | hit your limit
+usage limit reached | hit your (usage )?limit | limit reached [|·∙•]
+| rate_limit_error | API Error: 429
 ```
 
-If either stream matches, the call is reclassified as a rate limit (return code `2`) even if Claude exited with `1`. This catches messages Claude embeds in its conversational output rather than stderr.
+The model's own narration is never scanned, and generic words (`rate limit`, `too many requests`, `capacity`, `throttle`) are deliberately not matched: an ordinary failure on a card *about* rate limiting used to be reclassified as a rate limit, raising `ClaudeRateLimited`, ending the cycle and stalling that lane on every retry.
 
-When a rate limit is detected, `run_claude()` calls `parse_rate_limit_reset()` on the combined stderr+stdout text and stores the epoch in `_last_rate_limit_reset`, accessed via `get_rate_limit_reset()`.
+When a rate limit is detected, `run_claude()` parses the reset time from the same text — the `usage limit reached|<epoch>` form directly, otherwise `parse_rate_limit_reset()` — and stores it in the calling thread's state, read via `get_rate_limit_reset()`. (Run state is thread-local, so parallel workers never read each other's values.)
 
 ## Reset-Time Parsing
 
@@ -100,7 +106,7 @@ The file format is intentionally simple: a single line containing the Unix epoch
 
 The function:
 
-1. Reads `reset_epoch` from `.rate-limited`. If absent, falls through to the next poll interval without sleeping.
+1. Reads `reset_epoch` from `.rate-limited`. If no reset time is available (file absent or unparseable), it logs `"No reset time available. Waiting N minutes."` and sleeps `POLL_INTERVAL_IDLE` seconds (900 when that is `0`) rather than racing straight into another rate-limited cycle, then returns.
 2. Formats the reset time in **both** the operator's local timezone and UTC so a timezone mismatch is visible to the operator before sleeping.
 3. Logs an entry line: `"Rate-limited sleep starting. Reset epoch=<epoch> (local: HH:MM <local_tz> / HH:MM UTC). Sleeping <minutes>m."`
 4. Enters a verify-loop: sleep, then re-check `time.time() >= reset_epoch`. If the wake-up came back early (clock skew, signal-interrupted sleep, short sleep on some platforms), it sleeps the remaining delta rather than racing the next cycle straight into another rate-limit hit.
@@ -125,17 +131,17 @@ Every runner that invokes Claude flows through `BaseRunner._render_and_run_claud
 3. The main loop (`run_loop` in `loop.py`) catches `ClaudeRateLimited`, marks the cycle as rate-limited, logs `cycle_completed` with `outcome="rate_limited"`, and stops invoking the remaining runners for the cycle.
 4. On the next iteration of the loop, `_sleep_until_reset()` runs and the loop pauses until the reset.
 
-Cards that were already in flight stay in their current lane; they are picked up again when the loop resumes.
+Cards that were already in flight stay in their current lane; they are picked up again when the loop resumes. With parallel processing (`MAX_CONCURRENT_CARDS > 1`), sibling workers that are still fetching or waiting on the conflict tracker stop without running Claude once one worker hits the limit (see [Parallel Card Processing](parallel-card-processing.md)).
 
 ## Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `POLL_INTERVAL_ACTIVE` | `300` | Seconds between cycles when work was found. Used by the loop's normal sleep, not by the rate-limit pause. |
-| `POLL_INTERVAL_IDLE` | `900` | Seconds between cycles when no work was found. Same — not used during a rate-limit pause. |
-| `POLL_INTERVAL` | `3600` | Legacy fallback used when `_sleep_until_reset()` is called with no parsed epoch on file. |
+| `POLL_INTERVAL_IDLE` | `900` | Seconds between cycles when no work was found. Also the rate-limit pause length when no reset time is available (`_sleep_until_reset()` with no epoch on file); `0` falls back to 900 seconds for that pause. |
+| `CLAUDE_TIMEOUT_MINUTES` | `60` | Wall-clock limit for one Claude run; `0` = no limit. A timed-out run is killed and fails the card (return `1`) — it is not treated as a rate limit. |
 
-There are no env vars that control the rate-limit pause directly — the loop sleeps for exactly the window Claude reports, plus any verify-loop remainder.
+When a reset time is known, the loop sleeps for exactly the window Claude reports, plus any verify-loop remainder; no env var changes that.
 
 ### Runtime dependency
 
@@ -154,7 +160,7 @@ Parse a Claude rate-limit message and return the reset epoch.
 
 ### `get_rate_limit_reset() -> int | None`
 
-Module-level accessor for the most recent reset epoch parsed by `run_claude()`. Read by `BaseRunner._render_and_run_claude` to populate the rate-limit file.
+Accessor for the reset epoch parsed by the calling thread's most recent `run_claude()` (thread-local). Read by `BaseRunner._render_and_run_claude` to populate the rate-limit file.
 
 ### `set_rate_limited(sorta_root: str, reset_epoch: int | None = None) -> None`
 
@@ -170,7 +176,7 @@ Read the epoch from the rate-limit file. Returns `None` if the file is absent or
 
 ### `_sleep_until_reset(config: Config) -> None`
 
-Loop primitive that sleeps until the rate-limit window expires. Logs reset times in both local and UTC, runs a verify-loop on wake-up, and clears the rate-limit file at the end.
+Loop primitive that sleeps until the rate-limit window expires. Logs reset times in both local and UTC, runs a verify-loop on wake-up, and clears the rate-limit file at the end. With no reset time on file it sleeps `POLL_INTERVAL_IDLE` (900 seconds if that is `0`) instead.
 
 ## Examples
 
@@ -230,6 +236,7 @@ After installing `tzdata` (`pip install tzdata`) and restarting the loop, the wa
 ## Known Limitations
 
 - **DST off-by-one** — when the parsed wall-clock falls inside a DST transition, `fold=0` means the reset epoch can be off by at most one hour twice a year. This is acceptable for rate-limit windows; sleep ends at most one hour late or early.
-- **Single-format parser** — only `resets <time> (<timezone>)` is recognised. Other phrasings (e.g., `"try again at 13:30 PT"`) fall back to the 30-minute default in `set_rate_limited`.
+- **Two reset formats** — only `resets <time> (<timezone>)` and the `usage limit reached|<epoch>` suffix are recognised. Other phrasings (e.g., `"try again at 13:30 PT"`) fall back to the 30-minute default in `set_rate_limited`.
+- **Specific phrasing only** — a usage-limit message the CLI words differently from the patterns above is treated as an ordinary failure (`1`), not a rate limit. This trade-off is deliberate: a false positive stalls a lane indefinitely, a false negative only fails one card.
 - **No backoff scaling** — the loop sleeps exactly until the parsed reset; consecutive rate-limit hits do not increase the wait beyond what Claude reports.
 - **File format is single-epoch** — `.rate-limited` stores only the epoch, not the originally parsed timezone. Display formatting at log time uses the operator's local timezone and UTC. Recovering the parsed zone after a restart is not supported.

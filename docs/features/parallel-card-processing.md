@@ -39,27 +39,31 @@ poll cycle
                                         cache so process_card reuses them)
                 wait_and_register  -> atomically: blocks until predicted files
                                        are clear of every in-flight card, then
-                                       registers (issue_key, predicted_files)
+                                       registers (issue_key, predicted_files);
+                                       gives up if the batch hit a rate limit
                 process_card       -> existing per-card logic, in its own worktree
                 emit card_processed event       (so partial-batch state is
                                                  consistent with the event log
                                                  even if a sibling worker
                                                  raises ClaudeRateLimited)
                 release card       -> wakes up any worker waiting on this set
-       -> propagate ClaudeRateLimited (cancels remaining workers)
+       -> propagate ClaudeRateLimited (stops waiting/pending workers)
 ```
 
-Predicted files come from parsing the architect plan's `## Relevant Files` block (and the refined spec's "Relevant files" Technical Context bullets) attached to the card. When prediction returns no recognizable block, the card is treated as "unknown" and serialized conservatively against everything in flight — better safe than racing.
+Predicted files come from parsing the architect plan's `## Relevant Files` block — its path bullets plus the `- Files: a, b, c` contract line — and the refined spec's "Relevant files" Technical Context bullets attached to the card. When prediction returns no recognizable block, the card is treated as "unknown" and serialized conservatively against everything in flight — better safe than racing.
+
+With `CONFLICT_PREVENTION=true` (the default), each card's prediction is widened with its [implicit-conflict footprint](implicit-conflict-detection.md) — paths mentioned in the description, the architect plan's `Files:` line, and the history hook — and the tracker compares predictions glob-aware (`sortafit/runners/*.py` overlaps `sortafit/runners/code.py`). An unknown prediction stays unknown. With `CONFLICT_PREVENTION=false`, only the Relevant Files prediction and exact-path overlap apply.
 
 ### Behavior Details
 
 - **Worktree isolation.** Each worker calls `runner_lib.setup_worktree()`, which keys the worktree directory by `issue_key` (e.g. `.worktrees/SF-41`). Concurrent `git worktree add` calls are internally serialized by git's `index.lock`; no application-level lock needed.
 - **Sequential identity.** When `MAX_CONCURRENT_CARDS == 1` (or the runner doesn't `supports_parallel`), `BaseRunner.run()` calls `_run_batch_sequential()` — the exact same code path as before. No `ThreadPoolExecutor`, no log prefixing, byte-for-byte identical output.
 - **Log attribution.** Worker output is prefixed with the card's `issue_key` (`[SF-41] Implementing: ...`) via a thread-local context. The sequential path leaves the prefix unset.
+- **Per-thread Claude state.** `run_claude()` keeps the last run's usage, stderr, rate-limit reset and non-progress blocker in a `threading.local`, so `get_last_usage()` / `get_last_stderr()` / `get_rate_limit_reset()` / `get_last_blocker()` always describe the calling worker's own run. Each card runs entirely on one worker thread.
 - **Event logging.** `events.py` uses a module-level `threading.Lock` so `log_event` writes don't interleave under concurrent appends. `card_processed`, `claude_started`, `claude_completed`, `runner_started`, `runner_completed` events all carry the correct `card_key` even when emitted from worker threads. The parallel path emits `card_processed` from the worker right after `process_card` returns, so a card that completes successfully before a sibling worker hits a rate limit still has its event on disk.
 - **No double-fetch.** The dispatcher pre-fetches each card's description and comments once to feed the file-overlap predictor, then stashes them in a thread-local cache. The runner's `process_card` reads them via `_get_card_description` / `_get_card_comments` instead of re-issuing adapter calls. With `MAX_CONCURRENT_CARDS=4` and four cards, that's four (not eight) description fetches per batch.
 - **Conflict serialization.** When a candidate card overlaps any in-flight card's predicted files, the worker blocks on a condition variable and a single `cards_serialized_for_conflict` event is logged listing the conflicting `card_key`(s) and the overlapping file list.
-- **Rate limiting.** A `ClaudeRateLimited` raised by any worker stops new dispatches: pending futures are cancelled, in-flight workers complete their current card, and the exception propagates to the loop's existing rate-limit handler.
+- **Rate limiting.** A `ClaudeRateLimited` raised by any worker sets a shared stop flag *before* that worker releases its tracker slot. Workers still fetching, or blocked in `wait_and_register` behind another card, then return without running Claude (no outcome, no event — the card stays in its lane for the next cycle); pending futures are cancelled; workers already inside `process_card` complete their current card; and the exception propagates to the loop's existing rate-limit handler.
 - **Per-card exceptions.** Anything other than `ClaudeRateLimited` is converted to `_DispatchOutcome("failed", failure_category)` per worker; remaining workers keep running, matching today's `BaseRunner` behavior.
 - **Pool capping.** Pool size is `min(max_concurrent_cards, batch_size)` — a 1-card batch with `MAX_CONCURRENT_CARDS=8` spins up just one worker.
 - **Rate-limit file races.** `set_rate_limited()` is now idempotent: if a future epoch is already recorded, only later epochs overwrite it. Multiple workers hitting the limit at the same instant won't ping-pong the file.
@@ -97,19 +101,28 @@ The safe, atomic operation that concurrent callers should use is
 in-flight entry, then registers it under the same lock so two workers
 with overlapping predictions can never both pass the gate.
 
+`ConflictTracker(glob_aware=True)` (what `dispatch_cards` builds when
+`CONFLICT_PREVENTION` is on) also treats glob/basename matches as
+overlaps via `conflict.files_overlap()`; the default compares exact
+paths.
+
 ```python
+import threading
 from sortafit.concurrency import ConflictTracker
 
 tracker = ConflictTracker()
+stop = threading.Event()
 
 # Atomic: blocks until clear, then registers. Returns the list of
 # conflicts observed on the first check (empty when the card cleared
-# immediately). Use that to emit the serialization event.
-conflicts = tracker.wait_and_register("SF-41", {"sortafit/config.py"})
-try:
-    ...  # do the work for SF-41
-finally:
-    tracker.release("SF-41")
+# immediately). Use that to emit the serialization event. Returns None
+# -- without registering -- if ``abort`` is set while waiting.
+conflicts = tracker.wait_and_register("SF-41", {"sortafit/config.py"}, abort=stop)
+if conflicts is not None:
+    try:
+        ...  # do the work for SF-41
+    finally:
+        tracker.release("SF-41")
 ```
 
 The lower-level primitives `register()`, `release()`, `can_start()`, and
@@ -131,7 +144,11 @@ Worker-pool driver used by `BaseRunner._run_batch_parallel()`. Most users won't 
 
 ### `sortafit.runner_lib.predict_modified_files(description, comments)`
 
-Best-effort parser for the architect plan's `## Relevant Files` heading and the refined spec's "Relevant files" Technical Context bullets (whether rendered as a markdown heading like `## Relevant Files` or as a parent bullet `- Relevant files:` with sub-bullets nested underneath). Returns a `set[str]` of POSIX-normalized paths or `None` when no recognizable block was found.
+Best-effort parser for the architect plan's `## Relevant Files` heading and the refined spec's "Relevant files" Technical Context bullets (whether rendered as a markdown heading like `## Relevant Files` or as a parent bullet `- Relevant files:` with sub-bullets nested underneath). The architect's `- Files: a, b, c` contract line is split into its paths with `conflict.parse_files_line()` (it used to yield a bogus path `"Files"` that made every pair of architected cards "overlap"). Returns a `set[str]` of POSIX-normalized paths or `None` when no recognizable block was found.
+
+### `BaseRunner._predict_files(issue_key, description, comments)`
+
+What the dispatcher calls per card: `predict_modified_files()`, plus the `conflict.card_footprint()` union when `CONFLICT_PREVENTION` is on (never for an unknown/`None` prediction). Runners may override it but must keep the contract (`set[str]` or `None`).
 
 ## Examples
 
@@ -162,6 +179,6 @@ A card that has not been through the architect runner has no `## Relevant Files`
 ## Related Features
 
 - [Parallel Queue](parallel-queue.md) — card scheduler that orders the per-batch list so the highest-priority cards are dispatched first.
-- [Implicit Conflict Detection](implicit-conflict-detection.md) — the upfront pair-level planner (`sortafit/conflict.py`) that classifies cards as conflicting *before* the worker pool dispatches them. Complements the runtime `ConflictTracker` described above.
+- [Implicit Conflict Detection](implicit-conflict-detection.md) — the file footprint (`sortafit/conflict.py`) that `CONFLICT_PREVENTION` adds to each card's prediction, so cards mentioning the same files serialize in the `ConflictTracker` described above.
 - [Diff Size Limits](diff-size-limits.md) — another runner output guardrail.
 - [Event Logging](event-logging.md) — `cards_serialized_for_conflict` schema.

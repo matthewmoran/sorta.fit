@@ -149,13 +149,37 @@ def _classify_code_failure(stderr: str) -> FailureCategory:
     return FailureCategory.UNKNOWN
 
 
+def _field_re(name: str, value: str) -> re.Pattern[str]:
+    """Regex for a review field label in any of the formats reviewers use.
+
+    Matches ``**Name**: v``, ``**Name:** v``, ``**Name** — v`` (the format
+    ``prompts/review.md`` asks for) and plain ``Name: v``, optionally after
+    a list bullet.
+    """
+    return re.compile(
+        r"(?:^|[\s>*-])"                     # line start, bullet or space
+        r"(?:\*\*" + name + r"\*\*\s*[:—–-]"  # **Name**: / **Name** —
+        r"|\*\*" + name + r"\s*:\*\*"         # **Name:**
+        r"|\b" + name + r"\s*:)"              # Name:
+        r"\s*" + value,
+        re.IGNORECASE,
+    )
+
+
+_SEVERITY_RE = _field_re("Severity", r"\**\s*(Critical|Warning|Suggestion)\b")
+_WHAT_RE = _field_re("What", r"(.*)")
+_FIX_RE = _field_re("Fix", r"(.*)")
+
+
 def _extract_issue_blocks(
     review_body: str,
 ) -> list[tuple[str, str]]:
     """Extract (severity, combined_text) tuples from structured review blocks.
 
-    Looks for **Severity**: <level> patterns and collects the surrounding
-    What/Fix text for classification.
+    Looks for ``Severity`` fields (``**Severity**: <level>``,
+    ``**Severity:** <level>``, ``**Severity** — <level>`` or plain
+    ``Severity: <level>``) and collects the following What/Fix text for
+    classification.
     """
     blocks: list[tuple[str, str]] = []
     lines = review_body.splitlines()
@@ -164,10 +188,7 @@ def _extract_issue_blocks(
     current_text_parts: list[str] = []
 
     for line in lines:
-        sev_match = re.search(
-            r"\*\*Severity\*\*\s*[:—-]\s*(Critical|Warning|Suggestion)",
-            line, re.IGNORECASE,
-        )
+        sev_match = _SEVERITY_RE.search(line)
         if sev_match:
             if current_severity and current_text_parts:
                 blocks.append((current_severity, " ".join(current_text_parts)))
@@ -176,8 +197,8 @@ def _extract_issue_blocks(
             continue
 
         if current_severity:
-            what_match = re.search(r"\*\*What\*\*\s*[:—-]\s*(.*)", line)
-            fix_match = re.search(r"\*\*Fix\*\*\s*[:—-]\s*(.*)", line)
+            what_match = _WHAT_RE.search(line)
+            fix_match = _FIX_RE.search(line)
             if what_match:
                 current_text_parts.append(what_match.group(1))
             elif fix_match:

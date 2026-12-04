@@ -1,4 +1,6 @@
 """Unit tests for sortafit.failure_classifier — failure category classification."""
+import pytest
+
 from sortafit.failure_classifier import (
     FailureCategory,
     classify_failure,
@@ -307,3 +309,32 @@ class TestClassifyCodeFailure:
 
     def test_empty_stderr(self):
         assert _classify_code_failure("") == FailureCategory.UNKNOWN
+
+
+class TestSeverityFormats:
+    """Bug 14: reviewers write ``**Severity:**`` and plain ``Severity:`` too."""
+
+    @pytest.mark.parametrize("sev,what", [
+        ("- **Severity:** Warning", "- **What:** Variable naming is inconsistent"),
+        ("- Severity: Warning", "- What: Variable naming is inconsistent"),
+        ("- **Severity**: Warning", "- **What**: Variable naming is inconsistent"),
+        ("- **Severity** — Warning", "- **What** — Variable naming is inconsistent"),
+    ])
+    def test_style_issue_detected_in_all_formats(self, sev, what):
+        body = f"### 1. Naming\n{sev}\n{what}\n- **Fix:** rename it\n"
+        assert classify_failure(review_body=body) == FailureCategory.REVIEW_REJECTION_STYLE
+
+    def test_suggestion_only_with_colon_inside_bold_is_style(self):
+        body = (
+            "- **Severity:** Suggestion\n"
+            "- **What:** Consider adding a helper for the null check\n"
+        )
+        assert classify_failure(review_body=body) == FailureCategory.REVIEW_REJECTION_STYLE
+
+    def test_logic_issue_with_colon_inside_bold(self):
+        body = (
+            "- **Severity:** Critical\n"
+            "- **What:** SQL injection vulnerability in the query builder\n"
+            "- **Fix:** use parameterized queries\n"
+        )
+        assert classify_failure(review_body=body) == FailureCategory.REVIEW_REJECTION_LOGIC

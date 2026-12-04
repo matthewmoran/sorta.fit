@@ -9,8 +9,10 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path
 
+from sortafit.adapters.base import is_bot_comment
 from sortafit.claude import get_last_usage, run_claude
 from sortafit.config import Config
+from sortafit.conflict import parse_files_line
 from sortafit.events import log_event
 from sortafit.pricing import estimate_cost, format_cost, is_byok_active
 from sortafit.utils import find_gh, log_error, log_info, log_warn
@@ -29,6 +31,40 @@ class SetupCommandError(WorktreeSetupError):
     exited non-zero. Distinct from a worktree-creation failure so the runner
     can explain that the toolchain, not git, is the problem.
     """
+
+
+class BranchSyncError(WorktreeSetupError):
+    """The card branch could not be brought up to date with ``origin/<branch>``.
+
+    Raised when someone else pushed to the PR branch and merging their
+    commits into the local branch conflicts. The merge is aborted and the
+    worktree removed; ``str(exc)`` tells the operator what to resolve. Left
+    alone, the runner's push would be rejected as non-fast-forward every
+    cycle (re-running Claude each time).
+    """
+
+
+# Default Claude wall-clock timeout when Config has no (valid)
+# ``claude_timeout_minutes``.
+DEFAULT_CLAUDE_TIMEOUT_MINUTES = 60
+
+
+def claude_timeout_seconds(config) -> float | None:
+    """Claude run timeout in seconds from ``config.claude_timeout_minutes``.
+
+    ``CLAUDE_TIMEOUT_MINUTES`` (default 60); ``0`` or negative means no
+    limit (``None``). A missing field, missing config or unparseable value
+    falls back to the 60-minute default so a stuck CLI can never hold
+    ``.automation.lock`` forever.
+    """
+    raw = getattr(config, "claude_timeout_minutes", DEFAULT_CLAUDE_TIMEOUT_MINUTES)
+    try:
+        minutes = float(raw)
+    except (TypeError, ValueError):
+        minutes = float(DEFAULT_CLAUDE_TIMEOUT_MINUTES)
+    if minutes <= 0:
+        return None
+    return minutes * 60
 
 
 # Comment marker appended to every deterministic-failure card comment. The
@@ -138,25 +174,80 @@ def write_permission_error_message(repo_root: str, missing: list[str]) -> str:
     )
 
 
+# A comment block in an adapter-formatted thread starts with a bare ``---``
+# line followed by ``Author:`` (see the adapters' ``get_card_comments``).
+_COMMENT_BOUNDARY_RE = re.compile(r"(?m)^---[ \t]*\r?\n(?=Author: )")
+
+
+def _split_comment_bodies(thread: str) -> list[str]:
+    """Split an adapter-formatted comment thread into bodies, oldest first.
+
+    Strips each block's ``Author:`` / ``Date:`` header. Text without that
+    framing comes back as a single body.
+    """
+    pieces = _COMMENT_BOUNDARY_RE.split(thread)
+    if len(pieces) == 1:
+        return [thread]
+    bodies: list[str] = []
+    for i, piece in enumerate(pieces):
+        lines = piece.split("\n")
+        idx = 0
+        if i > 0:
+            if lines and lines[0].startswith("Author: "):
+                idx = 1
+            if idx < len(lines) and lines[idx].startswith("Date: "):
+                idx += 1
+        body = "\n".join(lines[idx:]).strip("\r\n")
+        if i == 0 and not body.strip():
+            continue
+        bodies.append(body)
+    return bodies
+
+
+def _has_user_commentary(body: str) -> bool:
+    """True when ``body`` holds a ``---`` user-commentary line (CLAUDE.md)."""
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("---") and stripped.strip("-").strip():
+            return True
+    return body.lstrip().startswith("---")
+
+
 def is_deterministically_blocked(comments: str | None) -> bool:
     """True when the last deterministic-block marker has no newer human reply.
 
     The runners post ``DETERMINISTIC_BLOCK_MARKER`` when a card fails for a
     reason that will repeat identically (missing write permission, setup
     command failure, or the model stalling with no progress). On the next cycle
-    they call this to avoid burning tokens re-running the same failure. A
-    card-commentary line (starting ``---`` — the human-reply convention from
-    CLAUDE.md) appearing after the marker un-blocks the card.
+    they call this to avoid burning tokens re-running the same failure.
+
+    The thread is parsed per comment (adapters frame each comment with a bare
+    ``---`` line + ``Author:``/``Date:`` header, so a raw "line starts with
+    ``---``" test would treat *every* later comment as a reply). The card is
+    un-blocked only by a later comment that is not one of Sorta's own
+    (``is_bot_comment``) and carries a ``---`` user-commentary line -- the
+    human-reply convention from CLAUDE.md. Unframed text is treated as one
+    comment: a ``---`` line with text after the marker un-blocks it.
     """
     if not comments or not isinstance(comments, str):
         return False
-    marker_pos = comments.rfind(DETERMINISTIC_BLOCK_MARKER)
-    if marker_pos == -1:
+    if DETERMINISTIC_BLOCK_MARKER not in comments:
         return False
-    # Text after the marker line; a human ``---`` reply here means proceed.
-    tail = comments[marker_pos:].splitlines()[1:]
-    for line in tail:
-        if line.lstrip().startswith("---"):
+    bodies = _split_comment_bodies(comments)
+    marker_idx = max(
+        i for i, body in enumerate(bodies) if DETERMINISTIC_BLOCK_MARKER in body
+    )
+    # Same comment (unframed text): lines after the marker.
+    marker_body = bodies[marker_idx]
+    tail = marker_body[marker_body.rfind(DETERMINISTIC_BLOCK_MARKER):]
+    for line in tail.splitlines()[1:]:
+        stripped = line.strip()
+        if stripped.startswith("---") and stripped.strip("-").strip():
+            return False
+    for body in bodies[marker_idx + 1:]:
+        if is_bot_comment(body):
+            continue
+        if _has_user_commentary(body):
             return False
     return True
 
@@ -479,7 +570,15 @@ def runner_transition(
     config: Config,
     adapter,
 ) -> None:
-    """Transition a card to a target status. Port of runner_transition()."""
+    """Transition a card to a target status. Port of runner_transition().
+
+    Passes ``target_status`` through to ``adapter.transition`` so adapters
+    whose transition IDs are workflow-specific (Jira) can pick the
+    transition that actually reaches the target. Adapter writes raise on
+    failure; the error is logged, recorded as a ``card_transition_failed``
+    event and re-raised so the runner fails the card -- it is never
+    reported as "moved to ...".
+    """
     if not target_status:
         log_info(f"Done: {issue_key} {verb} (no transition configured)")
         log_event("card_transitioned", config, card_key=issue_key, target_status="", transition_configured="false")
@@ -500,12 +599,105 @@ def runner_transition(
         return
 
     if transition_id:
-        adapter.transition(issue_key, transition_id)
+        try:
+            adapter.transition(issue_key, transition_id, target_status=target_status)
+        except Exception as exc:
+            log_error(
+                f"Could not move {issue_key} to {target_status} "
+                f"(transition {transition_id}): {exc}"
+            )
+            log_event("card_transition_failed", config, card_key=issue_key,
+                      target_status=target_status, error=str(exc)[:500])
+            raise
         log_info(f"Done: {issue_key} {verb} and moved to {target_status}")
         log_event("card_transitioned", config, card_key=issue_key, target_status=target_status, transition_configured="true")
     else:
         log_warn(f"No transition mapping found for status {target_status} — card {verb} but not moved. Add {transition_var} to your adapter config.")
         log_event("card_transitioned", config, card_key=issue_key, target_status=target_status, transition_configured="false")
+
+
+def _remote_branch_exists(git_dir: str, branch_name: str) -> bool:
+    """True when ``refs/remotes/origin/<branch_name>`` exists in ``git_dir``."""
+    result = subprocess.run(
+        ["git", "-C", git_dir, "rev-parse", "--verify", "--quiet",
+         f"refs/remotes/origin/{branch_name}"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    return result.returncode == 0
+
+
+def _fetch_remote_branch(repo_root: str, branch_name: str) -> bool:
+    """Fetch ``origin/<branch_name>``; True when it exists on the remote.
+
+    A missing remote branch makes ``git fetch`` exit non-zero ("couldn't
+    find remote ref"), which simply means there is nothing to continue from.
+    """
+    result = subprocess.run(
+        ["git", "-C", repo_root, "fetch", "origin", branch_name],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    if result.returncode != 0:
+        return False
+    return _remote_branch_exists(repo_root, branch_name)
+
+
+def _sync_remote_branch(
+    issue_key: str,
+    branch_name: str,
+    repo_root: str,
+    card_worktree: str,
+) -> None:
+    """Merge ``origin/<branch_name>`` into the worktree's branch, if it exists.
+
+    The local ``claude/...`` branch is reused across cycles, but a teammate
+    (or another Sorta machine) may have pushed to the PR branch since. Without
+    this, the runner's push is rejected as non-fast-forward and Claude re-runs
+    every cycle. Fast-forwards when possible, otherwise creates a merge
+    commit (unpushed local commits are kept). Expects ``git fetch origin`` to
+    have run.
+
+    Raises:
+        BranchSyncError: the merge conflicted. The merge is aborted and the
+            worktree removed so the card fails cleanly with an actionable
+            message instead of running Claude on a branch that cannot be
+            pushed.
+    """
+    if not _remote_branch_exists(card_worktree, branch_name):
+        return
+    remote_branch = f"origin/{branch_name}"
+    merge = subprocess.run(
+        ["git", "-C", card_worktree, "merge", remote_branch, "--no-edit",
+         "-m", f"Merge {remote_branch} into {branch_name}"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    if merge.returncode == 0:
+        if "Already up to date" in (merge.stdout or ""):
+            log_info(f"Branch {branch_name} already contains {remote_branch}.")
+        else:
+            log_info(f"Synced {branch_name} with {remote_branch}.")
+        return
+
+    detail = ((merge.stdout or "") + (merge.stderr or "")).strip()
+    subprocess.run(
+        ["git", "-C", card_worktree, "merge", "--abort"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "-C", repo_root, "worktree", "remove", card_worktree, "--force"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    message = (
+        f"Sorta.Fit: the local branch {branch_name} has diverged from "
+        f"{remote_branch} and merging the remote commits produced a conflict, "
+        f"so the PR branch cannot be updated without losing work. Resolve it "
+        f"by hand (merge {remote_branch} into {branch_name} and push, or "
+        f"delete the local branch to continue from the remote), then move "
+        f"the card back to retry."
+    )
+    if detail:
+        message += f"\n\n{detail[:800]}"
+    log_error(f"Branch sync failed for {issue_key}: {remote_branch} conflicts with {branch_name}.")
+    raise BranchSyncError(message)
 
 
 def setup_worktree(
@@ -518,7 +710,18 @@ def setup_worktree(
 ) -> str | None:
     """Set up a git worktree for a card. Port of setup_worktree().
 
+    Reuses an existing local branch (rework), or continues from
+    ``origin/<branch_name>`` when only the remote has it, or creates the
+    branch from ``base_ref`` / ``origin/<GIT_BASE_BRANCH>``. Existing
+    branches are first synced with ``origin/<branch_name>`` (other people may
+    have pushed to the PR) and then have the base merged in.
+
     Returns worktree path on success, None on failure.
+
+    Raises:
+        BranchSyncError: merging ``origin/<branch_name>`` conflicted (the
+            worktree is removed; ``str(exc)`` is an actionable comment).
+        SetupCommandError: the dependency setup command failed.
     """
     protected = ["main", "master", "dev", "develop"]
     if branch_name in protected:
@@ -549,8 +752,24 @@ def setup_worktree(
     effective_base = base_ref or f"origin/{config.git_base_branch}"
 
     branch_existed = result.returncode == 0
+    remote_branch = f"origin/{branch_name}"
     if branch_existed:
         log_info(f"Branch {branch_name} already exists (retry/rework case).")
+    elif _fetch_remote_branch(repo_root, branch_name):
+        # The PR branch exists on the remote but not locally (opened from
+        # another machine, or the local branch was deleted). Continue from
+        # it -- starting over from base would produce a push the remote
+        # rejects as non-fast-forward.
+        log_info(f"Creating branch: {branch_name} from {remote_branch} (exists on the remote)")
+        result = subprocess.run(
+            ["git", "-C", repo_root, "branch", branch_name, remote_branch],
+            capture_output=True, text=True, encoding="utf-8"
+        )
+        if result.returncode != 0:
+            log_error(f"Could not create branch: {result.stderr}")
+            return None
+        # Treat like a rework so the base branch gets merged in below.
+        branch_existed = True
     else:
         log_info(f"Creating branch: {branch_name} from {effective_base}")
         result = subprocess.run(
@@ -575,7 +794,8 @@ def setup_worktree(
         log_error(f"Could not create worktree for {issue_key}")
         return None
 
-    # Merge base branch into existing branches to pick up upstream changes
+    # Bring existing branches up to date: first with the remote PR branch
+    # (someone may have pushed to it since our last cycle), then with base.
     if branch_existed:
         log_info(f"Merging {effective_base} into {branch_name}...")
         fetch_result = subprocess.run(
@@ -585,6 +805,9 @@ def setup_worktree(
         if fetch_result.returncode != 0:
             log_warn(f"Fetch failed: {fetch_result.stderr}")
         else:
+            _sync_remote_branch(
+                issue_key, branch_name, repo_root, card_worktree,
+            )
             merge_result = subprocess.run(
                 ["git", "-C", card_worktree, "merge", effective_base,
                  "--no-edit", "-m", f"Merge {effective_base} into {branch_name}"],
@@ -703,21 +926,38 @@ def run_claude_safe(
     runner_name: str = "",
     api_key: str = "",
     card_key: str = "",
+    *,
+    timeout_seconds: float | None = None,
+    disallowed_tools: list[str] | None = None,
 ) -> int:
     """Run Claude with cleanup on failure. Port of run_claude_safe().
+
+    Standalone helper for code outside ``BaseRunner`` (custom runners,
+    scripts). Built-in runners go through ``BaseRunner._render_and_run_claude``,
+    which renders the prompt (honouring the team-prompt cache) and applies
+    the same timeout / BYOK / usage-event handling.
 
     When BYOK is configured on ``config.anthropic_api_key``, the key is
     forwarded to ``run_claude()``.  An explicit
     ``api_key`` argument takes precedence for callers that need to override.
 
-    Returns 0=success, 1=error, 2=rate-limited.
+    ``timeout_seconds`` defaults to ``claude_timeout_seconds(config)``
+    (``CLAUDE_TIMEOUT_MINUTES``, 60 by default; 0 disables it).
+    ``disallowed_tools`` is passed through as ``--disallowedTools``.
+
+    Returns 0=success, 1=error, 2=rate-limited, 3=non-progress abort.
     """
     start_time = int(time.time())
     if config:
         log_event("claude_started", config, runner_name=runner_name)
 
     effective_key = api_key or (config.anthropic_api_key if config else "")
-    rc = run_claude(prompt_file, result_file, work_dir, agent, api_key=effective_key)
+    if timeout_seconds is None:
+        timeout_seconds = claude_timeout_seconds(config)
+    rc = run_claude(
+        prompt_file, result_file, work_dir, agent, api_key=effective_key,
+        timeout_seconds=timeout_seconds, disallowed_tools=disallowed_tools,
+    )
 
     if config:
         duration = int(time.time()) - start_time
@@ -832,8 +1072,10 @@ def predict_modified_files(
     """Best-effort prediction of which files a card is likely to touch.
 
     Parses the architect plan's ``## Relevant Files`` section (rendered as
-    bullets like ``- path/to/file.py -- ...``) and the refined spec's
-    "Relevant files" Technical Context bullets (often nested with backticks).
+    bullets like ``- path/to/file.py -- ...`` plus the ``- Files: a, b``
+    contract line, parsed by ``conflict.parse_files_line``) and the refined
+    spec's "Relevant files" Technical Context bullets (often nested with
+    backticks).
 
     Returns a set of POSIX-normalized paths, or ``None`` when no
     recognizable block was found. Callers treat ``None`` as "unknown" and
@@ -891,6 +1133,15 @@ def predict_modified_files(
             # A markdown heading ends the block.
             if line.lstrip().startswith("#"):
                 in_block = False
+                continue
+
+            # The architect plan's ``- Files: a, b`` contract line lists
+            # every path; parse it with the shared conflict-module parser
+            # (the bullet regex would otherwise yield a fake path "Files"
+            # that makes every pair of architected cards "overlap").
+            files_line = parse_files_line(line)
+            if files_line is not None:
+                paths.update(files_line)
                 continue
 
             match = bullet_re.match(line)
@@ -996,24 +1247,75 @@ def enforce_protected_paths(
     return True
 
 
+# Review states that set (or clear) a reviewer's verdict. COMMENTED and
+# PENDING reviews leave the reviewer's previous verdict in force, matching
+# GitHub's own reviewDecision semantics.
+_VERDICT_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+
+
+def _latest_review_states(reviews: list) -> dict[str, str]:
+    """Map each reviewer to their latest verdict (APPROVED / CHANGES_REQUESTED).
+
+    Reviews are ordered by ``submittedAt`` (stable for missing timestamps).
+    A DISMISSED review clears that reviewer's verdict.
+    """
+    entries = [r for r in reviews if isinstance(r, dict)]
+    entries.sort(key=lambda r: str(r.get("submittedAt") or ""))
+    latest: dict[str, str] = {}
+    for review in entries:
+        state = str(review.get("state") or "").upper()
+        if state not in _VERDICT_STATES:
+            continue
+        author = review.get("author")
+        login = author.get("login") if isinstance(author, dict) else author
+        login = str(login or "")
+        if state == "DISMISSED":
+            latest.pop(login, None)
+        else:
+            latest[login] = state
+    return latest
+
+
 def check_pr_review_state(pr_url: str, expected: str) -> bool:
-    """Check if a PR has a specific review state. Port of check_pr_review_state()."""
+    """Check if a PR has a specific review state. Port of check_pr_review_state().
+
+    Uses GitHub's ``reviewDecision`` when the repo reports one. When it is
+    empty (no required reviews configured), falls back to each reviewer's
+    *latest* verdict -- not just the last review on the PR, which let a later
+    approval from someone else hide an outstanding change request:
+
+    * ``APPROVED``: at least one approval and no outstanding
+      ``CHANGES_REQUESTED``.
+    * ``CHANGES_REQUESTED``: any reviewer's latest verdict requests changes.
+    * anything else: any reviewer's latest verdict equals ``expected``.
+    """
     gh_cmd = find_gh()
     result = subprocess.run(
         [gh_cmd, "pr", "view", pr_url, "--json", "reviewDecision", "--jq", ".reviewDecision"],
         capture_output=True, text=True, encoding="utf-8"
     )
-    state = result.stdout.strip()
+    state = (result.stdout or "").strip()
     if state == expected:
         return True
+    if state and state != "null":
+        return False
 
-    # Fallback: check reviews directly
-    if not state or state == "null":
-        result = subprocess.run(
-            [gh_cmd, "pr", "view", pr_url, "--json", "reviews", "--jq", ".reviews[-1].state"],
-            capture_output=True, text=True, encoding="utf-8"
-        )
-        if result.stdout.strip() == expected:
-            return True
+    # Fallback: compute the decision from the individual reviews.
+    result = subprocess.run(
+        [gh_cmd, "pr", "view", pr_url, "--json", "reviews"],
+        capture_output=True, text=True, encoding="utf-8"
+    )
+    if result.returncode != 0:
+        return False
+    try:
+        data = json.loads(result.stdout or "")
+    except ValueError:
+        return False
+    reviews = data.get("reviews") if isinstance(data, dict) else None
+    if not isinstance(reviews, list):
+        return False
 
-    return False
+    verdicts = set(_latest_review_states(reviews).values())
+    if expected == "APPROVED":
+        return "APPROVED" in verdicts and "CHANGES_REQUESTED" not in verdicts
+    return expected in verdicts

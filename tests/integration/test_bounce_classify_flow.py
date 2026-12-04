@@ -26,6 +26,30 @@ def _make_config(tmp_path, **overrides):
     return Config(**defaults)
 
 
+def _gh_stub(review_body, reviewed_oid="c2", head_oid="c2"):
+    """``subprocess.run`` stand-in answering each gh call with its own shape.
+
+    A single catch-all ``return_value`` (the review markdown for *every*
+    call) only passed because ``json.loads`` failed inside
+    ``_has_commits_after_last_review``. Answer that call with real JSON --
+    the last CHANGES_REQUESTED review was on the PR's current HEAD, i.e. no
+    rework since -- and the review-body query with the review text.
+    """
+    def _run(cmd, *args, **kwargs):
+        argv = [str(c) for c in cmd] if isinstance(cmd, list) else [str(cmd)]
+        if "reviews,commits" in argv:
+            payload = {
+                "reviews": [{"state": "CHANGES_REQUESTED",
+                             "commit": {"oid": reviewed_oid}}],
+                "commits": [{"oid": "c1"}, {"oid": head_oid}],
+            }
+            return MagicMock(returncode=0, stdout=json.dumps(payload), stderr="")
+        if "--jq" in argv and any("CHANGES_REQUESTED" in a for a in argv):
+            return MagicMock(returncode=0, stdout=review_body, stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+    return _run
+
+
 def _make_adapter():
     adapter = MagicMock()
     adapter.get_cards_in_status.return_value = []
@@ -66,7 +90,7 @@ class TestBounceClassifyRouteFlow:
              patch("subprocess.run") as mock_run, \
              patch("sortafit.runners.bounce.runner_transition") as mock_bounce_rt, \
              patch("sortafit.runner_lib.runner_transition") as mock_base_rt:
-            mock_run.return_value = MagicMock(returncode=0, stdout=review_body)
+            mock_run.side_effect = _gh_stub(review_body)
             runner = BounceRunner(config, adapter)
             result = runner.process_card("TEST-10")
 
@@ -118,7 +142,7 @@ class TestBounceClassifyRouteFlow:
              patch("sortafit.runners.bounce.check_pr_review_state", return_value=True), \
              patch("subprocess.run") as mock_run, \
              patch("sortafit.runners.bounce.runner_transition") as mock_transition:
-            mock_run.return_value = MagicMock(returncode=0, stdout=review_body)
+            mock_run.side_effect = _gh_stub(review_body)
             runner = BounceRunner(config, adapter)
             result = runner.process_card("TEST-20")
 
@@ -138,3 +162,28 @@ class TestBounceClassifyRouteFlow:
             if json.loads(l)["event"] == "bounce_triggered"
         ]
         assert bounce_events[0]["data"]["failure_category"] == "review_rejection_logic"
+
+    def test_rework_after_review_is_not_bounced(self, tmp_path):
+        """New commits after the CHANGES_REQUESTED review mean the PR needs
+        re-review, not another bounce. Only reachable when the reviews/commits
+        JSON actually parses."""
+        (tmp_path / ".sorta").mkdir(exist_ok=True)
+        adapter = _make_adapter()
+        adapter.get_card_title.return_value = "Reworked Card"
+        adapter.get_card_comments.return_value = (
+            "PR opened: https://github.com/o/r/pull/7\n"
+        )
+        config = _make_config(tmp_path)
+
+        with patch("sortafit.runners.bounce.find_gh", return_value="gh"), \
+             patch("sortafit.runners.bounce.check_pr_review_state", return_value=True), \
+             patch("subprocess.run") as mock_run, \
+             patch("sortafit.runners.bounce.runner_transition") as mock_transition:
+            mock_run.side_effect = _gh_stub("- **Severity**: Critical\n",
+                                            reviewed_oid="c1", head_oid="c2")
+            runner = BounceRunner(config, adapter)
+            result = runner.process_card("TEST-30")
+
+        assert result == "skipped"
+        mock_transition.assert_not_called()
+        adapter.add_comment.assert_not_called()

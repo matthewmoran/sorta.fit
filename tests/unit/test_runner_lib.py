@@ -57,7 +57,7 @@ class TestRunnerTransition:
         config = self._make_config(tmp_path, {"TRANSITION_TO_10070": "5"})
         adapter = MagicMock()
         runner_transition("TEST-1", "10070", "refined", config, adapter)
-        adapter.transition.assert_called_once_with("TEST-1", "5")
+        adapter.transition.assert_called_once_with("TEST-1", "5", target_status="10070")
 
     def test_target_without_mapping_warns(self, tmp_path):
         config = self._make_config(tmp_path)
@@ -69,13 +69,17 @@ class TestRunnerTransition:
         config = self._make_config(tmp_path, {"TRANSITION_TO_status_todo": "status:todo"})
         adapter = MagicMock()
         runner_transition("GH-1", "status:todo", "refined", config, adapter)
-        adapter.transition.assert_called_once_with("GH-1", "status:todo")
+        adapter.transition.assert_called_once_with(
+            "GH-1", "status:todo", target_status="status:todo",
+        )
 
     def test_status_with_hyphens_sanitized(self, tmp_path):
         config = self._make_config(tmp_path, {"TRANSITION_TO_f2b1c3d4_5678_9abc": "f2b1c3d4-5678-9abc"})
         adapter = MagicMock()
         runner_transition("ENG-1", "f2b1c3d4-5678-9abc", "refined", config, adapter)
-        adapter.transition.assert_called_once_with("ENG-1", "f2b1c3d4-5678-9abc")
+        adapter.transition.assert_called_once_with(
+            "ENG-1", "f2b1c3d4-5678-9abc", target_status="f2b1c3d4-5678-9abc",
+        )
 
     def test_emits_event_with_mapping(self, tmp_path):
         config = self._make_config(tmp_path, {"TRANSITION_TO_10070": "5"})
@@ -105,6 +109,56 @@ class TestRunnerTransition:
         )
         assert found
 
+
+    def test_adapter_failure_surfaces_and_is_not_reported_as_moved(self, tmp_path, capsys):
+        """Adapter writes raise on failure (Jira: no transition reaches the
+        target; Linear: success false; GitHub: label add failed). The error
+        must reach the runner as a card failure -- never "moved to ..."."""
+        config = self._make_config(tmp_path, {"TRANSITION_TO_10070": "5"})
+        adapter = MagicMock()
+        adapter.transition.side_effect = RuntimeError("no transition reaches 10070")
+        with pytest.raises(RuntimeError, match="no transition reaches 10070"):
+            runner_transition("TEST-1", "10070", "refined", config, adapter)
+        out = capsys.readouterr()
+        assert "moved to" not in out.out
+        assert "TEST-1" in out.err and "10070" in out.err
+        events_file = tmp_path / ".sorta" / "events.jsonl"
+        events = [
+            json.loads(line) for line in events_file.read_text().splitlines() if line
+        ] if events_file.exists() else []
+        assert not any(
+            e["event"] == "card_transitioned"
+            and e["data"].get("transition_configured") == "true"
+            for e in events
+        )
+        failed = [e for e in events if e["event"] == "card_transition_failed"]
+        assert failed and failed[0]["data"]["target_status"] == "10070"
+
+    def test_adapter_failure_fails_the_card_in_base_runner(self, tmp_path):
+        from sortafit.runners.base import BaseRunner
+
+        config = self._make_config(tmp_path, {"TRANSITION_TO_10070": "5"})
+        config.runner_refine_to = "10070"
+        adapter = MagicMock()
+        adapter.get_card_key.return_value = "TEST-1"
+        adapter.transition.side_effect = RuntimeError("success: false")
+
+        class _Runner(BaseRunner):
+            name = "refine"
+
+            def process_card(self, issue_key):
+                self._transition(issue_key, "refined")
+                return "success"
+
+        assert _Runner(config, adapter)._run_batch_sequential(["id-1"]) == 0
+        events = [
+            json.loads(line)
+            for line in (tmp_path / ".sorta" / "events.jsonl").read_text().splitlines()
+            if line
+        ]
+        processed = [e for e in events if e["event"] == "card_processed"]
+        assert processed[-1]["data"]["outcome"] == "failed"
+        assert "success: false" in processed[-1]["data"]["failure_detail"]
 
 class TestRunnerTransitionDryRun:
     def _make_config(self, tmp_path, transitions=None):
@@ -231,10 +285,13 @@ class TestExtractPrUrlRunnerLib:
     """Test the first-match mode used by runner-lib (vs last-match in utils)."""
 
     def test_single_url(self):
-        assert extract_pr_url("PR: https://github.com/owner/repo/pull/42", last=False) == "https://github.com/owner/repo/pull/42"
+        assert extract_pr_url("PR opened: https://github.com/owner/repo/pull/42", last=False) == "https://github.com/owner/repo/pull/42"
 
     def test_multiple_returns_first(self):
-        text = "First: https://github.com/owner/repo/pull/1\nSecond: https://github.com/owner/repo/pull/2"
+        text = (
+            "PR opened: https://github.com/owner/repo/pull/1\n"
+            "PR updated: https://github.com/owner/repo/pull/2"
+        )
         assert extract_pr_url(text, last=False) == "https://github.com/owner/repo/pull/1"
 
     def test_no_url(self):
@@ -254,6 +311,47 @@ class TestSetupWorktreeSafety:
             assert result is None
 
 
+def _git_dispatch(rules=(), calls=None):
+    """``subprocess.run`` stand-in for setup_worktree keyed on the command.
+
+    ``rules`` is a sequence of ``(substring, result)``; the first rule whose
+    substring appears in the space-joined command wins. Anything unmatched
+    succeeds with empty output. Keyed (not sequenced) so adding a git call
+    to setup_worktree doesn't silently shift every later response.
+    """
+    def _run(cmd, *args, **kwargs):
+        text = " ".join(str(c) for c in cmd) if isinstance(cmd, list) else str(cmd)
+        if calls is not None:
+            calls.append(cmd)
+        for needle, result in rules:
+            if needle in text:
+                return result
+        return MagicMock(returncode=0, stdout="", stderr="")
+    return _run
+
+
+def _rc(code, stdout="", stderr=""):
+    return MagicMock(returncode=code, stdout=stdout, stderr=stderr)
+
+
+# Rules for "branch does not exist locally or on the remote".
+_NEW_BRANCH = (
+    ("rev-parse --verify --quiet refs/remotes/origin/", _rc(1)),
+    ("rev-parse --verify", _rc(1)),
+    ("fetch origin claude/", _rc(128, stderr="couldn't find remote ref")),
+)
+
+# Rules for "local branch exists, no remote branch".
+_LOCAL_ONLY_BRANCH = (
+    ("rev-parse --verify --quiet refs/remotes/origin/", _rc(1)),
+    ("rev-parse --verify", _rc(0, stdout="abc123")),
+)
+
+
+def _cmd_with(calls, *parts):
+    return [c for c in calls if isinstance(c, list) and all(p in c for p in parts)]
+
+
 class TestSetupWorktreeBaseRef:
     """Tests for setup_worktree() with the base_ref parameter."""
 
@@ -271,17 +369,8 @@ class TestSetupWorktreeBaseRef:
     @patch("sortafit.runner_lib.subprocess.run")
     def test_uses_explicit_base_ref(self, mock_run, tmp_path):
         config = self._make_config(tmp_path)
-
-        # rev-parse returns nonzero (branch doesn't exist yet)
-        rev_parse_result = MagicMock(returncode=1, stdout="", stderr="")
-        # git branch creation succeeds
-        branch_result = MagicMock(returncode=0, stdout="", stderr="")
-        # worktree prune
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        # worktree add succeeds
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-
-        mock_run.side_effect = [rev_parse_result, branch_result, prune_result, add_result]
+        calls: list = []
+        mock_run.side_effect = _git_dispatch(_NEW_BRANCH, calls)
 
         setup_worktree(
             "TEST-1", "claude/TEST-1-feat", str(tmp_path),
@@ -289,20 +378,16 @@ class TestSetupWorktreeBaseRef:
             base_ref="origin/claude/PARENT-1-feature",
         )
 
-        # Verify git branch was called with the custom base_ref
-        branch_call = mock_run.call_args_list[1]
-        assert "origin/claude/PARENT-1-feature" in branch_call[0][0]
+        # Verify git branch was created from the custom base_ref
+        branch_calls = _cmd_with(calls, "branch", "claude/TEST-1-feat")
+        assert branch_calls
+        assert "origin/claude/PARENT-1-feature" in branch_calls[0]
 
     @patch("sortafit.runner_lib.subprocess.run")
     def test_defaults_to_base_branch_when_no_base_ref(self, mock_run, tmp_path):
         config = self._make_config(tmp_path)
-
-        rev_parse_result = MagicMock(returncode=1, stdout="", stderr="")
-        branch_result = MagicMock(returncode=0, stdout="", stderr="")
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-
-        mock_run.side_effect = [rev_parse_result, branch_result, prune_result, add_result]
+        calls: list = []
+        mock_run.side_effect = _git_dispatch(_NEW_BRANCH, calls)
 
         setup_worktree(
             "TEST-1", "claude/TEST-1-feat", str(tmp_path),
@@ -310,19 +395,14 @@ class TestSetupWorktreeBaseRef:
         )
 
         # Verify git branch was called with the default origin/main
-        branch_call = mock_run.call_args_list[1]
-        assert "origin/main" in branch_call[0][0]
+        branch_calls = _cmd_with(calls, "branch", "claude/TEST-1-feat")
+        assert "origin/main" in branch_calls[0]
 
     @patch("sortafit.runner_lib.subprocess.run")
     def test_base_ref_none_uses_default(self, mock_run, tmp_path):
         config = self._make_config(tmp_path)
-
-        rev_parse_result = MagicMock(returncode=1, stdout="", stderr="")
-        branch_result = MagicMock(returncode=0, stdout="", stderr="")
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-
-        mock_run.side_effect = [rev_parse_result, branch_result, prune_result, add_result]
+        calls: list = []
+        mock_run.side_effect = _git_dispatch(_NEW_BRANCH, calls)
 
         setup_worktree(
             "TEST-1", "claude/TEST-1-feat", str(tmp_path),
@@ -330,8 +410,8 @@ class TestSetupWorktreeBaseRef:
             base_ref=None,
         )
 
-        branch_call = mock_run.call_args_list[1]
-        assert "origin/main" in branch_call[0][0]
+        branch_calls = _cmd_with(calls, "branch", "claude/TEST-1-feat")
+        assert "origin/main" in branch_calls[0]
 
 
 class TestSetupWorktreeMergeBase:
@@ -351,20 +431,11 @@ class TestSetupWorktreeMergeBase:
     @patch("sortafit.runner_lib.subprocess.run")
     def test_merges_base_when_branch_exists(self, mock_run, tmp_path):
         config = self._make_config(tmp_path)
-
-        # rev-parse succeeds (branch already exists)
-        rev_parse_result = MagicMock(returncode=0, stdout="abc123", stderr="")
-        # worktree prune
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        # worktree add
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-        # git fetch
-        fetch_result = MagicMock(returncode=0, stdout="", stderr="")
-        # git merge
-        merge_result = MagicMock(returncode=0, stdout="Merge made", stderr="")
-
-        mock_run.side_effect = [rev_parse_result, prune_result, add_result,
-                                fetch_result, merge_result]
+        calls: list = []
+        mock_run.side_effect = _git_dispatch(
+            _LOCAL_ONLY_BRANCH + (("merge origin/dev", _rc(0, stdout="Merge made")),),
+            calls,
+        )
 
         setup_worktree(
             "TEST-1", "claude/TEST-1-feat", str(tmp_path),
@@ -372,21 +443,13 @@ class TestSetupWorktreeMergeBase:
         )
 
         # Verify merge was called with origin/dev
-        merge_call = mock_run.call_args_list[4]
-        assert "merge" in merge_call[0][0]
-        assert "origin/dev" in merge_call[0][0]
+        assert _cmd_with(calls, "merge", "origin/dev")
 
     @patch("sortafit.runner_lib.subprocess.run")
     def test_no_merge_for_new_branch(self, mock_run, tmp_path):
         config = self._make_config(tmp_path)
-
-        # rev-parse fails (branch doesn't exist)
-        rev_parse_result = MagicMock(returncode=1, stdout="", stderr="")
-        branch_result = MagicMock(returncode=0, stdout="", stderr="")
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-
-        mock_run.side_effect = [rev_parse_result, branch_result, prune_result, add_result]
+        calls: list = []
+        mock_run.side_effect = _git_dispatch(_NEW_BRANCH, calls)
 
         setup_worktree(
             "TEST-1", "claude/TEST-1-feat", str(tmp_path),
@@ -394,26 +457,21 @@ class TestSetupWorktreeMergeBase:
         )
 
         # No merge call should have happened
-        commands = [call[0][0] for call in mock_run.call_args_list]
-        assert not any("merge" in cmd for cmd in commands)
+        assert not any("merge" in cmd for cmd in calls)
 
     @patch("sortafit.runner_lib.subprocess.run")
     def test_merge_conflict_aborts_gracefully(self, mock_run, tmp_path):
         config = self._make_config(tmp_path)
+        calls: list = []
+        mock_run.side_effect = _git_dispatch(
+            _LOCAL_ONLY_BRANCH + (
+                ("merge --abort", _rc(0)),
+                ("merge origin/dev", _rc(1, stderr="CONFLICT")),
+            ),
+            calls,
+        )
 
-        rev_parse_result = MagicMock(returncode=0, stdout="abc123", stderr="")
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-        fetch_result = MagicMock(returncode=0, stdout="", stderr="")
-        # Merge fails (conflict)
-        merge_result = MagicMock(returncode=1, stdout="", stderr="CONFLICT")
-        # Merge --abort
-        abort_result = MagicMock(returncode=0, stdout="", stderr="")
-
-        mock_run.side_effect = [rev_parse_result, prune_result, add_result,
-                                fetch_result, merge_result, abort_result]
-
-        # Should still return the worktree (merge conflict is non-fatal)
+        # Should still return the worktree (base-merge conflict is non-fatal)
         result = setup_worktree(
             "TEST-1", "claude/TEST-1-feat", str(tmp_path),
             str(tmp_path / "worktrees"), config,
@@ -421,9 +479,7 @@ class TestSetupWorktreeMergeBase:
         assert result is not None
 
         # Verify merge --abort was called
-        abort_call = mock_run.call_args_list[5]
-        assert "merge" in abort_call[0][0]
-        assert "--abort" in abort_call[0][0]
+        assert _cmd_with(calls, "merge", "--abort")
 
 
 class TestResolveChainBase:
@@ -1783,13 +1839,7 @@ class TestSetupWorktreeMultiRepo:
         """Every git invocation must use ``-C <repo_root>``."""
         config = self._make_config(tmp_path)
 
-        rev_parse_result = MagicMock(returncode=1, stdout="", stderr="")
-        branch_result = MagicMock(returncode=0, stdout="", stderr="")
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-        mock_run.side_effect = [
-            rev_parse_result, branch_result, prune_result, add_result,
-        ]
+        mock_run.side_effect = _git_dispatch(_NEW_BRANCH)
 
         repo_root = str(tmp_path / "repos" / repo_label)
         worktree_dir = str(tmp_path / ".worktrees" / repo_label)
@@ -1821,13 +1871,7 @@ class TestSetupWorktreeMultiRepo:
         """``claude/frontend/main`` must not trigger the protected-branch check."""
         config = self._make_config(tmp_path)
 
-        rev_parse_result = MagicMock(returncode=1, stdout="", stderr="")
-        branch_result = MagicMock(returncode=0, stdout="", stderr="")
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-        mock_run.side_effect = [
-            rev_parse_result, branch_result, prune_result, add_result,
-        ]
+        mock_run.side_effect = _git_dispatch(_NEW_BRANCH)
 
         # A repo-segmented branch whose final segment is "main" must still
         # succeed -- the check is exact-match against the literal protected
@@ -1846,13 +1890,7 @@ class TestSetupWorktreeMultiRepo:
         """The caller-supplied ``worktree_dir`` must drive the worktree path."""
         config = self._make_config(tmp_path)
 
-        rev_parse_result = MagicMock(returncode=1, stdout="", stderr="")
-        branch_result = MagicMock(returncode=0, stdout="", stderr="")
-        prune_result = MagicMock(returncode=0, stdout="", stderr="")
-        add_result = MagicMock(returncode=0, stdout="", stderr="")
-        mock_run.side_effect = [
-            rev_parse_result, branch_result, prune_result, add_result,
-        ]
+        mock_run.side_effect = _git_dispatch(_NEW_BRANCH)
 
         per_repo_worktree_dir = str(tmp_path / ".worktrees" / "frontend")
         result = setup_worktree(
@@ -2167,3 +2205,416 @@ class TestSetupWorktreeSetupCommandIntegration:
         copied = Path(worktree) / ".claude" / "agents" / "coder.md"
         assert copied.is_file()
         assert "Be a coder." in copied.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Bug 10: the architect plan's "- Files: a, b" line
+# ---------------------------------------------------------------------------
+
+class TestPredictModifiedFilesFilesLine:
+    def test_files_line_parsed_into_paths_not_a_fake_files_path(self):
+        from sortafit.runner_lib import predict_modified_files
+        description = (
+            "## Relevant Files\n"
+            "- sortafit/a.py — does a\n"
+            "- Files: sortafit/a.py, sortafit/b.py, `tests/unit/test_a.py`\n"
+        )
+        assert predict_modified_files(description, "") == {
+            "sortafit/a.py", "sortafit/b.py", "tests/unit/test_a.py",
+        }
+
+    def test_two_architected_disjoint_cards_do_not_overlap(self):
+        from sortafit.runner_lib import predict_modified_files
+        plan_a = "## Relevant Files\n- a/x.py — x\n- Files: a/x.py\n"
+        plan_b = "## Relevant Files\n- b/y.py — y\n- Files: b/y.py\n"
+        a = predict_modified_files(plan_a, "")
+        b = predict_modified_files(plan_b, "")
+        assert a == {"a/x.py"} and b == {"b/y.py"}
+        assert not (a & b)
+
+    def test_files_line_with_globs_and_backslashes(self):
+        from sortafit.runner_lib import predict_modified_files
+        description = (
+            "## Relevant Files\n"
+            "- Files: sortafit/runners/*.py, docs\\guide.md\n"
+        )
+        assert predict_modified_files(description, "") == {
+            "sortafit/runners/*.py", "docs/guide.md",
+        }
+
+    def test_bare_files_line_inside_block(self):
+        from sortafit.runner_lib import predict_modified_files
+        description = (
+            "## Relevant Files\n"
+            "- src/app.py — main\n"
+            "Files: src/app.py, src/util.py\n"
+        )
+        assert predict_modified_files(description, "") == {"src/app.py", "src/util.py"}
+
+
+# ---------------------------------------------------------------------------
+# Bug 12: deterministic-block guard vs. the adapters' "---" separators
+# ---------------------------------------------------------------------------
+
+def _thread(*comments, for_prompt=False):
+    """Render comments exactly like the Jira/Linear/GitHub adapters do."""
+    parts: list[str] = []
+    for author, body in comments:
+        parts.append("---")
+        parts.append(f"Author: {author}")
+        if not for_prompt:
+            parts.append("Date: 2026-05-04T10:00:00.000+0000")
+        parts.append(body)
+    return "\n".join(parts)
+
+
+_BLOCK_BODY = f"Sorta.Fit: dependency setup failed.\n\nnpm ci exploded\n\n({DETERMINISTIC_BLOCK_MARKER})"
+
+
+class TestIsDeterministicallyBlockedAdapterFormat:
+    def test_marker_alone_blocks(self):
+        assert is_deterministically_blocked(_thread(("Matt", _BLOCK_BODY))) is True
+
+    def test_later_bot_comment_separator_does_not_unblock(self):
+        text = _thread(
+            ("Matt", _BLOCK_BODY),
+            ("Matt", "Card refined by Sorta.Fit on 2026-05-04 10:05."),
+        )
+        assert is_deterministically_blocked(text) is True
+
+    def test_later_human_comment_without_dash_prefix_does_not_unblock(self):
+        text = _thread(
+            ("Matt", _BLOCK_BODY),
+            ("Dana", "I'll look at this tomorrow."),
+        )
+        assert is_deterministically_blocked(text) is True
+
+    def test_human_dash_reply_unblocks(self):
+        text = _thread(
+            ("Matt", _BLOCK_BODY),
+            ("Dana", "--- use frontend/app as the npm root"),
+        )
+        assert is_deterministically_blocked(text) is False
+
+    def test_human_dash_reply_unblocks_in_prompt_format(self):
+        text = _thread(
+            ("Matt", _BLOCK_BODY),
+            ("Dana", "--- try again, I fixed the lockfile"),
+            for_prompt=True,
+        )
+        assert is_deterministically_blocked(text) is False
+
+    def test_dash_reply_before_marker_still_blocked(self):
+        text = _thread(
+            ("Dana", "--- earlier note"),
+            ("Matt", _BLOCK_BODY),
+        )
+        assert is_deterministically_blocked(text) is True
+
+    def test_newer_block_after_reply_blocks_again(self):
+        text = _thread(
+            ("Matt", _BLOCK_BODY),
+            ("Dana", "--- retry please"),
+            ("Matt", _BLOCK_BODY),
+        )
+        assert is_deterministically_blocked(text) is True
+
+    def test_bot_comment_starting_with_dashes_does_not_unblock(self):
+        text = _thread(
+            ("Matt", _BLOCK_BODY),
+            ("Matt", "Sorta.Fit: --- this is still the bot"),
+        )
+        assert is_deterministically_blocked(text) is True
+
+
+# ---------------------------------------------------------------------------
+# Bug 13: review state from each reviewer's latest review
+# ---------------------------------------------------------------------------
+
+def _review(login, state, at):
+    return {"author": {"login": login}, "state": state, "submittedAt": at}
+
+
+def _gh_fake(decision, reviews):
+    def _run(cmd, *args, **kwargs):
+        if "reviewDecision" in cmd:
+            return _rc(0, stdout=f"{decision}\n")
+        if "reviews" in cmd:
+            return _rc(0, stdout=json.dumps({"reviews": reviews}))
+        return _rc(1)
+    return _run
+
+
+class TestCheckPrReviewState:
+    URL = "https://github.com/o/r/pull/1"
+
+    def _check(self, decision, reviews, expected):
+        from sortafit.runner_lib import check_pr_review_state
+        with patch("sortafit.runner_lib.find_gh", return_value="gh"), \
+             patch("sortafit.runner_lib.subprocess.run",
+                   side_effect=_gh_fake(decision, reviews)):
+            return check_pr_review_state(self.URL, expected)
+
+    def test_review_decision_used_when_present(self):
+        assert self._check("APPROVED", [], "APPROVED") is True
+        assert self._check("CHANGES_REQUESTED", [], "APPROVED") is False
+
+    def test_outstanding_changes_request_blocks_approval(self):
+        """Old bug: only ``.reviews[-1]`` was read, so a later approval by a
+        different reviewer hid an outstanding CHANGES_REQUESTED."""
+        reviews = [
+            _review("alice", "CHANGES_REQUESTED", "2026-05-01T10:00:00Z"),
+            _review("bob", "APPROVED", "2026-05-01T11:00:00Z"),
+        ]
+        assert self._check("", reviews, "APPROVED") is False
+        assert self._check("", reviews, "CHANGES_REQUESTED") is True
+
+    def test_reviewer_later_approval_clears_their_changes_request(self):
+        reviews = [
+            _review("alice", "CHANGES_REQUESTED", "2026-05-01T10:00:00Z"),
+            _review("alice", "APPROVED", "2026-05-01T12:00:00Z"),
+        ]
+        assert self._check("", reviews, "APPROVED") is True
+        assert self._check("", reviews, "CHANGES_REQUESTED") is False
+
+    def test_comment_does_not_override_state(self):
+        reviews = [
+            _review("alice", "APPROVED", "2026-05-01T10:00:00Z"),
+            _review("alice", "COMMENTED", "2026-05-01T12:00:00Z"),
+        ]
+        assert self._check("", reviews, "APPROVED") is True
+
+    def test_dismissed_review_clears_state(self):
+        reviews = [
+            _review("alice", "CHANGES_REQUESTED", "2026-05-01T10:00:00Z"),
+            _review("alice", "DISMISSED", "2026-05-01T11:00:00Z"),
+            _review("bob", "APPROVED", "2026-05-01T12:00:00Z"),
+        ]
+        assert self._check("", reviews, "APPROVED") is True
+
+    def test_out_of_order_reviews_sorted_by_time(self):
+        reviews = [
+            _review("alice", "APPROVED", "2026-05-01T12:00:00Z"),
+            _review("alice", "CHANGES_REQUESTED", "2026-05-01T10:00:00Z"),
+        ]
+        assert self._check("", reviews, "APPROVED") is True
+
+    def test_no_reviews_is_neither(self):
+        assert self._check("", [], "APPROVED") is False
+        assert self._check("", [], "CHANGES_REQUESTED") is False
+
+    def test_unparseable_reviews_is_false(self):
+        from sortafit.runner_lib import check_pr_review_state
+
+        def _run(cmd, *a, **k):
+            return _rc(0, stdout="" if "reviewDecision" in cmd else "not json")
+
+        with patch("sortafit.runner_lib.find_gh", return_value="gh"), \
+             patch("sortafit.runner_lib.subprocess.run", side_effect=_run):
+            assert check_pr_review_state(self.URL, "APPROVED") is False
+
+
+# ---------------------------------------------------------------------------
+# Bug 3 / 15: Claude timeout threading through run_claude_safe
+# ---------------------------------------------------------------------------
+
+class TestClaudeTimeoutSeconds:
+    def test_minutes_to_seconds(self, tmp_path):
+        from sortafit.runner_lib import claude_timeout_seconds
+        cfg = _setup_cfg(tmp_path)
+        cfg.claude_timeout_minutes = 2
+        assert claude_timeout_seconds(cfg) == 120
+
+    def test_zero_or_negative_is_no_limit(self, tmp_path):
+        from sortafit.runner_lib import claude_timeout_seconds
+        cfg = _setup_cfg(tmp_path)
+        cfg.claude_timeout_minutes = 0
+        assert claude_timeout_seconds(cfg) is None
+        cfg.claude_timeout_minutes = -5
+        assert claude_timeout_seconds(cfg) is None
+
+    def test_missing_field_or_config_defaults_to_sixty_minutes(self):
+        from sortafit.runner_lib import claude_timeout_seconds
+        assert claude_timeout_seconds(object()) == 3600
+        assert claude_timeout_seconds(None) == 3600
+
+    def test_garbage_value_defaults_to_sixty_minutes(self, tmp_path):
+        from sortafit.runner_lib import claude_timeout_seconds
+        cfg = _setup_cfg(tmp_path)
+        cfg.claude_timeout_minutes = "soon"
+        assert claude_timeout_seconds(cfg) == 3600
+
+    @patch("sortafit.runner_lib.run_claude")
+    def test_run_claude_safe_forwards_timeout_and_tools(self, mock_run, tmp_path):
+        from sortafit.runner_lib import run_claude_safe
+        mock_run.return_value = 0
+        cfg = _setup_cfg(tmp_path, event_logging="off")
+        cfg.claude_timeout_minutes = 3
+        prompt = tmp_path / "p.md"
+        prompt.write_text("x")
+        run_claude_safe(prompt, tmp_path / "r.md", config=cfg, runner_name="refine",
+                        disallowed_tools=["Write"])
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs["timeout_seconds"] == 180
+        assert kwargs["disallowed_tools"] == ["Write"]
+
+
+# ---------------------------------------------------------------------------
+# Bug 11: setup_worktree must sync origin/<branch> before Claude runs
+# ---------------------------------------------------------------------------
+
+def _git(cwd, *args):
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        check=True, capture_output=True, text=True, encoding="utf-8",
+    )
+
+
+def _configure_identity(repo):
+    for key, value in (("user.email", "test@example.com"), ("user.name", "Test"),
+                       ("commit.gpgsign", "false"), ("core.autocrlf", "false")):
+        _git(repo, "config", key, value)
+
+
+def _commit_file(repo, name, content, message):
+    (Path(repo) / name).write_text(content, encoding="utf-8")
+    _git(repo, "add", name)
+    _git(repo, "commit", "-qm", message)
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _origin_with_clones(tmp_path):
+    """origin (bare) + target clone (Sorta's) + other clone (a teammate)."""
+    seed = tmp_path / "seed"
+    _init_target_repo(seed)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(origin)],
+                   check=True, capture_output=True)
+    target = tmp_path / "target"
+    other = tmp_path / "other"
+    for clone in (target, other):
+        subprocess.run(["git", "clone", "-q", str(origin), str(clone)],
+                       check=True, capture_output=True)
+        _configure_identity(clone)
+    return origin, target, other
+
+
+class TestSetupWorktreeSyncsRemoteBranch:
+    BRANCH = "claude/TEST-1-feat"
+
+    def _config(self, tmp_path, target):
+        sorta_root = tmp_path / "sorta"
+        sorta_root.mkdir(exist_ok=True)
+        return Config(
+            board_adapter="jira", board_domain="test.atlassian.net",
+            board_project_key="TEST", board_api_token="test-token-do-not-use",
+            target_repo=str(target), git_base_branch="main",
+            sorta_root=str(sorta_root),
+        )
+
+    def test_existing_local_branch_fast_forwards_to_remote(self, tmp_path):
+        _origin, target, other = _origin_with_clones(tmp_path)
+        # Sorta created and pushed the PR branch on an earlier cycle.
+        _git(target, "checkout", "-qb", self.BRANCH)
+        _commit_file(target, "feature.txt", "v1\n", "sorta: implement")
+        _git(target, "push", "-q", "origin", self.BRANCH)
+        _git(target, "checkout", "-q", "main")
+        # A teammate pushed a fix to the PR branch since then.
+        _git(other, "fetch", "-q", "origin")
+        _git(other, "checkout", "-qb", self.BRANCH, f"origin/{self.BRANCH}")
+        teammate = _commit_file(other, "fix.txt", "fix\n", "teammate fix")
+        _git(other, "push", "-q", "origin", self.BRANCH)
+
+        worktree = setup_worktree(
+            "TEST-1", self.BRANCH, str(target), str(tmp_path / "wt"),
+            self._config(tmp_path, target),
+        )
+
+        assert worktree is not None
+        # The teammate's commit is now an ancestor of the branch we'll push.
+        subprocess.run(
+            ["git", "-C", worktree, "merge-base", "--is-ancestor", teammate, "HEAD"],
+            check=True,
+        )
+        assert (Path(worktree) / "fix.txt").exists()
+
+    def test_diverged_branch_is_merged_so_push_fast_forwards(self, tmp_path):
+        _origin, target, other = _origin_with_clones(tmp_path)
+        _git(target, "checkout", "-qb", self.BRANCH)
+        _commit_file(target, "feature.txt", "v1\n", "sorta: implement")
+        _git(target, "push", "-q", "origin", self.BRANCH)
+        _commit_file(target, "local.txt", "local\n", "sorta: unpushed local work")
+        _git(target, "checkout", "-q", "main")
+        _git(other, "fetch", "-q", "origin")
+        _git(other, "checkout", "-qb", self.BRANCH, f"origin/{self.BRANCH}")
+        teammate = _commit_file(other, "fix.txt", "fix\n", "teammate fix")
+        _git(other, "push", "-q", "origin", self.BRANCH)
+
+        worktree = setup_worktree(
+            "TEST-1", self.BRANCH, str(target), str(tmp_path / "wt"),
+            self._config(tmp_path, target),
+        )
+
+        assert worktree is not None
+        subprocess.run(
+            ["git", "-C", worktree, "merge-base", "--is-ancestor", teammate, "HEAD"],
+            check=True,
+        )
+        assert (Path(worktree) / "local.txt").exists()
+        # A push from the worktree is now a fast-forward.
+        _git(worktree, "push", "-q", "origin", self.BRANCH)
+
+    def test_conflicting_remote_branch_fails_cleanly(self, tmp_path):
+        from sortafit.runner_lib import WorktreeSetupError
+        _origin, target, other = _origin_with_clones(tmp_path)
+        _git(target, "checkout", "-qb", self.BRANCH)
+        _commit_file(target, "feature.txt", "v1\n", "sorta: implement")
+        _git(target, "push", "-q", "origin", self.BRANCH)
+        local_head = _commit_file(target, "feature.txt", "sorta-change\n", "sorta local")
+        _git(target, "checkout", "-q", "main")
+        _git(other, "fetch", "-q", "origin")
+        _git(other, "checkout", "-qb", self.BRANCH, f"origin/{self.BRANCH}")
+        _commit_file(other, "feature.txt", "teammate-change\n", "teammate edit")
+        _git(other, "push", "-q", "origin", self.BRANCH)
+
+        wt_dir = tmp_path / "wt"
+        with pytest.raises(WorktreeSetupError) as excinfo:
+            setup_worktree(
+                "TEST-1", self.BRANCH, str(target), str(wt_dir),
+                self._config(tmp_path, target),
+            )
+        message = str(excinfo.value)
+        assert f"origin/{self.BRANCH}" in message
+        assert "conflict" in message.lower()
+        # Clean failure: worktree removed, local branch untouched (merge aborted).
+        assert not (wt_dir / "TEST-1").exists()
+        assert _git(target, "rev-parse", self.BRANCH).stdout.strip() == local_head
+
+    def test_missing_local_branch_is_created_from_remote(self, tmp_path):
+        """Another machine (or a deleted local branch) left only the remote
+        PR branch -- recreate from it instead of starting over from base."""
+        _origin, target, other = _origin_with_clones(tmp_path)
+        _git(other, "checkout", "-qb", self.BRANCH)
+        remote_head = _commit_file(other, "feature.txt", "v1\n", "elsewhere")
+        _git(other, "push", "-q", "origin", self.BRANCH)
+
+        worktree = setup_worktree(
+            "TEST-1", self.BRANCH, str(target), str(tmp_path / "wt"),
+            self._config(tmp_path, target),
+        )
+
+        assert worktree is not None
+        subprocess.run(
+            ["git", "-C", worktree, "merge-base", "--is-ancestor", remote_head, "HEAD"],
+            check=True,
+        )
+
+    def test_new_branch_without_remote_still_created_from_base(self, tmp_path):
+        _origin, target, _other = _origin_with_clones(tmp_path)
+        worktree = setup_worktree(
+            "TEST-1", self.BRANCH, str(target), str(tmp_path / "wt"),
+            self._config(tmp_path, target),
+        )
+        assert worktree is not None
+        head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+        assert head == _git(target, "rev-parse", "origin/main").stdout.strip()

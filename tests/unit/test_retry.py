@@ -103,3 +103,71 @@ class TestRenderRetryPrompt:
         )
         assert "{{CATEGORY_SECTION}}" not in prompt
         assert "SF-1" in prompt
+
+
+class TestRetryPromptTeamOverride:
+    """The team-prompt cache (``.sorta/team-prompts/``) overrides bundled
+    prompts for BaseRunner templates; the smart-retry base prompt must honour
+    it the same way."""
+
+    def _seed(self, root):
+        prompts = root / "prompts"
+        (prompts / "retry_sections").mkdir(parents=True)
+        (prompts / "code_retry_base.md").write_text(
+            "BUNDLED {{CARD_KEY}}\n{{CATEGORY_SECTION}}", encoding="utf-8")
+        (prompts / "retry_sections" / "unknown.md").write_text("U", encoding="utf-8")
+        (prompts / "retry_sections" / "timeout.md").write_text("T", encoding="utf-8")
+
+    def test_bundled_base_used_without_cache(self, tmp_path):
+        self._seed(tmp_path)
+        out = render_retry_prompt(str(tmp_path), FailureCategory.TIMEOUT, CARD_KEY="K-1")
+        assert out.startswith("BUNDLED K-1")
+        assert "T" in out
+
+    def test_team_cache_base_wins(self, tmp_path):
+        self._seed(tmp_path)
+        team = tmp_path / ".sorta" / "team-prompts"
+        team.mkdir(parents=True)
+        (team / "code_retry_base.md").write_text(
+            "TEAM {{CARD_KEY}}\n{{CATEGORY_SECTION}}", encoding="utf-8")
+        out = render_retry_prompt(str(tmp_path), FailureCategory.TIMEOUT, CARD_KEY="K-1")
+        assert out.startswith("TEAM K-1")
+        assert out.rstrip().endswith("T")
+
+
+class TestRetrySectionPlaceholders:
+    """Placeholders inside a retry section are filled like the base prompt's.
+
+    The section is inserted as the value of ``{{CATEGORY_SECTION}}``, and the
+    single-pass renderer never re-scans substituted values, so the section must
+    be rendered with the same variables before it is inserted.
+    """
+
+    def test_section_placeholders_are_filled(self, tmp_path):
+        prompts = tmp_path / "prompts"
+        (prompts / "retry_sections").mkdir(parents=True)
+        (prompts / "code_retry_base.md").write_text(
+            "Card {{CARD_KEY}}\n{{CATEGORY_SECTION}}\n", encoding="utf-8",
+        )
+        (prompts / "retry_sections" / "test_failure.md").write_text(
+            "Fix the failing tests on {{BRANCH_NAME}}.", encoding="utf-8",
+        )
+        prompt = render_retry_prompt(
+            str(tmp_path), FailureCategory.TEST_FAILURE,
+            CARD_KEY="SF-9", BRANCH_NAME="claude/SF-9-x",
+        )
+        assert "Fix the failing tests on claude/SF-9-x." in prompt
+        assert "{{" not in prompt
+
+    def test_card_text_is_not_rescanned(self, tmp_path):
+        prompts = tmp_path / "prompts"
+        (prompts / "retry_sections").mkdir(parents=True)
+        (prompts / "code_retry_base.md").write_text(
+            "{{CARD_DESCRIPTION}}\n{{CATEGORY_SECTION}}\n", encoding="utf-8",
+        )
+        (prompts / "retry_sections" / "unknown.md").write_text("Section.", encoding="utf-8")
+        prompt = render_retry_prompt(
+            str(tmp_path), FailureCategory.UNKNOWN,
+            CARD_DESCRIPTION="Mention {{BRANCH_NAME}} literally", BRANCH_NAME="b",
+        )
+        assert "Mention {{BRANCH_NAME}} literally" in prompt

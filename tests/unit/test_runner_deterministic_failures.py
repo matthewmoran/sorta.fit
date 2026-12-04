@@ -50,6 +50,22 @@ def _adapter(comments=""):
     return adapter
 
 
+def _thread(*comments):
+    """Render (author, body) pairs exactly like the Jira/Linear/GitHub
+    adapters' ``get_card_comments``: every comment is framed by a bare
+    ``---`` line plus ``Author:``/``Date:`` headers. Tests that hand-write
+    comment text without these separators can't catch a guard that treats
+    the separators themselves as human ``---`` replies.
+    """
+    parts: list[str] = []
+    for author, body in comments:
+        parts += ["---", f"Author: {author}", "Date: 2026-05-04T10:00:00Z", body]
+    return "\n".join(parts)
+
+
+_BLOCKED = f"Sorta.Fit: dependency setup failed.\n\nnpm ci exploded\n\n({DETERMINISTIC_BLOCK_MARKER})"
+
+
 def _no_user_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "sortafit.runner_lib._user_settings_path",
@@ -114,8 +130,27 @@ class TestCodeRunnerDeterministicFailures:
     @patch("sortafit.runners.code.find_gh", return_value="gh")
     def test_skips_when_deterministically_blocked(self, mock_gh, tmp_path):
         config = _cfg(tmp_path)
-        blocked = f"Sorta.Fit: setup failed\n({DETERMINISTIC_BLOCK_MARKER})"
-        adapter = _adapter(comments=blocked)
+        adapter = _adapter(comments=_thread(("Matt", _BLOCKED)))
+        runner = CodeRunner(config, adapter)
+
+        with patch("sortafit.runners.code.setup_worktree") as mock_wt, \
+             patch("sortafit.runners.code.resolve_chain_base", return_value=None):
+            result = runner.process_card("TEST-1")
+
+        assert result == "skipped"
+        mock_wt.assert_not_called()
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_later_bot_comment_keeps_card_blocked(self, mock_gh, tmp_path):
+        """The ``---`` separator in front of a later (bot) comment is not a
+        human reply -- the card must stay parked."""
+        config = _cfg(tmp_path)
+        comments = _thread(
+            ("Matt", _BLOCKED),
+            ("Matt", "Sorta.Fit: branched off claude/TEST-0-x — dependency chain active"),
+            ("Dana", "Any update on this?"),
+        )
+        adapter = _adapter(comments=comments)
         runner = CodeRunner(config, adapter)
 
         with patch("sortafit.runners.code.setup_worktree") as mock_wt, \
@@ -128,9 +163,9 @@ class TestCodeRunnerDeterministicFailures:
     @patch("sortafit.runners.code.find_gh", return_value="gh")
     def test_reruns_when_human_replied_after_block(self, mock_gh, tmp_path):
         config = _cfg(tmp_path)
-        comments = (
-            f"Sorta.Fit: setup failed\n({DETERMINISTIC_BLOCK_MARKER})\n"
-            "--- use frontend/app as the npm root\n"
+        comments = _thread(
+            ("Matt", _BLOCKED),
+            ("Dana", "--- use frontend/app as the npm root"),
         )
         adapter = _adapter(comments=comments)
         runner = CodeRunner(config, adapter)
@@ -241,8 +276,24 @@ class TestDocumenterRunnerDeterministicFailures:
     @patch("sortafit.runners.documenter.find_gh", return_value="gh")
     def test_skips_when_deterministically_blocked(self, mock_gh, tmp_path):
         config = _cfg(tmp_path)
-        blocked = f"Sorta.Fit: setup failed\n({DETERMINISTIC_BLOCK_MARKER})"
-        adapter = _adapter(comments=blocked)
+        adapter = _adapter(comments=_thread(("Matt", _BLOCKED)))
+        runner = DocumenterRunner(config, adapter)
+
+        with patch("sortafit.runners.documenter.setup_worktree") as mock_wt, \
+             patch("sortafit.runners.documenter.resolve_chain_base", return_value=None):
+            result = runner.process_card("TEST-1")
+
+        assert result == "skipped"
+        mock_wt.assert_not_called()
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_later_bot_comment_keeps_card_blocked(self, mock_gh, tmp_path):
+        config = _cfg(tmp_path)
+        comments = _thread(
+            ("Matt", _BLOCKED),
+            ("Matt", "Card refined by Sorta.Fit on 2026-05-04 10:05."),
+        )
+        adapter = _adapter(comments=comments)
         runner = DocumenterRunner(config, adapter)
 
         with patch("sortafit.runners.documenter.setup_worktree") as mock_wt, \

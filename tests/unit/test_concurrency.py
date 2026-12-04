@@ -492,3 +492,122 @@ class TestDispatchCards:
         assert serialized[0]["data"]["card_key"] == "b"
         assert "a" in serialized[0]["data"]["conflicting_card_keys"]
         assert "shared.py" in serialized[0]["data"]["overlapping_files"]
+
+
+class TestRateLimitStopsWaitingWorkers:
+    """Bug 9: once one card hits the rate limit, workers already blocked in
+    ``wait_and_register`` (or about to start) must not go on to run Claude."""
+
+    def test_waiting_worker_does_not_process_after_rate_limit(self, tmp_path):
+        cfg = _config(tmp_path, max_concurrent=2)
+        processed: list[str] = []
+        lock = threading.Lock()
+        b_waiting = threading.Event()
+
+        def fetch(issue_id):
+            if issue_id == "b":
+                b_waiting.set()
+            # Same file -> b must wait on a's tracker slot.
+            return {"issue_key": issue_id, "predicted_files": {"shared.py"}}
+
+        def process_one(issue_key, fetch_result):
+            with lock:
+                processed.append(issue_key)
+            if issue_key == "a":
+                b_waiting.wait(timeout=2)
+                time.sleep(0.1)  # let b reach wait_and_register
+                raise ClaudeRateLimited(reset_epoch=1)
+            return _DispatchOutcome(issue_key, "success")
+
+        with pytest.raises(ClaudeRateLimited):
+            dispatch_cards(["a", "b"], _FakeRunner(), cfg, fetch, process_one)
+        assert processed == ["a"]
+
+    def test_tracker_wait_aborts_when_event_set(self):
+        t = ConflictTracker()
+        t.register("A", {"f.py"})
+        abort = threading.Event()
+        box = {}
+
+        def _waiter():
+            box["result"] = t.wait_and_register("X", {"f.py"}, abort=abort)
+
+        th = threading.Thread(target=_waiter)
+        th.start()
+        time.sleep(0.05)
+        abort.set()
+        t.release("A")  # wakes the waiter
+        th.join(timeout=2)
+        assert not th.is_alive()
+        assert box["result"] is None
+        # X was never registered.
+        assert t.can_start({"f.py"}) is True
+
+    def test_worker_mid_fetch_skips_after_rate_limit(self, tmp_path):
+        """A disjoint card that was still fetching when a sibling hit the
+        limit must not start Claude once its fetch completes."""
+        cfg = _config(tmp_path, max_concurrent=2)
+        processed: list[str] = []
+        lock = threading.Lock()
+        limited = threading.Event()
+        b_fetching = threading.Event()
+
+        def fetch(issue_id):
+            if issue_id == "a":
+                # Make sure b is genuinely running concurrently (mid-fetch).
+                assert b_fetching.wait(timeout=2)
+            else:
+                b_fetching.set()
+                limited.wait(timeout=2)
+                time.sleep(0.2)  # let a's worker record the rate limit
+            return {"issue_key": issue_id, "predicted_files": {f"{issue_id}.py"}}
+
+        def process_one(issue_key, fetch_result):
+            with lock:
+                processed.append(issue_key)
+            if issue_key == "a":
+                try:
+                    raise ClaudeRateLimited(reset_epoch=1)
+                finally:
+                    limited.set()
+            return _DispatchOutcome(issue_key, "success")
+
+        with pytest.raises(ClaudeRateLimited):
+            dispatch_cards(["a", "b"], _FakeRunner(), cfg, fetch, process_one)
+        assert processed == ["a"]
+
+
+class TestGlobAwareTracker:
+    def test_glob_overlap_blocks_when_enabled(self):
+        t = ConflictTracker(glob_aware=True)
+        t.register("A", {"sortafit/runners/*.py"})
+        assert t.can_start({"sortafit/runners/code.py"}) is False
+        assert t.can_start({"docs/x.md"}) is True
+
+    def test_exact_match_only_by_default(self):
+        t = ConflictTracker()
+        t.register("A", {"sortafit/runners/*.py"})
+        assert t.can_start({"sortafit/runners/code.py"}) is True
+
+    def test_dispatch_uses_glob_overlap_when_conflict_prevention_on(self, tmp_path):
+        cfg = _config(tmp_path, max_concurrent=2)
+        cfg.conflict_prevention = True
+        active: list[str] = []
+        max_active = [0]
+        lock = threading.Lock()
+
+        def fetch(issue_id):
+            files = {"pkg/*.py"} if issue_id == "a" else {"pkg/mod.py"}
+            return {"issue_key": issue_id, "predicted_files": files}
+
+        def process_one(issue_key, fetch_result):
+            with lock:
+                active.append(issue_key)
+                max_active[0] = max(max_active[0], len(active))
+            time.sleep(0.05)
+            with lock:
+                active.remove(issue_key)
+            return _DispatchOutcome(issue_key, "success")
+
+        dispatch_cards(["a", "b"], _FakeRunner(), cfg, fetch, process_one)
+        assert max_active[0] == 1

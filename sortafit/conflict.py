@@ -1,35 +1,44 @@
-"""Sorta.Fit implicit conflict detection — parallel-dispatch serialization guard.
+"""Sorta.Fit implicit conflict detection — file-footprint signals for parallel dispatch.
 
-Detects pairs of cards that are likely to touch overlapping files when
-processed in parallel, even when the board has no explicit dependency
-link between them. The parallel scheduler (TEAM-6) consumes
-``detect_conflicts(cards, adapter, config)`` before dispatching a batch:
-for every returned ``(card_a, card_b, reason)`` tuple, the two cards
-must run sequentially in the order produced.
+Detects cards that are likely to touch overlapping files even when the board
+has no explicit dependency link between them.
 
-File-footprint signal sources, in order of preference:
+How the scheduler uses it (``CONFLICT_PREVENTION``, default on): the parallel
+dispatcher (``BaseRunner._run_batch_parallel`` -> ``concurrency.dispatch_cards``)
+predicts each card's files from its ``## Relevant Files`` block
+(``runner_lib.predict_modified_files``). When ``config.conflict_prevention``
+is true, ``BaseRunner._predict_files`` unions :func:`card_footprint` -- the
+paths mentioned in the description, the architect plan's ``Files:`` line and
+the history hook -- into that prediction, and the ``ConflictTracker`` compares
+footprints glob-aware (:func:`files_overlap`). Overlapping cards therefore
+never run concurrently; the serialization is recorded as a
+``cards_serialized_for_conflict`` event. A card with *no* Relevant Files block
+stays "unknown" and is serialized against everything -- the footprint can
+only add serialization, never relax it. With the flag off, only the Relevant
+Files prediction and exact-path overlap apply.
+
+File-footprint signal sources:
 
 * ``description`` — paths/globs mentioned in the card description text
-  (backtick-fenced paths and bare paths with extensions).
+  (backtick-fenced paths and bare paths with a separator or extension;
+  prose noise such as ``e.g.``, versions, URLs and ``Brand.Name`` tokens is
+  ignored).
 * ``architect_plan`` — the ``## Architecture Plan (Sorta)`` section
-  appended by ``sortafit/runners/architect.py``. Prefers an explicit
-  ``Files: <comma-separated paths/globs>`` line when present; otherwise
-  falls back to the same path-extraction regex as the description.
+  appended by ``sortafit/runners/architect.py``. Prefers the explicit
+  ``Files: <comma-separated paths/globs>`` line (see :func:`parse_files_line`,
+  shared with ``runner_lib.predict_modified_files``); otherwise falls back to
+  the same path extraction as the description.
 * ``history`` — a stub interface (``extract_files_from_history``) that
-  callers can later swap out for a richer source (e.g. reading
-  ``events.jsonl`` for prior ``card_processed`` entries with file-list
-  metadata, or ``git log --name-only`` of merged ``claude/<key>-*``
-  branches). The default implementation returns an empty set so the
-  feature degrades gracefully.
+  callers can later swap out for a richer source. The default returns an
+  empty set so the feature degrades gracefully.
 
-Pairs already covered by an explicit blocking dependency link
-(via ``sortafit.deps._iter_blocking_deps``) are excluded so this layer
-only catches *implicit* conflicts. Cross-project pairs are excluded.
-Self-pairs (the same key appearing twice) are a no-op.
-
-Toggle: ``config.conflict_prevention`` (``CONFLICT_PREVENTION``). When the
-flag is ``False``, ``detect_conflicts`` short-circuits and returns an
-empty list without emitting events.
+:func:`detect_conflicts` is the batch-level, pairwise form of the same
+analysis (it fetches descriptions through the adapter, skips pairs covered by
+an explicit blocking link or from another project, and emits
+``conflict_detected`` / ``conflict_check_passed`` events). The dispatcher does
+not call it -- it works per card from data it has already fetched -- so it is
+kept as an analysis/reporting helper. It short-circuits to ``[]`` when
+``config.conflict_prevention`` is false.
 """
 from __future__ import annotations
 
@@ -53,7 +62,36 @@ _ARCHITECT_SECTION_HEADING = "## Architecture Plan (Sorta)"
 # Optional explicit "Files:" contract requested in prompts/architect.md so
 # downstream parsing is deterministic. Matches both bullet form
 # ("- Files: ...") and bare form ("Files: ...").
-_FILES_LINE_RE = re.compile(r"(?im)^\s*-?\s*Files:\s*(.+)$")
+_FILES_LINE_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?Files:\s*(.+)$")
+
+
+# Version strings ("1.2.3", "v2.0") are not paths.
+_VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.IGNORECASE)
+
+# A bare (no "/") token's extension must look like a file extension:
+# lowercase/digits. Rejects "Sorta.Fit", "Node.JS"-style brand names.
+_BARE_EXT_RE = re.compile(r"^[a-z0-9]{1,5}$")
+
+
+def _is_plausible_path(token: str, fenced: bool = False) -> bool:
+    """Heuristic: does ``token`` look like a repo path/glob rather than prose?"""
+    if not token:
+        return False
+    if "/" not in token and "." not in token:
+        return False
+    if token.startswith("//") or "://" in token:
+        return False  # URL remnant
+    if _VERSION_RE.match(token):
+        return False
+    if "/" in token:
+        return True
+    segments = token.split(".")
+    # "e.g", "i.e", "a.b" -- abbreviations, not filenames.
+    if all(len(seg) <= 1 for seg in segments):
+        return False
+    if fenced:
+        return True
+    return bool(_BARE_EXT_RE.match(segments[-1]))
 
 
 def extract_files_from_text(text: str) -> set[str]:
@@ -62,7 +100,8 @@ def extract_files_from_text(text: str) -> set[str]:
     Recognizes backtick-fenced paths, bare relative paths with a file
     extension, and glob patterns (``*``, ``**``). Tokens without either
     a path separator or a file extension are rejected to avoid matching
-    English words.
+    English words, as is prose noise that merely contains a dot
+    (``e.g.``, ``v1.2.3``, URLs, ``Sorta.Fit``).
     """
     if not text:
         return set()
@@ -71,13 +110,36 @@ def extract_files_from_text(text: str) -> set[str]:
         token = match.group(1).strip("`")
         if not token:
             continue
-        if "/" not in token and "." not in token:
-            continue
         # Strip trailing punctuation that often follows a path in prose.
         token = token.rstrip(".,;:)")
-        if token:
+        fenced = match.group(0).startswith("`")
+        # Skip the tail of a URL ("https://x.com/..." -> "//x.com/...").
+        if text[max(0, match.start() - 1):match.start()] == ":":
+            continue
+        if _is_plausible_path(token, fenced=fenced):
             found.add(token)
     return found
+
+
+def parse_files_line(line: str) -> set[str] | None:
+    """Parse an architect-plan ``Files: a, b, c`` line.
+
+    Accepts the bullet (``- Files: ...``) and bare (``Files: ...``) forms.
+    Returns the set of path/glob tokens (backticks and trailing punctuation
+    stripped, backslashes normalized to ``/``), or ``None`` when ``line`` is
+    not a ``Files:`` line at all. Shared by :func:`extract_files_from_architect_plan`
+    and ``runner_lib.predict_modified_files`` so the two parsers never drift.
+    """
+    match = _FILES_LINE_RE.match(line or "")
+    if not match:
+        return None
+    files: set[str] = set()
+    for token in match.group(1).split(","):
+        token = token.strip().strip("`").strip().rstrip(".,;:)").strip("`")
+        token = token.replace("\\", "/")
+        if _is_plausible_path(token, fenced=True):
+            files.add(token)
+    return files
 
 
 def extract_files_from_architect_plan(description: str) -> set[str]:
@@ -95,20 +157,16 @@ def extract_files_from_architect_plan(description: str) -> set[str]:
     section = description[idx + len(_ARCHITECT_SECTION_HEADING):]
 
     explicit: set[str] = set()
-    for match in _FILES_LINE_RE.finditer(section):
-        for token in match.group(1).split(","):
-            token = token.strip().strip("`").rstrip(".,;:)")
-            if not token:
-                continue
-            if "/" not in token and "." not in token:
-                continue
-            explicit.add(token)
+    for line in section.splitlines():
+        parsed = parse_files_line(line)
+        if parsed:
+            explicit.update(parsed)
     if explicit:
         return explicit
     return extract_files_from_text(section)
 
 
-def extract_files_from_history(card_key: str, config: Config) -> set[str]:
+def extract_files_from_history(card_key: str, config: Config | None) -> set[str]:
     """Stub for the historical-pattern signal source.
 
     Returns an empty set by default — callers (and tests) can monkeypatch
@@ -149,6 +207,18 @@ def _files_overlap(set_a: set[str], set_b: set[str]) -> set[str]:
     return overlap
 
 
+def files_overlap(set_a: set[str], set_b: set[str]) -> set[str]:
+    """Public, glob-aware overlap between two footprints.
+
+    Returns overlap descriptors (the shared path, or ``"a<->b"`` for a
+    glob/basename match); empty when the footprints are disjoint. Used by
+    ``concurrency.ConflictTracker`` when ``CONFLICT_PREVENTION`` is on.
+    """
+    if not set_a or not set_b:
+        return set()
+    return _files_overlap(set_a, set_b)
+
+
 def _explicit_link_pairs(
     card_keys: list[str], adapter, config: Config,
 ) -> set[frozenset]:
@@ -176,25 +246,15 @@ def _explicit_link_pairs(
     return pairs
 
 
-def _collect_signals(
-    card_key: str, adapter, config: Config,
+def _signals_from_description(
+    card_key: str, description: str, config: Config | None,
 ) -> tuple[set[str], list[str]]:
-    """Gather the file-footprint signals for one card.
-
-    Returns ``(file_set, signal_sources)`` where ``signal_sources`` is the
-    sorted list of source labels that contributed at least one path
-    (``description``, ``architect_plan``, ``history``).
-    """
+    """File footprint + contributing sources from an already-fetched description."""
     files: set[str] = set()
     sources: list[str] = []
 
-    try:
-        description = adapter.get_card_description(card_key) or ""
-    except Exception:
-        description = ""
-
-    desc_files = extract_files_from_text(description)
-    plan_files = extract_files_from_architect_plan(description)
+    desc_files = extract_files_from_text(description or "")
+    plan_files = extract_files_from_architect_plan(description or "")
     # Description files extracted from the text overall include any tokens
     # the architect plan section also surfaces, so subtract the plan set
     # to keep ``description`` source attribution honest. When the plan
@@ -216,6 +276,34 @@ def _collect_signals(
         sources.append("history")
 
     return files, sources
+
+
+def card_footprint(card_key: str, description: str, config: Config | None) -> set[str]:
+    """Return the conflict-detection file footprint of one card.
+
+    Pure function of the card's already-fetched ``description`` (no adapter
+    calls): description path mentions, the architect plan's ``Files:`` line
+    (or its path mentions) and the history hook. The parallel dispatcher
+    unions this into the card's predicted files when
+    ``CONFLICT_PREVENTION`` is on.
+    """
+    return _signals_from_description(card_key, description, config)[0]
+
+
+def _collect_signals(
+    card_key: str, adapter, config: Config,
+) -> tuple[set[str], list[str]]:
+    """Gather the file-footprint signals for one card.
+
+    Returns ``(file_set, signal_sources)`` where ``signal_sources`` is the
+    sorted list of source labels that contributed at least one path
+    (``description``, ``architect_plan``, ``history``).
+    """
+    try:
+        description = adapter.get_card_description(card_key) or ""
+    except Exception:
+        description = ""
+    return _signals_from_description(card_key, description, config)
 
 
 def _same_project(card_a: str, card_b: str, project_key: str) -> bool:

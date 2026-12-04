@@ -213,8 +213,8 @@ class TestParallelDispatchPath:
         assert k1_event["data"].get("failure_category") == "diff_too_large"
 
     def test_predict_files_logs_adapter_failure(self, tmp_path, capsys):
-        """Issue #4 regression: an adapter exception inside the predictor
-        must surface as a warning, not be silently swallowed.
+        """Issue #4 regression: an adapter exception inside the predictor's
+        prefetch must surface as a warning, not be silently swallowed.
         """
         cfg = _make_config(tmp_path, max_concurrent=1)
         adapter = MagicMock()
@@ -222,8 +222,9 @@ class TestParallelDispatchPath:
         adapter.get_card_comments.return_value = ""
 
         runner = _FakeRunner(cfg, adapter)
-        result = runner._predict_files_for_card("K-1")
-        assert result is None
+        description, comments = runner._fetch_card_content_for_predict("K-1")
+        assert description is None
+        assert runner._predict_files("K-1", description, comments) is None
         err = capsys.readouterr().err
         assert "predict_modified_files" in err
         assert "K-1" in err
@@ -456,3 +457,289 @@ class TestFailureDetailLogging:
         _BoomRunner(config, adapter)._run_batch_sequential(["id-1"])
         text = (tmp_path / ".sorta" / "failures.log").read_text(encoding="utf-8")
         assert "kaboom in process_card" in text
+
+
+# ---------------------------------------------------------------------------
+# Claude invocation from BaseRunner._render_and_run_claude
+# ---------------------------------------------------------------------------
+
+def _runner_named(name, cfg, adapter):
+    class _Named(BaseRunner):
+        def process_card(self, issue_key):  # pragma: no cover - unused
+            return "success"
+    _Named.name = name
+    return _Named(cfg, adapter)
+
+
+def _prompt_config(tmp_path, **over):
+    cfg = _make_config(tmp_path)
+    for key, value in over.items():
+        setattr(cfg, key, value)
+    prompts = tmp_path / "prompts"
+    prompts.mkdir(exist_ok=True)
+    for name in ("refine", "architect", "triage", "review", "code", "documenter"):
+        (prompts / f"{name}.md").write_text("Do {{CARD_KEY}}", encoding="utf-8")
+    return cfg
+
+
+def _fake_run_claude(captured):
+    def _fake(prompt_file, result_file, work_dir="", agent="", api_key="", **kwargs):
+        captured.append(kwargs)
+        Path(result_file).write_text("result text", encoding="utf-8")
+        return 0
+    return _fake
+
+
+from pathlib import Path  # noqa: E402  (used by the helpers above)
+
+
+class TestRenderAndRunClaudeToolRestrictions:
+    """Bug 6: read-only runners must not get write tools in the real repo."""
+
+    @pytest.mark.parametrize("name", ["refine", "architect", "triage", "review"])
+    def test_read_only_runners_disallow_write_tools(self, tmp_path, name):
+        cfg = _prompt_config(tmp_path)
+        runner = _runner_named(name, cfg, MagicMock())
+        captured: list = []
+        with patch("sortafit.runners.base.run_claude", side_effect=_fake_run_claude(captured)):
+            rc, text = runner._render_and_run_claude(f"{name}.md", {"CARD_KEY": "K-1"},
+                                                     card_key="K-1")
+        assert (rc, text) == (0, "result text")
+        tools = captured[0]["disallowed_tools"]
+        for tool in ("Write", "Edit", "NotebookEdit"):
+            assert tool in tools
+        assert any(t.startswith("Bash(git commit") for t in tools)
+        assert any(t.startswith("Bash(git push") for t in tools)
+        assert any(t.startswith("Bash(git checkout") for t in tools)
+        assert any(t.startswith("Bash(git reset") for t in tools)
+
+    @pytest.mark.parametrize("name", ["code", "documenter"])
+    def test_worktree_runners_keep_write_tools(self, tmp_path, name):
+        cfg = _prompt_config(tmp_path)
+        runner = _runner_named(name, cfg, MagicMock())
+        captured: list = []
+        with patch("sortafit.runners.base.run_claude", side_effect=_fake_run_claude(captured)):
+            runner._render_and_run_claude(f"{name}.md", {"CARD_KEY": "K-1"}, card_key="K-1")
+        assert not captured[0].get("disallowed_tools")
+
+
+class TestRenderAndRunClaudeTimeout:
+    """Bug 3: the Claude wall-clock timeout comes from config."""
+
+    def _timeout_for(self, tmp_path, **over):
+        cfg = _prompt_config(tmp_path, **over)
+        runner = _runner_named("refine", cfg, MagicMock())
+        captured: list = []
+        with patch("sortafit.runners.base.run_claude", side_effect=_fake_run_claude(captured)):
+            runner._render_and_run_claude("refine.md", {"CARD_KEY": "K-1"}, card_key="K-1")
+        return captured[0]["timeout_seconds"]
+
+    def test_minutes_converted_to_seconds(self, tmp_path):
+        assert self._timeout_for(tmp_path, claude_timeout_minutes=5) == 300
+
+    def test_zero_means_no_limit(self, tmp_path):
+        assert self._timeout_for(tmp_path, claude_timeout_minutes=0) is None
+
+    def test_default_is_sixty_minutes_when_config_lacks_field(self, tmp_path):
+        cfg = _prompt_config(tmp_path)
+        if hasattr(cfg, "claude_timeout_minutes"):
+            # Field already added by config.py -- its default must be 60.
+            assert cfg.claude_timeout_minutes == 60
+            return
+        assert self._timeout_for(tmp_path) == 3600
+
+
+class TestTeamPromptOverride:
+    def test_team_prompt_cache_wins_for_render(self, tmp_path):
+        cfg = _prompt_config(tmp_path)
+        team = tmp_path / ".sorta" / "team-prompts"
+        team.mkdir(parents=True)
+        (team / "refine.md").write_text("TEAM {{CARD_KEY}}", encoding="utf-8")
+        runner = _runner_named("refine", cfg, MagicMock())
+        seen = {}
+
+        def _fake(prompt_file, result_file, *a, **k):
+            seen["prompt"] = Path(prompt_file).read_text(encoding="utf-8")
+            Path(result_file).write_text("ok", encoding="utf-8")
+            return 0
+
+        with patch("sortafit.runners.base.run_claude", side_effect=_fake):
+            runner._render_and_run_claude("refine.md", {"CARD_KEY": "K-9"}, card_key="K-9")
+        assert seen["prompt"] == "TEAM K-9"
+
+
+# ---------------------------------------------------------------------------
+# Notifications (bug 7) and adapter cache (bug 8)
+# ---------------------------------------------------------------------------
+
+class _OutcomeRunner(BaseRunner):
+    name = "refine"
+
+    def __init__(self, config, adapter, outcomes, use_claude=False):
+        super().__init__(config, adapter)
+        self._outcomes = outcomes
+        self._use_claude = use_claude
+
+    def process_card(self, issue_key):
+        outcome = self._outcomes[issue_key]
+        if isinstance(outcome, Exception):
+            raise outcome
+        if self._use_claude and outcome != "skipped":
+            self._render_and_run_claude("refine.md", {"CARD_KEY": issue_key},
+                                        card_key=issue_key)
+        return outcome
+
+
+def _notify_config(tmp_path, max_concurrent=1):
+    cfg = _prompt_config(tmp_path)
+    cfg.slack_webhook_url = "https://hooks.example.invalid/test-do-not-use"
+    cfg.max_concurrent_cards = max_concurrent
+    cfg.max_skip_retries = 1
+    cfg.runner_refine_from = "LANE"
+    return cfg
+
+
+def _picked_up(mock_notify):
+    return [
+        c.kwargs.get("card_key") for c in mock_notify.call_args_list
+        if c.args[1] == "card_picked_up"
+    ]
+
+
+class TestCardPickedUpNotification:
+    def _run(self, tmp_path, outcomes, parallel=False, use_claude=False):
+        cfg = _notify_config(tmp_path, max_concurrent=2 if parallel else 1)
+        adapter = MagicMock()
+        adapter.get_cards_in_status.side_effect = [list(outcomes), [], [], []]
+        adapter.get_card_key.side_effect = lambda i: i
+        adapter.get_card_title.return_value = "Title"
+        adapter.get_card_description.return_value = ""
+        adapter.get_card_comments.return_value = ""
+        runner = _OutcomeRunner(cfg, adapter, outcomes, use_claude=use_claude)
+        runner.supports_parallel = parallel
+        with patch("sortafit.notifications.notify") as mock_notify, \
+             patch("sortafit.runners.base.run_claude",
+                   side_effect=_fake_run_claude([])), \
+             patch.object(runner, "_snapshot_prompts"):
+            runner.run()
+        return mock_notify
+
+    @pytest.mark.parametrize("parallel", [False, True])
+    def test_skipped_cards_do_not_notify(self, tmp_path, parallel):
+        mock_notify = self._run(tmp_path, {"K-1": "skipped", "K-2": "skipped"},
+                                parallel=parallel)
+        assert _picked_up(mock_notify) == []
+
+    @pytest.mark.parametrize("parallel", [False, True])
+    def test_worked_cards_notify_once(self, tmp_path, parallel):
+        mock_notify = self._run(
+            tmp_path, {"K-1": "success", "K-2": "skipped", "K-3": "failed"},
+            parallel=parallel,
+        )
+        assert sorted(_picked_up(mock_notify)) == ["K-1", "K-3"]
+
+    def test_claude_run_notifies_before_claude_and_only_once(self, tmp_path):
+        mock_notify = self._run(tmp_path, {"K-1": "success"}, use_claude=True)
+        assert _picked_up(mock_notify) == ["K-1"]
+
+    def test_exception_notifies_pickup_then_error(self, tmp_path):
+        mock_notify = self._run(tmp_path, {"K-1": RuntimeError("boom")})
+        events = [c.args[1] for c in mock_notify.call_args_list]
+        assert events == ["card_picked_up", "runner_error"]
+
+
+class TestAdapterCacheClearedEachRun:
+    def test_run_clears_whole_adapter_cache_first(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        adapter = MagicMock()
+        order: list[str] = []
+        adapter.clear_cache.side_effect = lambda *a, **k: order.append(f"clear{a}")
+        adapter.get_cards_in_status.side_effect = (
+            lambda *a, **k: order.append("fetch") or []
+        )
+        runner = _FakeRunner(cfg, adapter)
+        with patch.object(runner, "_snapshot_prompts"):
+            runner.run()
+        assert order[0] == "clear()"
+        assert "fetch" in order
+
+    def test_adapter_without_clear_all_does_not_break_run(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        adapter = MagicMock()
+        adapter.clear_cache.side_effect = TypeError("needs a key")
+        adapter.get_cards_in_status.return_value = []
+        runner = _FakeRunner(cfg, adapter)
+        with patch.object(runner, "_snapshot_prompts"):
+            assert runner.run() == 0
+
+
+# ---------------------------------------------------------------------------
+# Conflict prevention wiring (bug 10)
+# ---------------------------------------------------------------------------
+
+class TestConflictPreventionPrediction:
+    PLAN = (
+        "Spec mentions `sortafit/extra.py`.\n\n---\n"
+        "## Architecture Plan (Sorta)\n"
+        "## Relevant Files\n"
+        "- sortafit/a.py — does a\n"
+        "- Files: sortafit/a.py, sortafit/b.py\n"
+    )
+
+    def test_enabled_unions_conflict_footprint(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg.conflict_prevention = True
+        runner = _FakeRunner(cfg, MagicMock())
+        predicted = runner._predict_files("K-1", self.PLAN, "")
+        assert predicted == {"sortafit/a.py", "sortafit/b.py", "sortafit/extra.py"}
+
+    def test_disabled_uses_relevant_files_only(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg.conflict_prevention = False
+        runner = _FakeRunner(cfg, MagicMock())
+        predicted = runner._predict_files("K-1", self.PLAN, "")
+        assert predicted == {"sortafit/a.py", "sortafit/b.py"}
+
+    def test_unknown_prediction_stays_unknown(self, tmp_path):
+        """No Relevant Files block -> None (serialize against everything);
+        stray path mentions must never relax that to a known set."""
+        cfg = _make_config(tmp_path)
+        cfg.conflict_prevention = True
+        runner = _FakeRunner(cfg, MagicMock())
+        assert runner._predict_files("K-1", "Touches `sortafit/x.py`.", "") is None
+
+    def test_description_overlap_serializes_parallel_cards(self, tmp_path):
+        """Two architected cards with disjoint Relevant Files but the same
+        file mentioned in their specs must not run concurrently when
+        CONFLICT_PREVENTION is on."""
+        cfg = _make_config(tmp_path, max_concurrent=2)
+        cfg.conflict_prevention = True
+        descriptions = {
+            "K-1": "Edit `shared/config.py`.\n## Relevant Files\n- a/one.py — x\n",
+            "K-2": "Also edit `shared/config.py`.\n## Relevant Files\n- b/two.py — y\n",
+        }
+        adapter = MagicMock()
+        adapter.get_cards_in_status.return_value = ["K-1", "K-2"]
+        adapter.get_card_key.side_effect = lambda i: i
+        adapter.get_card_description.side_effect = lambda k: descriptions[k]
+        adapter.get_card_comments.return_value = ""
+
+        active: list[str] = []
+        max_active = [0]
+        lock = threading.Lock()
+
+        class _Tracking(_FakeRunner):
+            def process_card(self, issue_key):
+                with lock:
+                    active.append(issue_key)
+                    max_active[0] = max(max_active[0], len(active))
+                time.sleep(0.1)
+                with lock:
+                    active.remove(issue_key)
+                return "success"
+
+        runner = _Tracking(cfg, adapter)
+        runner.supports_parallel = True
+        with patch.object(runner, "_snapshot_prompts"):
+            assert runner.run() == 2
+        assert max_active[0] == 1

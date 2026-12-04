@@ -4,12 +4,15 @@ These tests don't actually run git or Claude -- the adapter, ``run_claude``,
 ``setup_worktree``, and PR handling are all stubbed. The point is to drive
 the full ``CodeRunner.run`` -> ``BaseRunner._run_batch_parallel`` ->
 ``dispatch_cards`` path against more than one card and verify the
-end-to-end behavior described in SF-41.
+end-to-end behavior described in SF-41. The scheduling tests instrument
+``process_card``; ``TestParallelCodeRunnerRealProcessCard`` runs the real
+one with only I/O stubbed.
 """
 from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -194,3 +197,96 @@ class TestParallelCodeRunner:
             count = runner.run()
         # Only SF-2 succeeded.
         assert count == 1
+
+
+class TestParallelCodeRunnerRealProcessCard:
+    """Drive the *real* ``CodeRunner.process_card`` through the parallel path.
+
+    The tests above replace ``process_card`` wholesale, so they can't catch
+    per-card state shared across worker threads. Here only the I/O
+    boundaries are stubbed (git/gh subprocesses, worktree setup, the Claude
+    CLI, PR creation) and two cards routed to *different* repos are forced
+    to overlap inside Claude. Every git call a worker makes after its
+    worktree exists must target that card's own repo.
+    """
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_two_cards_two_repos_run_concurrently_without_crossing_wires(
+        self, _gh, tmp_path,
+    ):
+        import os
+
+        cfg = _make_config(tmp_path, max_concurrent=2)
+        cfg.permission_precheck = False
+        front = str(tmp_path / "repos" / "front")
+        back = str(tmp_path / "repos" / "back")
+        cfg.target_repos = {"front": front, "back": back}
+        repo_for = {"SF-1": front, "SF-2": back}
+
+        cards = {
+            "SF-1": {"title": "Front work",
+                     "description": "## Relevant Files\n- web/app.js -- ui\n"},
+            "SF-2": {"title": "Back work",
+                     "description": "## Relevant Files\n- api/server.py -- api\n"},
+        }
+        adapter = _make_adapter(cards)
+        adapter.get_card_comments.side_effect = lambda k, for_prompt=False: ""
+        adapter.get_card_labels.side_effect = (
+            lambda k: ["repo:front"] if k == "SF-1" else ["repo:back"]
+        )
+        runner = CodeRunner(cfg, adapter)
+
+        lock = threading.Lock()
+        thread_card: dict[int, str] = {}
+        worktree_repo: dict[str, str] = {}
+        claude_dirs: dict[str, str] = {}
+        git_calls: list[tuple[int, list]] = []
+        both_in_claude = threading.Barrier(2, timeout=5)
+
+        def _setup_worktree(issue_key, branch_name, repo_root, worktree_dir,
+                            config, base_ref=None):
+            with lock:
+                thread_card[threading.get_ident()] = issue_key
+                worktree_repo[issue_key] = repo_root
+            return os.path.join(repo_root, ".worktrees", issue_key)
+
+        def _fake_run_claude(prompt_file, result_file, work_dir="", agent="",
+                             api_key="", **kwargs):
+            key = Path(prompt_file).read_text(encoding="utf-8").split()[-1]
+            with lock:
+                claude_dirs[key] = work_dir
+            both_in_claude.wait()  # proves the two cards overlap in Claude
+            Path(result_file).write_text(f"done {key}", encoding="utf-8")
+            return 0
+
+        def _subprocess(cmd, *args, **kwargs):
+            with lock:
+                git_calls.append((threading.get_ident(), list(cmd) if isinstance(cmd, list) else [cmd]))
+            return _passing_subprocess(cmd, *args, **kwargs)
+
+        with patch("sortafit.runners.code.setup_worktree", side_effect=_setup_worktree), \
+             patch("sortafit.runners.code.resolve_chain_base", return_value=None), \
+             patch.object(runner, "_check_dependencies", return_value=False), \
+             patch("sortafit.runners.base.run_claude", side_effect=_fake_run_claude), \
+             patch.object(runner, "_handle_pr", return_value="https://x/pr/1"), \
+             patch.object(runner, "_transition"), \
+             patch.object(runner, "_remove_worktree"), \
+             patch.object(runner, "_resolve_if_conflicting"), \
+             patch("sortafit.runners.code.enforce_protected_paths", return_value=False), \
+             patch("sortafit.runners.code.enforce_diff_limits", return_value=False), \
+             patch("sortafit.runners.code.subprocess.run", side_effect=_subprocess), \
+             patch.object(runner, "_snapshot_prompts"):
+            count = runner.run()
+
+        assert count == 2
+        assert worktree_repo == repo_for
+        for key, repo in repo_for.items():
+            assert claude_dirs[key].startswith(repo), (key, claude_dirs[key])
+        # No worker ever pointed git at the other card's repo.
+        for ident, cmd in git_calls:
+            key = thread_card.get(ident)
+            if key is None or "-C" not in cmd:
+                continue
+            target = cmd[cmd.index("-C") + 1]
+            other = repo_for["SF-2" if key == "SF-1" else "SF-1"]
+            assert not str(target).startswith(other), (key, cmd)

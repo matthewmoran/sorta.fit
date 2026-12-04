@@ -321,3 +321,69 @@ class TestDetectConflictsEvents:
         assert not any(
             e["event"] in ("conflict_detected", "conflict_check_passed") for e in events
         )
+
+
+class TestExtractFilesNoiseFiltering:
+    """Tokens that merely contain a dot are not file paths. With
+    CONFLICT_PREVENTION feeding the scheduler, noise like ``e.g`` would
+    serialize every pair of cards."""
+
+    @pytest.mark.parametrize("text", [
+        "Use the cache, e.g. redis, i.e. something fast.",
+        "Bump to v1.2.3 and 2.0.1.",
+        "Sorta.Fit posts a comment.",
+        "See https://example.com/docs for details.",
+    ])
+    def test_prose_noise_not_extracted(self, text):
+        assert extract_files_from_text(text) == set()
+
+    def test_real_paths_still_extracted_next_to_noise(self):
+        text = "Update `config.py` and sortafit/utils.py, e.g. the logger."
+        assert extract_files_from_text(text) == {"config.py", "sortafit/utils.py"}
+
+
+class TestParseFilesLine:
+    def test_splits_comma_list_and_strips_markup(self):
+        from sortafit.conflict import parse_files_line
+        assert parse_files_line("- Files: `a/b.py`, c/d.py., tests/*.py") == {
+            "a/b.py", "c/d.py", "tests/*.py",
+        }
+
+    def test_non_files_line_returns_none(self):
+        from sortafit.conflict import parse_files_line
+        assert parse_files_line("- a/b.py — description") is None
+
+    def test_rejects_non_path_tokens(self):
+        from sortafit.conflict import parse_files_line
+        assert parse_files_line("Files: none, TBD") == set()
+
+
+class TestCardFootprint:
+    def test_union_of_description_and_plan(self):
+        from sortafit.conflict import card_footprint
+        desc = (
+            "Touch `sortafit/x.py`.\n\n---\n## Architecture Plan (Sorta)\n"
+            "- Files: sortafit/y.py\n"
+        )
+        assert card_footprint("TEST-1", desc, None) == {"sortafit/x.py", "sortafit/y.py"}
+
+    def test_history_hook_included(self, monkeypatch, tmp_path):
+        from sortafit.conflict import card_footprint
+        config = _make_config(tmp_path)
+        monkeypatch.setattr(
+            "sortafit.conflict.extract_files_from_history",
+            lambda key, cfg: {"hist/file.py"},
+        )
+        assert card_footprint("TEST-1", "", config) == {"hist/file.py"}
+
+    def test_no_adapter_calls(self):
+        from sortafit.conflict import card_footprint
+        # Pure function of the already-fetched description.
+        assert card_footprint("TEST-1", "", None) == set()
+
+
+class TestFilesOverlapForTracker:
+    def test_glob_aware_overlap_helper(self):
+        from sortafit.conflict import files_overlap
+        assert files_overlap({"sortafit/runners/*.py"}, {"sortafit/runners/code.py"})
+        assert not files_overlap({"a/x.py"}, {"b/y.py"})

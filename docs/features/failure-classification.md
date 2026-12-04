@@ -19,7 +19,7 @@ Classification data flows into the [event log](event-logging.md), giving visibil
 | **Test Failure** | `test_failure` | `FAILED`, `AssertionError`, `pytest` in stderr; or review mentioning test failures | Bounce to code lane — re-run with test context |
 | **Review Rejection (Style)** | `review_rejection_style` | All Critical/Warning issues in the review are about naming, formatting, unused code, lint, conventions | Bounce to code lane — targeted style fixes |
 | **Review Rejection (Logic)** | `review_rejection_logic` | Any Critical/Warning issue is about behavior, edge cases, security, algorithms, missing validation | Route to architect lane (if configured) for re-planning, then back to code |
-| **Timeout** | `timeout` | `timed out`, `SIGTERM`, `SIGKILL` in stderr | Simple retry — no prompt changes |
+| **Timeout** | `timeout` | `timed out`, `SIGTERM`, `SIGKILL` in stderr (including Sorta's own `Claude timed out after N minutes …` message when `CLAUDE_TIMEOUT_MINUTES` kills a run) | Simple retry — no prompt changes |
 | **Unknown** | `unknown` | No matching signal, empty inputs, or ambiguous data | Current default behavior — bounce to code lane |
 
 ## Usage
@@ -148,7 +148,7 @@ FailureCategory.UNKNOWN                 # "unknown"
 
 ### `get_last_stderr()`
 
-Accessor for the last Claude CLI stderr output, used by runners to feed the classifier:
+Accessor for the stderr of the calling thread's last Claude CLI run, used by runners to feed the classifier:
 
 ```python
 from sortafit.claude import get_last_stderr
@@ -156,13 +156,13 @@ from sortafit.claude import get_last_stderr
 stderr = get_last_stderr()  # Returns str — empty if no stderr was captured
 ```
 
-This follows the same module-level state pattern as `get_rate_limit_reset()`.
+Like `get_rate_limit_reset()`, the value is thread-local, so a parallel worker always classifies its own card's failure. When the run produced no stderr, it carries Sorta's explanation instead — the error `result` text, `Claude exited with code N`, a "no result event" note, or the timeout message.
 
 ## How Classification Works
 
 ### Review Rejection Sub-classification
 
-When a review body is present, the classifier parses it for structured issue blocks matching the review prompt format (`**Severity**: Critical/Warning/Suggestion`, `**What**:`, `**Fix**:`).
+When a review body is present, the classifier parses it for structured issue blocks matching the review prompt format: a `Severity` field (Critical/Warning/Suggestion) followed by `What` / `Fix` fields. All common markdown spellings of a field label are accepted — `**Severity**: Warning`, `**Severity:** Warning`, `**Severity** — Warning` (the form `prompts/review.md` shows) and plain `Severity: Warning` — and likewise for `What` and `Fix`.
 
 For each Critical or Warning issue:
 
@@ -173,7 +173,11 @@ If any Critical/Warning issue matches a logic indicator, the entire review is cl
 
 When the review body mentions test failures or build/compilation errors explicitly, those take priority over the style-vs-logic analysis.
 
-Unstructured review bodies (no `**Severity**` blocks found) default to `review_rejection_logic` as a conservative fallback — it is safer to re-plan than to assume a style-only fix will suffice.
+Unstructured review bodies (no `Severity` fields found) default to `review_rejection_logic` as a conservative fallback — it is safer to re-plan than to assume a style-only fix will suffice.
+
+### Smart-retry prompt
+
+On the next code-runner pass the bounce comment's `<!-- sortafit-retry-category: … -->` marker selects `prompts/retry_sections/<category>.md`, which `sortafit.retry.render_retry_prompt()` drops into the `code_retry_base.md` base prompt. A team-synced `code_retry_base.md` in `.sorta/team-prompts/` overrides the bundled base prompt, the same way the team-prompt cache overrides other runner prompts; the section files always come from `prompts/retry_sections/`.
 
 ### Code Failure Classification
 

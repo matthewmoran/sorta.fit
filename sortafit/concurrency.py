@@ -48,24 +48,36 @@ class ConflictTracker:
 
     Two entries are considered to overlap when:
       * either side's prediction is ``None``, OR
-      * the intersection of their predicted file sets is non-empty.
+      * the intersection of their predicted file sets is non-empty, OR
+      * (``glob_aware=True``, used when ``CONFLICT_PREVENTION`` is on) a
+        glob/basename in one set matches a path in the other
+        (``conflict.files_overlap``).
 
     Otherwise they're disjoint and may run concurrently.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, glob_aware: bool = False) -> None:
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._in_flight: dict[str, Optional[set[str]]] = {}
+        self._glob_aware = glob_aware
 
-    @staticmethod
+    def _shared_files(self, a: set[str], b: set[str]) -> set[str]:
+        """Files (or ``a<->b`` glob matches) shared by two known predictions."""
+        shared = a & b
+        if self._glob_aware and not shared:
+            from sortafit.conflict import files_overlap
+            shared = files_overlap(a, b)
+        return shared
+
     def _overlaps(
+        self,
         a: Optional[set[str]],
         b: Optional[set[str]],
     ) -> bool:
         if a is None or b is None:
             return True
-        return bool(a & b)
+        return bool(self._shared_files(a, b))
 
     def find_conflicts(
         self,
@@ -117,7 +129,7 @@ class ConflictTracker:
             elif in_flight_predicted is None:
                 overlap = set(predicted)
             else:
-                overlap = predicted & in_flight_predicted
+                overlap = self._shared_files(predicted, in_flight_predicted)
             conflicts.append((key, overlap))
         return conflicts
 
@@ -125,7 +137,8 @@ class ConflictTracker:
         self,
         card_key: str,
         predicted: Optional[set[str]],
-    ) -> list[tuple[str, set[str]]]:
+        abort: Optional[threading.Event] = None,
+    ) -> Optional[list[tuple[str, set[str]]]]:
         """Atomically wait until clear, then register the entry.
 
         Holds the condition-variable lock across the "no conflicts" check
@@ -135,10 +148,16 @@ class ConflictTracker:
         Returns the list of conflicts observed on the *first* check
         (empty when the card cleared immediately). Callers use that to
         emit a ``cards_serialized_for_conflict`` event before processing.
+
+        When ``abort`` is set (checked on entry and every time the waiter
+        wakes), returns ``None`` *without* registering -- the dispatcher uses
+        this to stop queued cards once the batch hit a rate limit.
         """
         first_conflicts: Optional[list[tuple[str, set[str]]]] = None
         with self._cv:
             while True:
+                if abort is not None and abort.is_set():
+                    return None
                 conflicts = self._conflicts_locked(card_key, predicted)
                 if first_conflicts is None:
                     first_conflicts = conflicts
@@ -179,25 +198,38 @@ def dispatch_cards(
     omitted from the result list, matching today's sequential behavior
     where a ``get_card_key`` failure ``continue``s without an event.
 
-    On ``ClaudeRateLimited`` from any worker: ``as_completed`` surfaces
-    the exception immediately, pending (not-yet-started) tasks are
-    cancelled via ``Future.cancel()``, in-flight workers are allowed to
-    finish their current card, and the exception is re-raised once all
-    workers settle. Worker-bug exceptions (anything other than
-    ``ClaudeRateLimited``) are logged via ``log_warn`` rather than being
-    silently swallowed -- per-card failures are normally converted to
-    ``_DispatchOutcome("failed")`` inside ``process_one``, so any leak
-    here is a regression worth surfacing.
+    On ``ClaudeRateLimited`` from any worker: a shared stop event is set
+    *before* that worker releases its tracker slot, so workers blocked in
+    ``wait_and_register`` (or still fetching) bail out without running
+    Claude; ``as_completed`` surfaces the exception immediately, pending
+    (not-yet-started) tasks are cancelled via ``Future.cancel()``, workers
+    already inside ``process_one`` finish their current card, and the
+    exception is re-raised once all workers settle. Bailed-out cards get no
+    outcome (like cancelled ones) and are picked up again next cycle.
+    Worker-bug exceptions (anything other than ``ClaudeRateLimited``) are
+    logged via ``log_warn`` rather than being silently swallowed -- per-card
+    failures are normally converted to ``_DispatchOutcome("failed")`` inside
+    ``process_one``, so any leak here is a regression worth surfacing.
+
+    When ``config.conflict_prevention`` is on, the tracker compares
+    predictions glob-aware (see ``ConflictTracker``).
     """
     from sortafit.runners.base import ClaudeRateLimited  # local import: avoids cycle
 
     pool_size = max(1, min(len(issue_ids), config.max_concurrent_cards))
-    tracker = ConflictTracker()
+    tracker = ConflictTracker(
+        glob_aware=bool(getattr(config, "conflict_prevention", False)),
+    )
     results: list[_DispatchOutcome] = []
     results_lock = threading.Lock()
     rate_limited_exc: list[BaseException] = []
+    # Set as soon as any worker hits the rate limit; every other worker
+    # checks it before starting Claude work.
+    stop = threading.Event()
 
     def _worker(issue_id: object) -> None:
+        if stop.is_set():
+            return
         # Fetch happens off the conflict-tracker so multiple workers can
         # pull predicted-file data concurrently. Once we know the card's
         # predicted files, we wait for clearance against in-flight cards
@@ -216,8 +248,13 @@ def dispatch_cards(
 
         set_log_context(issue_key)
         try:
-            conflicts = tracker.wait_and_register(issue_key, predicted)
+            conflicts = tracker.wait_and_register(issue_key, predicted, abort=stop)
+            if conflicts is None:
+                # Rate limit hit while we waited: never registered, no-op.
+                return
             try:
+                if stop.is_set():
+                    return  # slot released by the ``finally`` below
                 if conflicts:
                     conflict_keys = sorted({k for k, _ in conflicts})
                     overlap_files: set[str] = set()
@@ -236,13 +273,16 @@ def dispatch_cards(
                 outcome = process_one(issue_key, fetch_result)
                 with results_lock:
                     results.append(outcome)
+            except ClaudeRateLimited as exc:
+                # Stop the batch *before* releasing the slot: release()
+                # wakes waiters, and they must already see the stop flag.
+                stop.set()
+                with results_lock:
+                    if not rate_limited_exc:
+                        rate_limited_exc.append(exc)
+                raise
             finally:
                 tracker.release(issue_key)
-        except ClaudeRateLimited as exc:
-            with results_lock:
-                if not rate_limited_exc:
-                    rate_limited_exc.append(exc)
-            raise
         finally:
             clear_log_context()
 

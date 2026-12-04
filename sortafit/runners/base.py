@@ -1,8 +1,10 @@
 """Sorta.Fit base runner -- extracts the shared loop pattern from all bash runners."""
 from __future__ import annotations
 
+import os
 import tempfile
 import threading
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +15,42 @@ from sortafit.events import log_event
 from sortafit.prompt_versioning import snapshot_prompt
 from sortafit.queue import CardQueue
 from sortafit.utils import log_error, log_info, log_step, log_warn, render_template, set_rate_limited
+
+
+# Runners whose Claude run only *returns text* that Sorta writes to the board.
+# They run in the user's real target repo root (no worktree), so Claude gets
+# no file-writing tools and no branch-/history-changing git commands there,
+# whatever the target repo's own settings would allow.
+READ_ONLY_RUNNERS = frozenset({"refine", "architect", "triage", "review"})
+
+# Passed as ``--disallowedTools`` for READ_ONLY_RUNNERS (mirrors the
+# refiner/architect/triager/reviewer agent definitions).
+READ_ONLY_DISALLOWED_TOOLS: tuple[str, ...] = (
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "Bash(git add:*)",
+    "Bash(git commit:*)",
+    "Bash(git push:*)",
+    "Bash(git pull:*)",
+    "Bash(git checkout:*)",
+    "Bash(git switch:*)",
+    "Bash(git restore:*)",
+    "Bash(git reset:*)",
+    "Bash(git stash:*)",
+    "Bash(git merge:*)",
+    "Bash(git rebase:*)",
+    "Bash(git clean:*)",
+    "Bash(git worktree:*)",
+)
+
+
+def _new_temp_file(suffix: str) -> Path:
+    """Create an empty temp file safely (``mkstemp``, no name race)."""
+    fd, name = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    return Path(name)
 
 
 class ClaudeRateLimited(Exception):
@@ -62,6 +100,9 @@ class BaseRunner(ABC):
         # the same fields a second time. The sequential path leaves the
         # slots empty, so adapter calls go through unchanged.
         self._card_cache_tls = threading.local()
+        # Thread-local "which card is this thread working, and has its
+        # card_picked_up notification gone out" (see _mark_card_started).
+        self._pickup_tls = threading.local()
 
     @property
     def _last_failure_category(self) -> str:
@@ -159,6 +200,15 @@ class BaseRunner(ABC):
         log_info(f"{self.name.capitalize()}: checking {self.from_status} lane...")
         log_event("runner_started", self.config, runner_name=self.name)
 
+        # Start every run from fresh board data. Cards read on the side
+        # (dependency checks, bounce scans, queue scoring) would otherwise
+        # stay cached for the life of the process -- e.g. a blocker moved
+        # to Done would keep blocking until restart.
+        try:
+            self.adapter.clear_cache()
+        except Exception:
+            pass
+
         self._snapshot_prompts()
 
         cards_processed = 0
@@ -224,7 +274,7 @@ class BaseRunner(ABC):
 
             self._last_failure_category = ""
             self._last_failure_detail = ""
-            self._notify_card_picked_up(issue_key)
+            self._begin_card(issue_key)
 
             try:
                 try:
@@ -235,9 +285,15 @@ class BaseRunner(ABC):
                     log_error(f"Unexpected error processing {issue_key}: {exc}")
                     if not self._last_failure_detail:
                         self._last_failure_detail = str(exc)
+                    self._mark_card_started(issue_key)
                     self._emit_card_failed(issue_key)
                     self._notify_runner_error(issue_key, exc)
                     continue
+
+                if outcome != "skipped":
+                    # Worked (not merely skipped): announce the pickup if
+                    # the runner didn't already (no Claude run, e.g. merge).
+                    self._mark_card_started(issue_key)
 
                 if outcome == "skipped":
                     log_event(
@@ -278,15 +334,9 @@ class BaseRunner(ABC):
                 log_warn(f"Failed to fetch key for issue {issue_id}. Skipping.")
                 return None
             description, comments = self._fetch_card_content_for_predict(issue_key)
-            from sortafit.runner_lib import predict_modified_files
-            predicted = predict_modified_files(
-                description if description is not None else "",
-                comments if comments is not None else "",
-            )
-            # Note: predict_modified_files returns ``None`` when no
-            # ``## Relevant Files`` block was found, which the dispatcher
-            # treats as "unknown" and serializes conservatively against
-            # all in-flight cards.
+            # ``None`` (no ``## Relevant Files`` block) means "unknown": the
+            # dispatcher serializes the card against all in-flight cards.
+            predicted = self._predict_files(issue_key, description, comments)
             return {
                 "issue_key": issue_key,
                 "predicted_files": predicted,
@@ -302,7 +352,9 @@ class BaseRunner(ABC):
                 fetch_result.get("description"),
                 fetch_result.get("comments"),
             )
-            self._notify_card_picked_up(issue_key)
+            self._last_failure_category = ""
+            self._last_failure_detail = ""
+            self._begin_card(issue_key)
             try:
                 outcome = self.process_card(issue_key)
             except ClaudeRateLimited:
@@ -314,6 +366,7 @@ class BaseRunner(ABC):
                 log_error(f"Unexpected error processing {issue_key}: {exc}")
                 if not self._last_failure_detail:
                     self._last_failure_detail = str(exc)
+                self._mark_card_started(issue_key)
                 # Emit the event from the worker so it lands on disk even
                 # if a sibling worker raises ClaudeRateLimited and
                 # dispatch_cards re-raises before _run_batch_parallel sees
@@ -329,6 +382,9 @@ class BaseRunner(ABC):
                     self.adapter.clear_cache(issue_key)
                 except Exception:
                     pass
+
+            if outcome != "skipped":
+                self._mark_card_started(issue_key)
 
             if outcome == "failed":
                 category = self._emit_card_failed(issue_key)
@@ -379,26 +435,38 @@ class BaseRunner(ABC):
             comments = None
         return description, comments
 
-    def _predict_files_for_card(self, issue_key: str):
-        """Predict the file set a card is likely to touch.
+    def _predict_files(self, issue_key: str, description, comments):
+        """Predict the file set a card is likely to touch (parallel dispatch).
 
-        Default implementation parses the architect plan + refined spec
-        attached to the card. Subclasses may override to plug in a different
-        signal (e.g., a label-based predictor) but must keep the contract:
-        return ``set[str]`` for known file lists or ``None`` for unknown.
+        Parses the card's ``## Relevant Files`` block / ``Files:`` line
+        (``runner_lib.predict_modified_files``). When ``CONFLICT_PREVENTION``
+        is on, the implicit-conflict footprint (``conflict.card_footprint``:
+        description path mentions, architect-plan files, history hook) is
+        unioned in, so cards that mention the same files are serialized by
+        the ``ConflictTracker``.
 
-        When the adapter fails to fetch description/comments, log a warning
-        so operators can distinguish an adapter outage from "card has no
-        architect plan" (both produce ``None`` and trigger conservative
-        serialization, but the former is an operational signal).
+        ``description`` / ``comments`` are the already-fetched values (``None``
+        when the fetch failed). Returns ``set[str]`` for a known file list or
+        ``None`` for unknown. An unknown prediction stays unknown -- it is
+        already serialized against everything, and stray path mentions must
+        never relax that. Subclasses may override but must keep the contract.
         """
         from sortafit.runner_lib import predict_modified_files
 
-        description, comments = self._fetch_card_content_for_predict(issue_key)
-        return predict_modified_files(
+        predicted = predict_modified_files(
             description if description is not None else "",
             comments if comments is not None else "",
         )
+        if predicted is None or not getattr(self.config, "conflict_prevention", False):
+            return predicted
+        try:
+            from sortafit.conflict import card_footprint
+            return set(predicted) | card_footprint(
+                issue_key, description or "", self.config,
+            )
+        except Exception as exc:  # noqa: BLE001 -- prediction must never kill dispatch
+            log_warn(f"Conflict footprint failed for {issue_key}: {exc}")
+            return predicted
 
     # -- Abstract method --
 
@@ -450,29 +518,47 @@ class BaseRunner(ABC):
             card_key: Card key associated with this run; included in the
                 ``claude_usage`` event for cost-per-card attribution.
 
+        The template resolves through ``_resolve_prompt_path`` (team-prompt
+        cache first, the same path ``_snapshot_prompts`` versions). Claude
+        runs with the ``CLAUDE_TIMEOUT_MINUTES`` wall-clock limit, and
+        read-only runners (``READ_ONLY_RUNNERS``) get
+        ``READ_ONLY_DISALLOWED_TOOLS``. Starting Claude counts as picking the
+        card up (one ``card_picked_up`` notification per card).
+
         Returns:
-            (return_code, result_text) -- rc is 0=success, 1=failure, 2=rate_limit
+            (return_code, result_text) -- rc is 0=success, 1=failure,
+            2=rate_limit, 3=non-progress abort
         """
-        from sortafit.runner_lib import emit_claude_usage
+        from sortafit.runner_lib import claude_timeout_seconds, emit_claude_usage
 
         template_path = self._resolve_prompt_path(template_name)
 
         prompt = render_template(template_path, **extra_vars)
 
-        prompt_file = Path(tempfile.mktemp(suffix=".prompt.md"))
-        result_file = Path(tempfile.mktemp(suffix=".result.md"))
+        prompt_file = _new_temp_file(".prompt.md")
+        result_file = _new_temp_file(".result.md")
+        # run_claude writes the result only on success; never read a stale
+        # empty file as a result.
+        result_file.unlink(missing_ok=True)
 
         try:
             prompt_file.write_text(prompt, encoding="utf-8")
 
+            self._mark_card_started(card_key or None)
             log_event("claude_started", self.config, runner_name=self.name)
 
-            rc = run_claude(prompt_file, result_file, work_dir, self.agent,
-                            api_key=self.config.anthropic_api_key)
+            start = time.monotonic()
+            rc = run_claude(
+                prompt_file, result_file, work_dir, self.agent,
+                api_key=self.config.anthropic_api_key,
+                timeout_seconds=claude_timeout_seconds(self.config),
+                disallowed_tools=self._claude_disallowed_tools(),
+            )
 
             log_event(
                 "claude_completed", self.config,
                 runner_name=self.name,
+                duration_s=str(int(time.monotonic() - start)),
                 exit_code=str(rc),
             )
 
@@ -483,13 +569,9 @@ class BaseRunner(ABC):
                 # Rate limited -- write the rate file so the loop can sleep
                 reset_epoch = get_rate_limit_reset()
                 set_rate_limited(self.config.sorta_root, reset_epoch)
-                prompt_file.unlink(missing_ok=True)
-                result_file.unlink(missing_ok=True)
                 return rc, ""
 
             if rc != 0:
-                prompt_file.unlink(missing_ok=True)
-                result_file.unlink(missing_ok=True)
                 return rc, ""
 
             result_text = result_file.read_text(encoding="utf-8") if result_file.exists() else ""
@@ -497,6 +579,12 @@ class BaseRunner(ABC):
         finally:
             prompt_file.unlink(missing_ok=True)
             result_file.unlink(missing_ok=True)
+
+    def _claude_disallowed_tools(self) -> list[str] | None:
+        """``--disallowedTools`` for this runner's Claude runs, or ``None``."""
+        if self.name in READ_ONLY_RUNNERS:
+            return list(READ_ONLY_DISALLOWED_TOOLS)
+        return None
 
     def _snapshot_prompts(self) -> None:
         """Snapshot the runner's prompt template once per execution cycle.
@@ -660,8 +748,40 @@ class BaseRunner(ABC):
             log_warn(f"Approval gate check failed for {issue_key}/{checkpoint}: {exc}")
             return "pending"
 
+    def _begin_card(self, issue_key: str) -> None:
+        """Reset this thread's per-card pickup state (called per card)."""
+        self._pickup_tls.key = issue_key
+        self._pickup_tls.notified = False
+
+    def _mark_card_started(self, issue_key: str | None = None) -> None:
+        """Announce that real work started on the current card -- once per card.
+
+        ``card_picked_up`` used to fire before ``process_card``, so cards that
+        were only *skipped* (approval pending, PR not approved, blocked by a
+        dependency or a deterministic failure) posted to Slack/Teams every
+        cycle. Now it fires when the card is actually worked: when Claude
+        starts (``_render_and_run_claude``), or -- for runners that don't run
+        Claude -- after ``process_card`` returns anything but ``"skipped"``
+        (or raises). Runners may call this themselves as soon as they commit
+        to working a card (e.g. before a Claude run that bypasses
+        ``_render_and_run_claude``). Thread-local, so parallel workers each
+        track their own card.
+        """
+        current = getattr(self._pickup_tls, "key", None)
+        key = issue_key or current
+        if not key:
+            return
+        if key != current:
+            self._begin_card(key)
+        if getattr(self._pickup_tls, "notified", False):
+            return
+        self._pickup_tls.notified = True
+        self._notify_card_picked_up(key)
+
     def _notify_card_picked_up(self, issue_key: str) -> None:
         """Best-effort chat notification when a card is picked up.
+
+        Called through ``_mark_card_started`` (once per worked card).
 
         Fires when any chat backend is configured (Slack or Microsoft
         Teams). The ``notify`` dispatcher itself short-circuits per

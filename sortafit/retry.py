@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 
 from sortafit.failure_classifier import FailureCategory
-from sortafit.utils import log_warn, render_template
+from sortafit.utils import log_warn, render_template, render_template_text
 
 
 _MARKER_RE = re.compile(r"<!--\s*sortafit-retry-category:\s*([a-z_]+)\s*-->")
@@ -58,16 +58,28 @@ def render_retry_prompt(
     ``retry_sections/<category>.md``, then substitutes ``{{KEY}}``
     placeholders from ``extra_vars``.
 
+    Like ``BaseRunner._resolve_prompt_path``, a team-synced override at
+    ``<sorta_root>/.sorta/team-prompts/code_retry_base.md`` wins over the
+    bundled base prompt. (Section files live in a subdirectory, which the
+    flat team-prompt cache cannot hold, so they always come from
+    ``prompts/retry_sections/``.)
+
     When a section file is missing, falls back to the UNKNOWN section.
     """
     prompts_dir = Path(sorta_root) / "prompts"
-    base_path = prompts_dir / "code_retry_base.md"
+    team_base = Path(sorta_root) / ".sorta" / "team-prompts" / "code_retry_base.md"
+    base_path = team_base if team_base.exists() else prompts_dir / "code_retry_base.md"
 
     section_path = prompts_dir / "retry_sections" / f"{category.value}.md"
     if not section_path.exists():
         log_warn(f"No retry section for category {category.value}; using UNKNOWN.")
         section_path = prompts_dir / "retry_sections" / "unknown.md"
 
-    section_content = section_path.read_text(encoding="utf-8").strip()
+    # Render the section with the same variables first: the single-pass
+    # renderer never re-scans substituted values, so placeholders inside the
+    # section would otherwise be left as literal {{KEY}} text.
+    section_content = render_template_text(
+        section_path.read_text(encoding="utf-8").strip(), **extra_vars,
+    )
     rendered = render_template(base_path, CATEGORY_SECTION=section_content, **extra_vars)
     return rendered
