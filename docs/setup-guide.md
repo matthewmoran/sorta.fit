@@ -107,7 +107,7 @@ Each line is `KEY=value`. Values may be wrapped in `"double"` or `'single'` quot
 | `DEFAULT_REPO` | (empty) | Registry key used when a card has no `repo:` label. Must match a key in `TARGET_REPOS` |
 | `MERGE_STRATEGY` | `merge` | How to merge PRs: `merge`, `squash`, or `rebase` |
 | `GIT_RELEASE_BRANCH` | (empty) | Release branch for promotion PRs after merge |
-| `MAX_SKIP_RETRIES` | `3` | Extra batches to fetch if all cards in a batch are skipped |
+| `MAX_SKIP_RETRIES` | `3` | Most batches a runner fetches per cycle while no card in a batch succeeds |
 | `MAX_CARDS_ARCHITECT` | `5` | Maximum cards to architect per cycle |
 | `MAX_CARDS_BOUNCE` | `10` | Maximum cards to check for bounces per cycle |
 | `MAX_CARDS_MERGE` | `10` | Maximum cards to check for merge per cycle |

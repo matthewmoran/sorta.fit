@@ -75,7 +75,7 @@ Tests use [pytest](https://docs.pytest.org/) with pytest-mock and responses.
 
 ### Core Loop
 
-`sortafit/loop.py` (`run_loop()`) -> loads config (`sortafit/config.py`) -> validates dependencies (`sortafit/deps.py`) -> acquires `.automation.lock` -> runs enabled runners in sequence -> sleeps adaptively (`POLL_INTERVAL_ACTIVE` if work was found, `POLL_INTERVAL_IDLE` if not, minus cycle runtime) -> repeats. `sortafit/utils.py` provides logging, lock management, template rendering (`{{KEY}}` substitution), and git helpers.
+`sortafit/loop.py` (`run_loop()`) -> loads config (`sortafit/config.py`) -> checks required tools (`preflight_check()` in `sortafit/utils.py`) -> acquires `.automation.lock` -> runs enabled runners in sequence -> sleeps adaptively (`POLL_INTERVAL_ACTIVE` if work was found, `POLL_INTERVAL_IDLE` if not, minus cycle runtime) -> repeats. `sortafit/utils.py` provides logging, lock management, template rendering (`{{KEY}}` substitution), and git helpers.
 
 ### Adapter Layer
 
@@ -91,10 +91,11 @@ Adapters in `sortafit/adapters/` implement the `BoardAdapter` abstract base clas
 - `get_card_title(issue_key)` -- returns the title/summary
 - `get_card_type(issue_key)` -- returns the issue type (Bug, Story, Task, etc.)
 - `get_card_description(issue_key)` -- returns description as markdown
-- `get_card_comments(issue_key)` -- returns all comments as formatted text
+- `get_card_comments(issue_key, for_prompt=False)` -- returns all comments as formatted text
+- `get_card_labels(issue_key)` -- returns the card's labels
 - `update_description(issue_key, markdown)` -- replaces the card description
 - `add_comment(issue_key, comment)` -- adds a comment to the card
-- `transition(issue_key, transition_id)` -- moves the card to a new status
+- `transition(issue_key, transition_id, target_status=None)` -- moves the card to a new status
 - `discover()` -- discovers board statuses and transitions
 
 Currently implemented: Jira Cloud (`sortafit/adapters/jira.py`), Linear (`sortafit/adapters/linear.py`), GitHub Issues (`sortafit/adapters/github_issues.py`).
@@ -111,7 +112,7 @@ Each runner in `sortafit/runners/` extends `BaseRunner` (`sortafit/runners/base.
 - **bounce** -- Detects rejected PRs, routes back for rework or escalates after `MAX_BOUNCES` (QA -> Agent)
 - **documenter** -- Generates/updates project docs from card specs in isolated worktrees, opens PR (configurable lanes)
 - **merge** -- Merges approved PRs, transitions card to done (QA -> Done)
-- **release_notes** -- Generates release notes from merged cards
+- **release_notes** -- Not a polling runner: `python -m sortafit release-notes` drafts release notes from the target repo's git commits since a tag, date, or SHA
 
 ### Prompt Templates
 
@@ -127,7 +128,7 @@ Each runner in `sortafit/runners/` extends `BaseRunner` (`sortafit/runners/base.
 | `sortafit/runners/base.py` | `BaseRunner` ABC with the shared batch loop pattern |
 | `sortafit/claude.py` | Claude Code CLI wrapper (`run_claude()`) |
 | `sortafit/events.py` | Structured event logging (`log_event()`) |
-| `sortafit/deps.py` | Dependency validation (preflight checks) |
+| `sortafit/deps.py` | Card dependency-link detection (cards blocked by an unfinished card wait) |
 | `sortafit/gh_auth.py` | GitHub App authentication and token refresh |
 | `sortafit/adapters/config_loader.py` | Adapter config file parser |
 | `sortafit/adapters/jira_adf.py` | Jira Atlassian Document Format (ADF) conversion |
@@ -188,20 +189,20 @@ All changes to core modules must follow TDD:
 
 Key functions in `runner_lib.py`:
 - `runner_transition(issue_key, target_status, verb, config, adapter)` -- handles transition with guard check and logging
-- `setup_worktree(issue_key, branch_name, config, worktree_base)` -- full worktree lifecycle (branch, create, settings, install)
-- `run_claude_safe(prompt, result_file, work_dir)` -- wraps `run_claude` with temp file cleanup on failure
-- `check_pr_review_state(pr_url, expected_state)` -- checks GitHub PR review decision
-- `extract_pr_url(comments_text)` (in `sortafit/utils.py`) -- returns the PR URL from Sorta.Fit's own bot comment lines only (`PR opened:`, `PR updated:`, ...), so a PR link pasted by a person is never reviewed or merged
+- `setup_worktree(issue_key, branch_name, repo_root, worktree_dir, config, base_ref=None)` -- full worktree lifecycle (branch, create, settings, install)
+- `run_claude_safe(prompt_file, result_file, work_dir, ...)` -- wraps `run_claude` with temp file cleanup on failure
+- `check_pr_review_state(pr_url, expected)` -- checks GitHub PR review decision
+- `extract_pr_url(comments_text)` (in `sortafit/utils.py`) -- returns the PR URL from Sorta.Fit's own bot comment lines only (`PR opened:`, `PR updated:`, ...), so a PR link mentioned in ordinary discussion is ignored. It matches the line's text, not its author, and merge still requires an `APPROVED` review
 
 Key base class in `runners/base.py`:
 - `BaseRunner` ABC -- implements the shared batch loop (fetch cards, process each, handle skip-retry logic)
-- Subclasses override `process_card()` (and optionally `fetch_card_data()`) for runner-specific logic
+- Subclasses set `name`, implement `process_card()` (returning `"success"`, `"skipped"` or `"failed"`), and set `supports_parallel` if cards can run concurrently. Runners not listed in `READ_ONLY_RUNNERS` (`sortafit/runners/base.py`) may edit files, so a new read-only runner must be added there
 - Raises `ClaudeRateLimited` when Claude returns exit code 2
 
 ## Code Conventions
 
 - Python 3.10+ with type hints throughout
-- PEP 8 style, enforced by standard tooling
+- PEP 8 style (no linter runs in CI; follow it by hand)
 - Use `dataclasses` for structured data (see `Config` in `sortafit/config.py`)
 - Use ABC/abstractmethod for interfaces (see `BoardAdapter` in `sortafit/adapters/base.py`)
 - Logging via `log_info`, `log_warn`, `log_error`, `log_step` from `sortafit/utils.py` -- no bare `print()`
@@ -216,7 +217,7 @@ Key base class in `runners/base.py`:
 
 ## Rules for All Agents
 
-These rules apply to every Sorta.Fit agent (`refiner`, `architect`, `coder`, `reviewer`, `triager`, `documenter`) and live here so individual agent files and prompt templates can stay focused on their specific behavior. Each agent picks them up automatically because Claude Code auto-loads `CLAUDE.md` from the working directory.
+These rules apply to every Sorta.Fit agent (`refiner`, `architect`, `coder`, `reviewer`, `triager`, `documenter`) and live here so individual agent files and prompt templates can stay focused on their specific behavior. Claude Code auto-loads `CLAUDE.md` from the repository it runs in, so these apply when Sorta.Fit works on its own repository; other target repos use their own `CLAUDE.md`.
 
 **Git safety:**
 - Never push to or modify `main`, `master`, `dev`, or `develop` branches
@@ -239,14 +240,14 @@ Lines starting with `---` in a card description or comment thread are direct mes
 - No `git push --force` or destructive git operations; Claude itself never pushes (`--disallowedTools "Bash(git push:*)"`), the runner does
 - `.automation.lock` prevents overlapping polling cycles
 - Claude Code permissions are restricted via `.claude/settings.local.json` -- specific bash commands are allowlisted, destructive commands (`rm -rf`, `sudo`, `curl`) and `git push` are denylisted
-- Prompts include **sensitive data rules** -- Claude must never hardcode secrets, log .env contents, or document internal URLs/credentials
+- The rules above forbid hardcoding secrets or reading `.env`; `prompts/review.md` also has the reviewer flag hardcoded secrets
 - The Jira adapter validates API responses -- checks HTTP status and rejects HTML responses with a clear error instead of passing them to JSON parsing
 - Write operations (`update_description`, `add_comment`, `transition`) suppress response output
 
 ## Extension Points
 
-- **New runner:** Create a new class in `sortafit/runners/{name}.py` extending `BaseRunner`, implement `process_card()`, add the corresponding prompt template in `prompts/{name}.md`, register the runner in `sortafit/loop.py`, and add to `RUNNERS_ENABLED` in `.env`. See [`docs/writing-runners.md`](docs/writing-runners.md) for a complete step-by-step guide.
-- **New adapter:** Create `sortafit/adapters/{name}.py` implementing the `BoardAdapter` ABC, add `adapters/{name}.config.sh.example`, and register it in `sortafit/loop.py` `create_adapter()`.
+- **New runner:** Create a new class in `sortafit/runners/{name}.py` extending `BaseRunner`, implement `process_card()`, add the corresponding prompt template in `prompts/{name}.md`, register the runner in `RUNNER_REGISTRY` (`sortafit/runners/__init__.py`), and add to `RUNNERS_ENABLED` in `.env`. See [`docs/writing-runners.md`](docs/writing-runners.md) for a complete step-by-step guide.
+- **New adapter:** Create `sortafit/adapters/{name}.py` implementing the `BoardAdapter` ABC, add `adapters/{name}.config.sh.example`, register it in `ADAPTER_REGISTRY` (`sortafit/adapters/__init__.py`), add its name to the `BOARD_ADAPTER` check in `load_config()`, and add its branches to the setup wizard's Test Connection and Discover Board code. See [`docs/adapters.md`](docs/adapters.md).
 - **Setup wizard:** When adding a new runner, update the routing defaults and the `.env` template in the setup wizard.
 
 ## Configuration
@@ -255,8 +256,8 @@ All config lives in `.env` (see `.env.example`). Key variables: `BOARD_ADAPTER`,
 
 `TARGET_REPO` is the absolute path to the repository sorta.fit operates on. If not set, falls back to the current git root. This allows sorta.fit to live in a different directory from the project it automates.
 
-Runner lane routing uses **Jira status IDs** (not names). `RUNNER_*_FROM` is the status ID to query cards from; `RUNNER_*_TO` is the status ID to transition cards to (resolved via `TRANSITION_TO_<id>` in the adapter config). Run the setup wizard to discover your board's IDs.
+Runner lane routing uses your board's **status IDs**, not names (Jira status IDs, Linear workflow-state IDs, GitHub `status:` labels). `RUNNER_*_FROM` is the status ID to query cards from; `RUNNER_*_TO` is the status ID to transition cards to (resolved via `TRANSITION_TO_<id>` in the adapter config). Run the setup wizard to discover your board's IDs.
 
 ## Bash Backup
 
-The original Bash/Node.js implementation is preserved in the `bash/` directory for reference. It contains the complete pre-conversion codebase including shell scripts, Node.js helpers, bats tests, and the original `CLAUDE.md` and `AGENTS.md`.
+The original Bash/Node.js implementation is preserved in the `_bash/` directory for reference only; nothing in it runs. It contains the complete pre-conversion codebase including shell scripts, Node.js helpers, bats tests, and the original `CLAUDE.md` and `AGENTS.md`.

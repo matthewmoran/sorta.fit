@@ -2,220 +2,235 @@
 
 ## Overview
 
-Sorta.Fit writes structured JSON events to an append-only log file during runner execution. Every significant automation action -- runner lifecycle, card processing, PR operations, transitions, Claude invocations -- is recorded as a machine-readable event. This provides telemetry for debugging, auditing, and the [local dashboard](local-dashboard.md) which reads from the event log to display real-time run status.
+Sorta.Fit writes structured JSON events to an append-only log while it runs. Every significant action (cycle and runner lifecycle, card outcomes, transitions, Claude runs, PR operations, guardrail blocks) becomes one machine-readable event. The log is used for debugging and auditing, by the [local dashboard](local-dashboard.md), and by the optional [team server](team-dashboard.md).
 
-Events are written to `$SORTA_ROOT/.sorta/events.jsonl` in [JSON Lines](https://jsonlines.org/) format (one JSON object per line). The `.sorta/` directory is local and git-ignored -- event logs are never committed to the repository.
+Events go to `.sorta/events.jsonl` in the sorta.fit folder (`config.sorta_root`), in [JSON Lines](https://jsonlines.org/) format: one JSON object per line. `.sorta/` is gitignored, so event logs are never committed.
+
+The logger is `log_event()` in `sortafit/events.py`.
 
 ## Usage
 
 ### Configuration
 
-Event logging is enabled by default. To disable it, set `EVENT_LOGGING=off` in `.env`:
+Event logging is on by default. To turn it off, set this in `.env`:
 
 ```bash
-# Event logging: writes structured JSON events to .sorta/events.jsonl
-# Set to "off" to disable event logging entirely (default: on)
 EVENT_LOGGING=off
 ```
 
-When disabled, the `log_event` function returns immediately without creating any files or directories.
+Any value other than `on` turns it off. When it is off, `log_event()` returns immediately: nothing is written, no directories are created, and nothing is forwarded to the team server. `.sorta/failures.log` (see [Failure log](#failure-log)) is turned off by the same setting.
 
-### Viewing Events
+### Viewing events
 
-The [local dashboard](local-dashboard.md) provides a web UI for viewing events. The dashboard status page (Step 7) shows the last 20 events in a collapsible table. The dedicated [runner log viewer](local-dashboard.md#runner-log-viewer) at `/dashboard/logs` provides a full-featured event browser with filtering by runner, card key, outcome, and time range — events are grouped by cycle and paginated for large logs. The `POST /api/events` endpoint returns filtered, paginated events as JSON. For quick command-line access, events are plain JSONL -- read them with any tool that handles newline-delimited JSON:
+The local dashboard (`python dashboard.py`, or `python -m sortafit --dashboard`, then open `http://localhost:3456/dashboard`) has an **Events** tab that lists events with filters for runner, card key, outcome and time. The Runner Dashboard panel in the setup wizard lists the 20 most recent events. Both read the log through `POST /api/events` and `POST /api/dashboard` in `sortafit/setup/server.py`.
 
-```bash
-# View recent events
-tail -20 .sorta/events.jsonl
-
-# Pretty-print the last event
-tail -1 .sorta/events.jsonl | node -e "process.stdin.on('data',d=>console.log(JSON.stringify(JSON.parse(d),null,2)))"
-
-# Filter by event type
-node -e "
-  require('fs').readFileSync('.sorta/events.jsonl','utf8')
-    .trim().split('\n')
-    .map(JSON.parse)
-    .filter(e => e.event === 'card_processed')
-    .forEach(e => console.log(JSON.stringify(e)))
-"
-```
-
-### Correlation with Cycle IDs
-
-Every polling cycle generates a unique cycle id (format: `<pid>-<unix_timestamp>`, stored on `config.current_cycle_id` while the cycle runs) that is included in all events emitted during that cycle -- cycle, runner, card, PR and Claude events alike. Use this to trace the complete history of a single automation run:
+From the command line, the log is plain JSONL. These Python one-liners work the same in bash, zsh, cmd and PowerShell. Run them from the sorta.fit folder.
 
 ```bash
-# Find all events from a specific cycle
-node -e "
-  require('fs').readFileSync('.sorta/events.jsonl','utf8')
-    .trim().split('\n')
-    .map(JSON.parse)
-    .filter(e => e.cycle_id === '12345-1712678400')
-    .forEach(e => console.log(JSON.stringify(e)))
-"
+# Last 20 events
+python -c "import sys; sys.stdout.writelines(open('.sorta/events.jsonl', encoding='utf-8').readlines()[-20:])"
+
+# Pretty-print the most recent event
+python -c "import json; print(json.dumps(json.loads(open('.sorta/events.jsonl', encoding='utf-8').readlines()[-1]), indent=2))"
+
+# All events of one type
+python -c "import json, sys; [print(line, end='') for line in open('.sorta/events.jsonl', encoding='utf-8') if json.loads(line)['event'] == sys.argv[1]]" card_processed
+
+# All events for one card
+python -c "import json, sys; [print(line, end='') for line in open('.sorta/events.jsonl', encoding='utf-8') if json.loads(line).get('data', {}).get('card_key') == sys.argv[1]]" SF-42
 ```
+
+`tail -20 .sorta/events.jsonl` (macOS/Linux) and `Get-Content .sorta\events.jsonl -Tail 20` (PowerShell) also work for a quick look.
+
+### Correlation with cycle IDs
+
+Each polling cycle gets an id of the form `<pid>-<unix_timestamp>`. `run_loop()` in `sortafit/loop.py` stores it on `config.current_cycle_id` while the cycle runs and clears it afterwards, and `log_event()` adds it to every event emitted in between: cycle, runner, card, Claude and PR events alike. To trace one cycle:
+
+```bash
+python -c "import json, sys; [print(line, end='') for line in open('.sorta/events.jsonl', encoding='utf-8') if json.loads(line).get('cycle_id') == sys.argv[1]]" 12345-1712678400
+```
+
+Events emitted outside a cycle (the startup events, `sortafit prompt-rollback`) have no `cycle_id`.
 
 ## API
 
 ### `log_event`
 
-Appends a single JSON event to the JSONL log file (`sortafit/events.py`).
+Appends one event to `.sorta/events.jsonl`.
 
 ```python
 from sortafit.events import log_event
 
-log_event("card_processed", config, runner_name="refine", card_key="SF-42", outcome="success")
+log_event("pr_opened", config, runner_name="code", card_key="SF-42", pr_url=pr_url)
 ```
 
 **Parameters:**
 
 | Parameter | Description |
 |-----------|-------------|
-| `event_type` | Required. The event name (e.g., `runner_started`, `card_processed`) |
-| `config` | Required. The loaded `Config` (supplies `sorta_root`, `event_logging`, `machine_id`, `dry_run`, `current_cycle_id`) |
-| `runner_name` | Optional. Included as the `runner` field (default: `unknown`) |
-| `cycle_id` | Optional. Included as `cycle_id`. When omitted it defaults to `config.current_cycle_id`, which the polling loop sets for the duration of each cycle and clears afterwards -- so every runner, card and Claude event emitted during a cycle carries that cycle's id without passing it explicitly. An explicit value always wins |
-| `**data` | Optional. Keyword fields included (as strings) in the event's `data` object |
+| `event_type` | Required. The event name, for example `runner_started` or `card_processed`. |
+| `config` | Required. The loaded `Config`. Supplies `sorta_root`, `event_logging`, `machine_id`, `dry_run` and `current_cycle_id`. |
+| `runner_name` | Optional. Written as the top-level `runner` field. Defaults to `unknown`. |
+| `cycle_id` | Optional. Defaults to `config.current_cycle_id`, so events emitted during a cycle carry its id without passing it. An explicit value wins. |
+| `**data` | Optional keyword fields. They go into the event's `data` object, converted to strings. |
 
 **Behavior:**
 
-- Creates `<sorta_root>/.sorta/` if it does not exist
-- Serializes with `json.dumps` and appends one line under a process-wide lock, so concurrent parallel-card workers never interleave lines
-- Returns immediately when `EVENT_LOGGING` is not `on`
-- Adds `"dry_run": "true"` to `data` when `DRY_RUN` is active
-- Forwards the same entry to the [team server](team-dashboard.md) uploader when one is configured
-- Non-blocking and failure-tolerant -- a write failure never aborts a runner
-- Produces no stdout or stderr output
+- Creates `<sorta_root>/.sorta/` if needed and appends one line, under a process-wide lock so parallel card workers never interleave lines.
+- Returns immediately when `EVENT_LOGGING` is not `on`.
+- Adds `"dry_run": "true"` to `data` when `DRY_RUN` is on.
+- Forwards the same entry to the [team server](team-dashboard.md) uploader (`sortafit/team_event_uploader.py`) when one is configured.
+- Never raises: a failed write is ignored and the runner carries on.
+- Prints nothing to stdout or stderr.
 
-### Event Schema
-
-Every event contains these fields:
+### Event schema
 
 ```json
 {
-  "timestamp": "2026-04-09T14:32:01.123Z",
+  "timestamp": "2026-04-09T14:32:01.123456Z",
   "event": "card_processed",
   "runner": "refine",
   "machine_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
   "cycle_id": "12345-1712678400",
   "data": {
     "card_key": "SF-42",
-    "outcome": "success",
-    "runner": "refine"
+    "outcome": "success"
   }
 }
 ```
 
 | Field | Type | Always present | Description |
 |-------|------|----------------|-------------|
-| `timestamp` | string | Yes | ISO 8601 UTC timestamp |
-| `event` | string | Yes | Event type identifier |
-| `runner` | string | Yes | Runner name or `"loop"` for cycle events |
-| `machine_id` | string | Yes | Anonymous machine identifier for the installation (32-char hex from `sortafit/machine_id.py`, stored in `~/.sorta/machine-id`; may be empty if config was constructed without `load_config()`) |
-| `cycle_id` | string | When in a cycle | Correlates events within a single polling cycle (`<pid>-<unix_timestamp>`); present on every event emitted while a cycle is running |
-| `data` | object | When key-value pairs provided | Event-specific fields |
+| `timestamp` | string | Yes | ISO 8601 UTC timestamp with a `Z` suffix |
+| `event` | string | Yes | Event type |
+| `runner` | string | Yes | Runner name, `loop` for cycle and startup events, `unknown` when the caller passed none |
+| `machine_id` | string | Yes | Anonymous id for this machine: 32 hex characters from `sortafit/machine_id.py`, stored in `~/.sorta/machine-id`. Empty if the `Config` was built without `load_config()`, as in tests. |
+| `cycle_id` | string | During a cycle | The polling cycle that emitted the event |
+| `data` | object | When there are fields | Event-specific fields. All values are strings. |
 
-## Event Types
+## Event types
 
-### Cycle Events
+### Startup events
 
-Emitted by `core/loop.sh`:
-
-| Event | Data fields | Description |
-|-------|-------------|-------------|
-| `cycle_started` | -- | Emitted at the start of each polling cycle |
-| `cycle_completed` | `duration_s` | Emitted when all runners finish; includes elapsed time in seconds |
-
-### Startup Events
-
-Emitted once by the main loop on each startup (outside `--validate` mode):
+Emitted once by `run_loop()` each time the loop starts (not in `--validate` mode):
 
 | Event | Data fields | Description |
 |-------|-------------|-------------|
-| `auth_mode_selected` | `auth_mode` | Which Claude auth mode this run uses: `api_key` when [BYOK](byok-api-key.md) is configured in `.env`, otherwise `subscription` |
-| `byok_enabled` | -- | Emitted when the configured `ANTHROPIC_API_KEY` is used: after it passes the startup check, or when the check was inconclusive (network error, 429, 5xx/529) and the runner continued with a warning |
+| `auth_mode_selected` | `auth_mode` | `api_key` when [BYOK](byok-api-key.md) is configured in `.env`, otherwise `subscription` |
+| `byok_enabled` | -- | The configured `ANTHROPIC_API_KEY` will be used: it passed the startup check, or the check was inconclusive (network error, 429, 5xx) and the loop continued with a warning |
 
-### Runner Lifecycle Events
+### Cycle events
 
-Emitted by each runner at the start and end of execution:
-
-| Event | Data fields | Description |
-|-------|-------------|-------------|
-| `runner_started` | -- | Runner begins processing |
-| `runner_completed` | `cards_processed` | Runner finishes; count of successfully processed cards |
-
-### Card Events
+Emitted by `run_loop()` in `sortafit/loop.py`, with `runner` set to `loop`:
 
 | Event | Data fields | Description |
 |-------|-------------|-------------|
-| `card_processed` | `card_key`, `outcome`, `runner`, (`failure_category`) | Per-card result. Outcome is `success`, `skipped`, or `failed`. When outcome is `failed`, may include a [`failure_category`](failure-classification.md) if classification succeeded. |
-| `card_transitioned` | `card_key`, `target_status`, `transition_configured` | Emitted by `runner_transition` when moving a card between lanes |
+| `cycle_started` | -- | A polling cycle starts, after the lock is taken and the GitHub App token is refreshed |
+| `cycle_completed` | `outcome` (only when the cycle ended early) | The cycle finished. `outcome` is `rate_limited` when Claude hit a rate limit and the remaining runners were skipped, or `auth_failed` when GitHub App auth is configured but the token could not be refreshed. In the `auth_failed` case no runner ran and there is no `cycle_started` event. |
 
-### Claude Events
+### Runner lifecycle events
 
-Emitted by `run_claude_safe` in `core/runner-lib.sh`:
+Emitted by `BaseRunner.run()` in `sortafit/runners/base.py` for every runner:
 
 | Event | Data fields | Description |
 |-------|-------------|-------------|
-| `claude_started` | -- | Claude Code invocation begins |
-| `claude_completed` | `duration_s`, `exit_code` | Invocation finishes with duration and exit code |
-| `claude_usage` | `card_key` (optional), `model`, `input_tokens`, `output_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `cost_usd` | Per-run token usage and estimated USD cost. Only emitted in [BYOK mode](byok-usage-tracking.md) with `BYOK_USAGE_TRACKING_ENABLED` on (the default); subscription mode produces no `claude_usage` events. |
-| `byok_budget_alert` | `period`, `spent_usd`, `limit_usd`, `pct_used`, `alert_threshold_pct` | Emitted at most once per calendar month when monthly BYOK spend crosses [`BYOK_BUDGET_ALERT_PCT`](byok-usage-tracking.md#configuration). Deduplicated via `.sorta/byok-budget-state.json`. |
+| `runner_started` | -- | The runner starts checking its lane |
+| `runner_completed` | `cards_processed` | The runner finished; number of cards that succeeded |
 
-### Domain Events
-
-Emitted by specialized runners for significant workflow actions:
+### Card events
 
 | Event | Emitted by | Data fields | Description |
 |-------|-----------|-------------|-------------|
-| `pr_opened` | code, documenter | `card_key`, `pr_url` | New pull request created |
-| `pr_updated` | code | `card_key`, `pr_url` | Existing PR updated (rework push) |
-| `pr_merged` | merge | `card_key`, `pr_url`, `merge_strategy` | Pull request merged |
-| `bounce_triggered` | bounce | `card_key`, `bounce_count`, `failure_category` | Card bounced back for rework; `failure_category` indicates [why it failed](failure-classification.md) |
-| `bounce_escalated` | bounce | `card_key`, `bounce_count`, `max_bounces`, `failure_category` | Card hit max bounce limit; includes final [failure category](failure-classification.md) |
-| `diff_size_exceeded` | code, documenter | `card_key`, `files_changed`, `lines_changed`, `max_files`, `max_lines` | PR rejected for exceeding [diff size limits](diff-size-limits.md) |
-| `prompt_snapshot` | all runners (via base) | `runner_name`, `hash`, `version` | New [prompt version](prompt-versioning.md) saved (content hash changed since last snapshot) |
-| `prompt_rollback` | CLI | `runner_name`, `version` | Prompt [rolled back](prompt-versioning.md) to a previous version |
+| `card_processed` | `BaseRunner` | `card_key`, `outcome`, (`failure_category`, `failure_detail`) | One per card the runner looked at. `outcome` is `success`, `skipped` or `failed`. A failed card may carry a [`failure_category`](failure-classification.md) and the first 500 characters of `failure_detail`. |
+| `card_transitioned` | `runner_transition()` in `sortafit/runner_lib.py` | `card_key`, `target_status`, `transition_configured` | The card was moved, or would have been. `transition_configured` is `false` when no `RUNNER_*_TO` lane or `TRANSITION_TO_<id>` mapping exists, in which case the card stays where it is. |
+| `card_transition_failed` | `runner_transition()` | `card_key`, `target_status`, `error` | The board rejected the transition. The card is then reported as failed. |
+
+### Claude events
+
+Emitted around every Claude run in the polling loop: by `BaseRunner._render_and_run_claude()`, by the code runner's smart-retry path, and by `run_claude_safe()` in `sortafit/runner_lib.py` when it is given a `config`:
+
+| Event | Data fields | Description |
+|-------|-------------|-------------|
+| `claude_started` | -- | A Claude Code run starts |
+| `claude_completed` | `duration_s`, `exit_code` | The run finished. Exit code 0 is success, 1 failure (including a timeout), 2 rate limited, 3 a non-progress abort. |
+| `claude_usage` | `card_key` (when known), `model`, `input_tokens`, `output_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `cost_usd` | Token usage and estimated USD cost of a successful run. Only in [BYOK mode](byok-usage-tracking.md) with `BYOK_USAGE_TRACKING_ENABLED` on (the default). Subscription mode emits none. |
+| `byok_budget_alert` | `period`, `spent_usd`, `limit_usd`, `pct_used`, `alert_threshold_pct` | Emitted at most once per calendar month when BYOK spend crosses [`BYOK_BUDGET_ALERT_PCT`](byok-usage-tracking.md#configuration). Deduplicated through `.sorta/byok-budget-state.json`. |
+
+### Domain events
+
+| Event | Emitted by | Data fields | Description |
+|-------|-----------|-------------|-------------|
+| `pr_opened` | code, documenter | `card_key`, `pr_url` | A pull request was created |
+| `pr_updated` | code | `card_key`, `pr_url` | An existing PR got a rework push |
+| `pr_merged` | merge | `card_key`, `pr_url`, `merge_strategy` | A pull request was merged |
+| `bounce_triggered` | bounce | `card_key`, `bounce_count`, `failure_category` | The card went back for rework; `failure_category` says [why](failure-classification.md) |
+| `bounce_escalated` | bounce | `card_key`, `bounce_count`, `max_bounces`, `failure_category` | The card hit its bounce limit and was escalated to a human |
+| `smart_retry` | code | `card_key`, `category` | A bounced card is being reworked with the category-specific retry prompt |
+| `diff_size_exceeded` | code, documenter | `card_key`, `files_changed`, `lines_changed`, `max_files`, `max_lines` | The branch exceeded the [diff size limits](diff-size-limits.md); nothing was pushed |
+| `protected_paths_violated` | code, documenter | `card_key`, `violations`, `files` | The branch changed a file matching `GIT_PROTECTED_PATHS`; nothing was pushed |
+| `dep_chain_retargeted` | merge | `child_pr`, `old_base`, `new_base` | After a merge, a dependent PR was retargeted to the base branch ([dependency detection](dependency-detection.md)) |
+| `prompt_snapshot` | every runner (via `BaseRunner`) | `hash`, `version` | A new [prompt version](prompt-versioning.md) was saved because the template changed. The runner name is in `runner`. |
+| `prompt_rollback` | `sortafit prompt-rollback` | `version` | A prompt was [rolled back](prompt-versioning.md) to an earlier version |
+
+### Feature events
+
+These features emit their own events. Their pages list the fields.
+
+| Events | Module | Docs |
+|--------|--------|------|
+| `approval_requested`, `approval_pending`, `approval_approved`, `approval_rejected` | `sortafit/approval_gate.py` | [Approval Gates](approval-gates.md) |
+| `dep_blocked`, `dep_resolved`, `dep_chain_branched` | `sortafit/deps.py` | [Dependency Detection](dependency-detection.md) |
+| `conflict_detected`, `conflict_check_passed` | `sortafit/conflict.py` | [Implicit Conflict Detection](implicit-conflict-detection.md) |
+| `cards_serialized_for_conflict` | `sortafit/concurrency.py` | [Parallel Card Processing](parallel-card-processing.md) |
+| `queue_built`, `queue_card_scored` | `sortafit/queue.py` | [Parallel Queue](parallel-queue.md) |
+| `team_config_sync_started`, `team_config_sync_completed`, `team_config_sync_failed` | `sortafit/cloud_config_sync.py` | [Team Config Sync](team-config-sync.md) |
+
+## Failure log
+
+When a card fails with a failure category or detail, `log_failure()` in `sortafit/events.py` also appends a human-readable block to `.sorta/failures.log`: a header line with the timestamp, runner, card key and category, followed by the indented detail (Claude's error output, the guardrail message, the setup error). It is meant for a quick `grep` without opening the board. It follows the same `EVENT_LOGGING` switch.
 
 ## Examples
 
-### Typical Event Sequence
+### Typical event sequence
 
-A normal cycle processing one card through the refine runner produces this sequence:
+One cycle in which the refine runner refines one card:
 
 ```
-cycle_started
-  runner_started          (runner: refine)
-    card_processed        (outcome: success, card_key: SF-42)
-    card_transitioned     (card_key: SF-42, transition_configured: true)
-  runner_completed        (cards_processed: 1)
-cycle_completed           (duration_s: 12)
+cycle_started                 (runner: loop)
+  runner_started              (runner: refine)
+    claude_started
+    claude_completed          (exit_code: 0)
+    card_transitioned         (card_key: SF-42, transition_configured: true)
+    card_processed            (card_key: SF-42, outcome: success)
+  runner_completed            (cards_processed: 1)
+cycle_completed               (runner: loop)
 ```
 
-### Adding Events to a Custom Runner
+`card_transitioned` comes before `card_processed` because the runner moves the card inside `process_card()`, and `BaseRunner` records the outcome after `process_card()` returns.
 
-When writing a new runner, follow the standard event pattern:
+### Events in a custom runner
 
-```bash
-RUNNER_NAME="myrunner"
-export RUNNER_NAME
-CARDS_PROCESSED=0
+A runner that extends `BaseRunner` gets `runner_started`, `card_processed`, `runner_completed`, the Claude events and `card_transitioned` without extra code. `process_card()` only has to return `"success"`, `"skipped"` or `"failed"`; to attach a failure category to the `card_processed` event, set `self._last_failure_category` (and optionally `self._last_failure_detail`) before returning `"failed"`. Emit domain events yourself:
 
-log_event runner_started
+```python
+from sortafit.events import log_event
 
-# ... card processing loop ...
-  log_event card_processed card_key="$ISSUE_KEY" outcome="success" runner="$RUNNER_NAME"
-  CARDS_PROCESSED=$((CARDS_PROCESSED + 1))
-# ... end loop ...
+class MyRunner(BaseRunner):
+    name = "myrunner"
 
-log_event runner_completed cards_processed="$CARDS_PROCESSED"
+    def process_card(self, issue_key: str) -> str:
+        ...
+        log_event("my_thing_done", self.config, runner_name=self.name,
+                  card_key=issue_key, detail="...")
+        return "success"
 ```
 
-Set `RUNNER_NAME` immediately after the `source` block, before any processing. Emit `card_processed` with the appropriate `outcome` value (`success`, `skipped`, or `failed`) for each card. Only increment `CARDS_PROCESSED` on success -- skipped cards are tracked individually via their `card_processed` events but do not count toward the runner's total.
+Keep event names snake_case and add new events to this page. See [Writing New Runners](../writing-runners.md) for the rest of the runner API.
 
-### File Location
+### File location and tests
 
-The event log is always at `$SORTA_ROOT/.sorta/events.jsonl`. In test environments, `SORTA_ROOT` points to a temporary directory, so event files are naturally isolated.
+The log is always `<sorta_root>/.sorta/events.jsonl`. Tests build a `Config` with `sorta_root` set to a temporary directory, so their events never touch the real log. `tests/unit/test_events.py` and `tests/integration/test_event_logging.py` cover the logger.
 
-**Note:** The `release-notes.sh` runner is excluded from event logging because it runs manually outside the polling loop and has no `CYCLE_ID` for correlation. A future card may add standalone event support.
+### Commands that do not log
+
+`sortafit release-notes` runs outside the polling loop and calls `run_claude()` directly, so it emits no events. `sortafit approve` and `sortafit reject` record the decision in `.sorta/approvals/`; the matching `approval_approved` or `approval_rejected` event is emitted by the runner when it next reads that decision.

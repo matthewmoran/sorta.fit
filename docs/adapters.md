@@ -1,329 +1,432 @@
 # Sorta.Fit -- Adapters
 
-Adapters are the bridge between Sorta and your issue board. Each adapter implements a standard set of `board_*` functions that the runners call to read cards, update descriptions, post comments, and transition cards between lanes.
+An adapter connects Sorta.Fit to an issue board. It is a Python class that implements the `BoardAdapter` abstract base class in `sortafit/adapters/base.py`. Runners never call a board API themselves: they call adapter methods such as `get_cards_in_status()`, `get_card_comments()` and `transition()`, so every runner works the same on every board.
 
-## How Adapters Are Loaded
+This page is for developers: the interface, its return formats, how adapters are loaded and configured, and how to write a new one. For setting up a board as a user, see [Board Adapters](features/board-adapters.md).
 
-The adapter is selected by the `BOARD_ADAPTER` environment variable in your `.env` file. When `core/config.sh` runs, it:
+| `BOARD_ADAPTER` | Class | Module | Board API |
+|---|---|---|---|
+| `jira` | `JiraAdapter` | `sortafit/adapters/jira.py` (ADF conversion in `jira_adf.py`) | Jira Cloud REST API v3 |
+| `linear` | `LinearAdapter` | `sortafit/adapters/linear.py` | Linear GraphQL API |
+| `github-issues` | `GitHubIssuesAdapter` | `sortafit/adapters/github_issues.py` | GitHub REST API, through `gh api` or plain HTTPS |
 
-1. Reads `BOARD_ADAPTER` (e.g., `jira`)
-2. Sources `adapters/{BOARD_ADAPTER}.sh` (e.g., `adapters/jira.sh`)
-3. Sources `adapters/{BOARD_ADAPTER}.config.sh` (e.g., `adapters/jira.config.sh`)
+The `adapters/` directory at the repo root holds the per-board config files (`<board>.config.sh` and their `.example` templates). The `adapters/jira.sh`, `linear.sh` and `github-issues.sh` scripts there are left over from the bash implementation; the Python runtime does not load them.
 
-If the adapter config file does not exist, a warning is printed directing you to copy from the `.example` file.
+---
 
-## The board_* Interface
+## How an adapter is loaded
 
-Every adapter must implement the following functions. Runners depend on these exact function names and signatures.
+1. `load_config()` (`sortafit/config.py`) reads `BOARD_ADAPTER` from `.env` and rejects anything other than `jira`, `linear` or `github-issues`.
+2. It parses `adapters/<BOARD_ADAPTER>.config.sh` with `load_adapter_config()` (`sortafit/adapters/config_loader.py`) into two dicts on the config: `config.adapter_statuses` (`{"STATUS_10000": "To Do", ...}`) and `config.adapter_transitions` (`{"TRANSITION_TO_10070": "5", ...}`). A missing file gives two empty dicts.
+3. `create_adapter(config)` (`sortafit/loop.py`) looks the name up in `ADAPTER_REGISTRY` (`sortafit/adapters/__init__.py`), which maps it to a `(module path, class name)` pair, imports the module, and calls `cls(config)`.
 
-### board_get_cards_in_status
+The loop creates the adapter once, before the first cycle. The same instance serves every runner and every cycle until the process exits, which is why adapters need [`clear_cache()`](#caching-and-clear_cache).
 
-```bash
-board_get_cards_in_status <status_name> <max_results>
-```
+---
 
-Query the board for cards in a given status. Output one card ID per line to stdout. The IDs are opaque -- they can be internal IDs (Jira: numeric IDs, Linear: UUIDs, GitHub Issues: issue numbers), as long as `board_get_card_key` can resolve them.
+## Identifiers
 
-**Parameters:**
-- `status_name` -- The status name to query (e.g., "To Do", "Agent", "QA")
-- `max_results` -- Maximum number of cards to return
+Four kinds of ID pass through the interface:
 
-**Output:** One card ID per line, ordered by rank/priority.
+| | Issue ID | Issue key | Status ID (lanes) | Transition ID |
+|---|---|---|---|---|
+| Returned by / used in | `get_cards_in_status()` | everything else | `RUNNER_*_FROM`, `RUNNER_*_TO`, `DEPS_DONE_STATUSES` | value of `TRANSITION_TO_<status id>` |
+| Jira | numeric issue id (`10234`) | `PROJ-42` | numeric status id (`10070`) | numeric workflow transition id (`5`) |
+| Linear | issue UUID | `ENG-42` | workflow state UUID | the target state UUID |
+| GitHub Issues | issue number (`42`) | `GH-42` | status label (`status:refined`) | the target status label |
 
-### board_get_card_key
+Runners pass issue IDs only to `get_card_key()`; every other method takes the key.
 
-```bash
-board_get_card_key <card_id>
-```
+---
 
-Resolve a card ID to its human-readable key (e.g., `PROJ-42`). The key is used in branch names, commit messages, and comments.
+## The BoardAdapter interface
 
-**Parameters:**
-- `card_id` -- The internal card ID (as returned by `board_get_cards_in_status`)
+Signatures are exact. Abstract methods must be implemented; the others have defaults in `BoardAdapter`.
 
-**Output:** Single line with the card key.
+| Method | Abstract | Returns |
+|---|---|---|
+| `get_cards_in_status(self, status: str, max_count: int = 10, start_at: int = 0) -> list[str]` | yes | Issue IDs in the lane, in board order |
+| `get_card_key(self, issue_id: str) -> str` | yes | The issue key |
+| `get_card_title(self, issue_key: str) -> str` | yes | Title / summary |
+| `get_card_type(self, issue_key: str) -> str` | yes | Issue type, e.g. `Bug`, `Story`, `Feature`; `Issue` when there is none |
+| `get_card_description(self, issue_key: str) -> str` | yes | Description as markdown; `""` when empty |
+| `get_card_comments(self, issue_key: str, for_prompt: bool = False) -> str` | yes | The comment thread, framed as below |
+| `get_card_labels(self, issue_key: str) -> list[str]` | yes | Label names; `[]` when there are none |
+| `update_description(self, issue_key: str, markdown: str) -> None` | yes | Replaces the description; raises on failure |
+| `add_comment(self, issue_key: str, comment: str) -> None` | yes | Adds a markdown comment; raises on failure |
+| `transition(self, issue_key: str, transition_id: str, target_status: str \| None = None) -> None` | yes | Moves the card; raises if it could not be moved |
+| `discover(self) -> str` | yes | Human-readable statuses and transitions for setup |
+| `get_card_status(self, issue_key: str) -> str` | no (default `""`) | `"<status name>\|<status id>"` |
+| `get_card_links(self, issue_key: str) -> str` | no (default `""`) | Dependency links, one pipe-delimited line each |
+| `get_card_priority(self, issue_key: str) -> str` | no (default `""`) | The board's priority value |
+| `get_card_created_at(self, issue_key: str) -> str` | no (default `""`) | Creation time as ISO-8601 |
+| `get_card_summary(self, issue_key: str) -> str` | no | `Key:` / `Summary:` lines (the built-in adapters add `Status:`, `Type:`, `Priority:`); not used by the built-in runners |
+| `clear_cache(self, issue_key: str \| None = None) -> None` | no (default no-op) | Drops cached data for one card, or for everything |
 
-### board_get_card_title
+Reads may raise; runners catch the exception and skip the card. Writes (`update_description`, `add_comment`, `transition`) must raise when the board rejects them, so the runner records a failure instead of reporting a move that did not happen.
 
-```bash
-board_get_card_title <card_key>
-```
+### `get_cards_in_status`
 
-Get the title (summary) of a card.
+Returns the IDs at positions `start_at` to `start_at + max_count - 1` of the lane. `BaseRunner` uses `start_at` to page past batches in which no card succeeded. Keep the order stable between calls (the built-in adapters sort by rank or creation date) so paging does not skip or repeat cards.
 
-**Parameters:**
-- `card_key` -- The card key (e.g., `PROJ-42`)
+When `status` is empty, log `No status ID configured for this runner. Check RUNNER_*_FROM in .env.` and return `[]`, as the built-in adapters do.
 
-**Output:** Single line with the card title.
+### `get_card_comments`
 
-### board_get_card_description
+The thread is plain text, oldest comment first. Each comment is a bare `---` line, an `Author:` line, a `Date:` line and the body (markdown):
 
-```bash
-board_get_card_description <card_key>
-```
-
-Get the description body of a card as markdown. If the board stores rich text (Jira uses Atlassian Document Format), the adapter must convert it to markdown without dropping content (links, mentions, code blocks, tables, nested lists, attachments).
-
-**Parameters:**
-- `card_key` -- The card key
-
-**Output:** Multi-line plain text description.
-
-### board_get_card_comments
-
-```bash
-board_get_card_comments <card_key>
-```
-
-Get all comments on a card. Each comment should include the author, date, and body text. Comments are separated by `---` lines.
-
-**Parameters:**
-- `card_key` -- The card key
-
-**Output:** Multi-line formatted comments. Example:
 ```
 ---
 Author: Jane Doe
-Date: 2026-01-15T10:30:00.000Z
-This is the comment body text.
+Date: 2026-01-15T10:30:00.000+0000
+Can we export as CSV too?
 ---
-Author: John Smith
-Date: 2026-01-16T14:00:00.000Z
-Another comment.
+Author: Sorta.Fit Bot
+Date: 2026-01-15T11:02:41.000+0000
+Card refined by Sorta.Fit on 2026-01-15 11:02. Review and move to Agent lane when ready.
+---
+Author: Jane Doe
+Date: 2026-01-16T09:12:00.000+0000
+--- CSV only, no XLSX
 ```
 
-### board_get_card_summary
+- The `Date:` value is whatever the board returns.
+- With `for_prompt=True` the `Date:` lines are left out, and comments for which `is_bot_comment(body)` (in `sortafit/adapters/base.py`) is true are dropped. Those are Sorta.Fit's own bookkeeping comments, recognized by their first characters (`Sorta.Fit`, `Card refined by Sorta.Fit`, `PR opened:` and the others in `_BOT_COMMENT_PREFIXES`).
+- With no comments (or none left after filtering), return the string `No comments`.
+
+Other code depends on this framing. `split_comments()` in `sortafit/comment_thread.py` and `is_deterministically_blocked()` in `sortafit/runner_lib.py` split the thread at a line that is exactly `---` followed by a line starting with `Author: `. The "already done", bounce and deterministic-failure checks and `extract_pr_url()` all read the newest comment from the end of the thread, so the order must be oldest first.
+
+### `transition`
+
+`runner_transition()` in `sortafit/runner_lib.py` builds the call: it turns the runner's target status into `TRANSITION_TO_<sanitized status id>`, reads the transition ID from `config.adapter_transitions`, and calls `adapter.transition(issue_key, transition_id, target_status=<raw status id>)`. Adapters whose transition ID already names the target (Linear, GitHub Issues) can ignore `target_status`. Jira uses it to pick a transition that is valid from the card's current status. Raise when the card could not be moved; `runner_transition()` then logs a `card_transition_failed` event and the card counts as failed.
+
+### `get_card_status` and `get_card_links`
+
+Both feed [dependency detection](features/dependency-detection.md) (`sortafit/deps.py`).
+
+`get_card_status()` returns `"<status name>|<status id>"`, where the ID uses the same identifiers as `RUNNER_*_FROM` and `DEPS_DONE_STATUSES`; `""` means unknown.
+
+`get_card_links()` returns one line per link:
+
+```
+<type>|<direction>|<linked key>|<status name>|<status id>
+```
+
+| Field | Values |
+|---|---|
+| `type` | `blocks`, `parent`, `subtask` or `label` |
+| `direction` | `inward`: the linked card blocks this one; `outward`: this card blocks it |
+| `linked key` | Issue key of the other card (may be empty for a `label` line) |
+| `status name`, `status id` | The other card's status; an empty ID counts as not done |
+
+`sortafit/deps.py` ignores lines with fewer than five fields, outward `blocks` lines and `subtask` lines, and `parent` lines unless `DEPS_CHECK_PARENTS=true`. For `label` lines it looks the linked card's status up with `get_card_status()`. A linked key whose prefix differs from `BOARD_PROJECT_KEY` is treated as cross-project and does not block (the check special-cases `GH-` keys for GitHub Issues). An adapter that returns `""` never blocks anything.
+
+### `get_card_labels`, `get_card_priority`, `get_card_created_at`
+
+Labels drive [multi-repo routing](features/multi-repo-routing.md) (`repo:<key>` labels) and, with priority and creation time, the [priority queue](features/parallel-queue.md). Return `[]` or `""` rather than `None` when the board has no value.
+
+### `discover`
+
+Returns text listing the board's statuses and transitions, ideally with ready-to-paste `STATUS_<id>=` and `TRANSITION_TO_<id>=` lines. See [Discovery](#discovery).
+
+### Caching and `clear_cache`
+
+All three built-in adapters cache each card's payload (and comment list) per issue key, so the title, type, description, labels and status of one card cost one request. The contract:
+
+- `clear_cache()` with no argument drops everything, including cards cached as a side effect (for example during dependency lookups). `BaseRunner.run()` calls it at the start of every runner run.
+- `clear_cache(issue_key)` drops one card. `BaseRunner` calls it after each card. Runners also call it before re-reading a description they are about to overwrite (`fresh_description()` in `sortafit/runners/architect.py`).
+- Write methods invalidate the cache of the card they changed.
+- `get_card_key()` fetches fresh data and may store it under the key, which warms the cache for the calls that follow.
+
+When `MAX_CONCURRENT_CARDS` is above 1, worker threads call the adapter for different cards at the same time. Keep cached data keyed by card.
+
+---
+
+## Request timeouts and retry
+
+Use `request_with_retry()` from `sortafit/adapters/base.py` for every HTTP call:
+
+```python
+request_with_retry(session, method, url, *, label, max_retries=3, retry_on=None, **kwargs) -> requests.Response
+```
+
+- Sets `timeout=DEFAULT_TIMEOUT`, which is `(10, 60)` seconds (connect, read), unless you pass one. Without a timeout a hung connection would block the polling loop and hold `.automation.lock`.
+- Retries HTTP 429 and 503, and 403 when it is a rate limit (it carries `Retry-After` or `x-ratelimit-remaining: 0`). A plain 403 is a permissions error and is not retried.
+- Waits as long as `Retry-After` (seconds or an HTTP date) or `x-ratelimit-reset` asks, capped at `MAX_RETRY_WAIT` (60 seconds) per wait. If the server asks for a single wait longer than `MAX_RETRIES * MAX_RETRY_WAIT` (180 seconds), it gives up at once. Without such a header it backs off 1, 2, then 4 seconds.
+- `retry_on` is an extra check for throttling the status code does not show. Linear passes one that detects a `RATELIMITED` GraphQL error.
+- Network errors are not retried (a timed-out POST may already have been applied, and retrying could post a comment twice). They propagate to the caller.
+- Returns the last response whatever its status. Your adapter checks the status itself.
+
+Each built-in adapter wraps it in a helper (`JiraAdapter._request()`, `LinearAdapter._graphql()`, `GitHubIssuesAdapter._api_http()`) that raises `requests.HTTPError` for HTTP 400 and above and for HTML responses (a login or error page instead of JSON), with a log line that names the setting to check.
+
+The GitHub Issues adapter's `gh api` path cannot use `requests`: it runs `gh` with a 90-second timeout (`GH_API_TIMEOUT`), retries when stderr mentions HTTP 429, 503 or a rate limit (waiting 5, 20, then 60 seconds), and raises `RuntimeError` on any other failure.
+
+Tests patch `sortafit.adapters.base._sleep` so retries do not slow the suite down.
+
+---
+
+## Adapter config files
+
+Each board has one config file, `adapters/<BOARD_ADAPTER>.config.sh`, that maps the board's status IDs to names and transitions. The setup wizard writes it; you can also copy `adapters/<board>.config.sh.example` and edit it. It is read once, at startup: restart the loop after changing it.
 
 ```bash
-board_get_card_summary <card_key>
-```
-
-Get a structured summary of a card including key, summary, status, type, and priority. Used for display purposes.
-
-**Parameters:**
-- `card_key` -- The card key
-
-**Output:** Multi-line key-value pairs:
-```
-Key: PROJ-42
-Summary: Add user authentication
-Status: To Do
-Type: Story
-Priority: High
-```
-
-### board_update_description
-
-```bash
-board_update_description <card_key> <markdown_text>
-```
-
-Replace the card's description with new content. The adapter must convert the markdown text to the board's native format (e.g., Atlassian Document Format for Jira).
-
-**Parameters:**
-- `card_key` -- The card key
-- `markdown_text` -- The new description in markdown format (can also be piped via stdin)
-
-**Output:** None (API response may be printed but is not used).
-
-### board_add_comment
-
-```bash
-board_add_comment <card_key> <comment_text>
-```
-
-Add a comment to a card.
-
-**Parameters:**
-- `card_key` -- The card key
-- `comment_text` -- The comment body (can also be piped via stdin)
-
-**Output:** None.
-
-### board_transition
-
-```bash
-board_transition <card_key> <transition_id>
-```
-
-Move a card to a different status using a transition ID. Transition IDs are board-specific and defined in the adapter config file.
-
-**Parameters:**
-- `card_key` -- The card key
-- `transition_id` -- The transition ID from the adapter config (Jira: numeric transition ID; Linear: target state UUID; GitHub Issues: target label name)
-
-**Output:** None.
-
-### board_discover
-
-```bash
-board_discover
-```
-
-Print all available statuses and transitions for the configured project. This is a setup helper -- it outputs the IDs needed to populate the adapter config file.
-
-**Parameters:** None.
-
-**Output:** Human-readable list of statuses and transitions with their IDs.
-
-## Adapter Config Files
-
-Each adapter has a config file that maps your board's workflow to Sorta's lane model. The config file defines shell variables for status IDs and transition IDs.
-
-**File naming:** `adapters/{adapter_name}.config.sh`
-**Example file:** `adapters/{adapter_name}.config.sh.example`
-
-### Status Variables
-
-Used by runners to query cards in specific lanes. Variables use the pattern `STATUS_<id>` where `<id>` is the board's status identifier. IDs must be sanitized to valid bash variable names (letters, digits, underscores only):
-
-| Adapter | ID Format | Example |
-|---------|-----------|---------|
-| Jira | Numeric IDs | `STATUS_10000="To Do"` |
-| Linear | UUIDs (hyphens replaced with underscores) | `STATUS_f2b1c3d4_5678_9abc_def0_1234567890ab="Todo"` |
-| GitHub Issues | Label names (colons/hyphens replaced with underscores) | `STATUS_status_todo="To Do"` |
-
-Define one variable per status in your workflow. The IDs come from `board_discover` output.
-
-### Transition Variables
-
-Used by runners to move cards between lanes. Variables use the pattern `TRANSITION_TO_<statusId>` where `<statusId>` is the sanitized target status ID:
-
-| Adapter | Example | Notes |
-|---------|---------|-------|
-| Jira | `TRANSITION_TO_10070=5` | Value is a separate Jira transition ID |
-| Linear | `TRANSITION_TO_f2b1c3d4_5678_...=f2b1c3d4-5678-...` | Value is the target state UUID (direct transitions) |
-| GitHub Issues | `TRANSITION_TO_status_todo=status:todo` | Value is the real label name |
-
-Define one variable per transition your workflow uses.
-
-Not all statuses and transitions are required. Only define the ones your runners use. At minimum, you need the statuses and transitions for the lanes your enabled runners read from and write to.
-
-## Writing a New Adapter
-
-Follow these steps to add support for a new issue board.
-
-### Step 1: Create the Adapter Script
-
-Create `adapters/{name}.sh` with the standard shebang:
-
-```bash
-#!/usr/bin/env bash
-# Sorta.Fit -- {Name} adapter
-# Implements the board_* interface for {Name}
-
-set -euo pipefail
-```
-
-### Step 2: Set Up Authentication
-
-Read credentials from the environment variables set in `.env`:
-- `BOARD_DOMAIN` -- The board's domain
-- `BOARD_API_TOKEN` -- The API token
-- `BOARD_PROJECT_KEY` -- The project identifier
-- `BOARD_EMAIL` -- (optional) Account email, if the API needs it
-
-```bash
-AUTH_HEADER="Authorization: Bearer $BOARD_API_TOKEN"
-BASE_URL="https://$BOARD_DOMAIN/api/v1"
-```
-
-### Step 3: Implement All board_* Functions
-
-Implement every function listed in the interface section above. Use `curl` for HTTP requests and `node -e` for JSON parsing (Node.js is a guaranteed dependency).
-
-Guidelines:
-- Output to stdout only. Use `log_info`, `log_warn`, `log_error` from `core/utils.sh` for diagnostics (these go to stderr via color codes).
-- Keep API calls minimal. Cache responses within a function if you need multiple fields from the same endpoint.
-- Handle pagination if the board API requires it.
-- Convert rich text to plain text in `board_get_card_description` and `board_get_card_comments`.
-- Convert markdown to the board's native format in `board_update_description`.
-
-### Step 4: Create the Config Example
-
-Create `adapters/{name}.config.sh.example` with placeholder values and comments explaining how to find the real IDs:
-
-```bash
-#!/usr/bin/env bash
-# {Name} adapter configuration
-# Run board_discover to find these values for your project
-
-# Status ID → display name
+# Status ID -> display name
 STATUS_10000="To Do"
 STATUS_10070="Refined"
-# ... add your project's status IDs
 
-# How to transition a card TO each status
-TRANSITION_TO_10000=11
+# How to move a card TO each status: TRANSITION_TO_<status id>=<transition id>
 TRANSITION_TO_10070=5
-# ... add your project's transition IDs
+export TRANSITION_TO_10000=11   # 'export' and inline comments are fine
 ```
 
-### Step 5: Test with board_discover
+The file is not executed. `sortafit/adapters/config_loader.py` parses it with the same parser it uses for `.env`:
 
-Source your adapter and run the discover function:
+- blank lines and lines starting with `#` are skipped;
+- an `export ` prefix is allowed;
+- values may be in `"double"` or `'single'` quotes (the outer pair is removed);
+- an inline ` # comment` is ignored when the `#` follows whitespace (`a#b` stays literal) or comes after a closing quote;
+- CRLF line endings and a UTF-8 BOM are accepted;
+- a later duplicate key wins;
+- only `STATUS_*` and `TRANSITION_TO_*` keys are kept.
+
+The part of each key after `STATUS_` or `TRANSITION_TO_` is the status ID with every character outside `[A-Za-z0-9_]` replaced by `_`. Values keep the real IDs. So for Linear and GitHub Issues:
 
 ```bash
-source core/config.sh
-source core/utils.sh
-source adapters/{name}.sh
-board_discover
+STATUS_f2b1c3d4_5678_9abc_def0_1234567890ab="Todo"
+TRANSITION_TO_f2b1c3d4_5678_9abc_def0_1234567890ab=f2b1c3d4-5678-9abc-def0-1234567890ab
+
+STATUS_status_in_progress="In Progress"
+TRANSITION_TO_status_in_progress=status:in-progress
 ```
 
-Verify it outputs the correct statuses and transitions. Then test each function individually:
+Lane settings in `.env` (`RUNNER_*_FROM`, `RUNNER_*_TO`, `DEPS_DONE_STATUSES`) always use the real IDs. `runner_transition()` sanitizes the target lane ID itself when it looks up `TRANSITION_TO_<id>`.
+
+`TRANSITION_TO_*` entries are what move cards: a lane without one is processed but cards stay put (with a warning). `STATUS_*` entries are display names for the setup wizard and dashboard, and the GitHub Issues adapter uses them for status names; cards are queried by the IDs in `RUNNER_*_FROM`, not through these entries. If the file is missing, cards are processed but never moved, and `python -m sortafit --validate` reports `Adapter config not found`.
+
+---
+
+## Discovery
+
+`discover()` returns the statuses and transitions for the configured project. Run it from the terminal once `.env` has the board settings:
 
 ```bash
-# Get cards in To Do
-board_get_cards_in_status "To Do" 5
-
-# Get a card's details
-board_get_card_key "12345"
-board_get_card_title "PROJ-1"
-board_get_card_description "PROJ-1"
+python -c "from sortafit.config import load_config; from sortafit.loop import create_adapter; print(create_adapter(load_config()).discover())"
 ```
 
-### Step 6: Run a Runner
+| Adapter | What `discover()` prints |
+|---|---|
+| Jira | The project's statuses (`GET /project/<KEY>/statuses`); then, for each status (up to 40), the transitions available from one issue in that status; then a "Suggested adapter config" block with `STATUS_` and `TRANSITION_TO_` lines |
+| Linear | Every workflow state of the team, with its `Config key: STATUS_...` and `Transition: TRANSITION_TO_...` lines |
+| GitHub Issues | Every `status:` label, with config lines; the label's description is used as the display name. Without `status:` labels it lists all labels and says to create them |
 
-Test end-to-end with a single runner against a test project:
+Jira only reports transitions from existing issues. A status that no current issue can move into is missing from the output until an issue can reach it.
 
-```bash
-bash runners/refine.sh
+The setup wizard (`python setup_wizard.py`, port 3456) has its own implementation in its **Connect Board** step: **Test Connection** and then **Discover Board** call the board APIs from `_handle_test_connection()` and `_handle_discover_board()` in `sortafit/setup/server.py`, not through the adapter classes. When you save, the wizard writes `adapters/<adapter>.config.sh` (replacing the file) with the sanitized keys. For Jira it warns about statuses it could not find a transition into.
+
+---
+
+## Supported adapters
+
+All three apply a timeout to every request and retry throttled requests as described in [Request timeouts and retry](#request-timeouts-and-retry). Lists are read at most 100 items per page, up to 50 pages.
+
+### Jira (`jira`)
+
+- **Auth:** HTTP Basic with `BOARD_EMAIL:BOARD_API_TOKEN`. Base URL `https://<BOARD_DOMAIN>/rest/api/3` (Jira Cloud).
+- **Cards in a lane:** `POST /search/jql` with `project=<BOARD_PROJECT_KEY> AND status=<status id> ORDER BY rank ASC`. The endpoint ignores `startAt` and pages with `nextPageToken`, so the adapter collects `start_at + max_count` IDs and slices locally.
+- **Card data:** one cached `GET /issue/<key>` serves title, type (`issuetype.name`), description, labels, priority (`priority.name`), creation time, status and links.
+- **Rich text:** descriptions and comments are Atlassian Document Format. `sortafit/adapters/jira_adf.py` converts ADF to markdown on read (`adf_to_markdown`) and markdown to ADF on write (`markdown_to_adf`). Headings, nested lists, tables, code blocks, links, mentions and task items survive the round trip; attachments read as `![name](attachment:<id>)` and are rebuilt on write.
+- **Comment size:** a comment over Jira's 32,767-character limit is truncated with a visible note instead of being rejected.
+- **Links:** issue links whose link type name contains "block" or "depend" (`blocks|inward` or `blocks|outward`), the parent (`parent|inward`), subtasks (`subtask|outward`), a `depends-on:<KEY>` label (`label|inward|<KEY>|Unknown|`) and a `blocked` label (`label|inward||Unknown|`).
+- **Transitions:** Jira transition IDs belong to a workflow and a source status. `transition()` lists the card's available transitions and uses the configured ID if it reaches `target_status`, otherwise the first one that does. If the card is already in the target status it does nothing. If no transition reaches the target it raises `RuntimeError` naming the transitions that are available. If listing fails, it tries the configured ID.
+
+### Linear (`linear`)
+
+- **Auth:** `Authorization: Bearer <BOARD_API_TOKEN>` against `https://<BOARD_DOMAIN>/graphql`, with `BOARD_DOMAIN=api.linear.app`. `BOARD_PROJECT_KEY` is the team key.
+- **Cards in a lane:** issues filtered by team key and workflow state ID, with Linear's `orderBy: createdAt`.
+- **Keys:** Linear identifiers (`ENG-123`). Lookups query the configured team by issue number, so keys from another team do not resolve.
+- **Card data:** one cached issue query per card; comments and labels are paged to the end and comments are sorted by `createdAt`. Descriptions and comments are markdown already.
+- **Issue types:** Linear has none, so `get_card_type()` uses labels: a label inside a label group named Type (or Types, Issue type, Issue types, Kind); then a known type label, normalized by `canonical_issue_type()` (`bug` and `defect` become `Bug`, `enhancement` and `feature` become `Feature`, `chore` becomes `Task`, and so on); then the first other label that is not in a group, not `blocked`, and has no `prefix:` or `prefix/` form (so `repo:`, `priority:` and `status:` labels are never used). Otherwise `Issue`.
+- **Priority:** `priorityLabel`.
+- **Links:** `blocks` relations (inverse ones as `blocks|inward`, the card's own as `blocks|outward`), the parent issue and sub-issues, with workflow state IDs as status IDs. Up to 100 of each are read.
+- **Transitions:** an `issueUpdate` mutation that sets `stateId` to the transition ID (the target state UUID). `target_status` is ignored.
+- **Errors:** GraphQL errors raise `RuntimeError`; a mutation that does not return `success: true` raises as well.
+
+### GitHub Issues (`github-issues`)
+
+- **Auth:** when the adapter is created it runs `gh auth status` (with `--hostname` on GitHub Enterprise). If `gh` is logged in, every call goes through `gh api`. Otherwise it uses HTTPS with `Authorization: token <BOARD_API_TOKEN>`, or no auth header at all when the token is empty (enough to read a public repository, not to write). This is the only adapter for which `load_config()` accepts a blank `BOARD_API_TOKEN`.
+- **Statuses:** lanes are labels with a `status:` prefix (`status:todo`, `status:qa`). The repository is `BOARD_PROJECT_KEY` in `owner/repo` form.
+- **Cards in a lane:** `GET /repos/<owner>/<repo>/issues?labels=<label>&state=open&sort=created&direction=asc`. Only open issues are listed, and pull requests (which the issues API also returns) are dropped.
+- **Keys:** `GH-<number>`. Methods also accept `#42` and `42`.
+- **Issue types:** the issue's native GitHub issue type when it has one, otherwise the first label that `canonical_issue_type()` recognizes (`bug` becomes `Bug`, `enhancement` becomes `Feature`, ...), otherwise `Issue`. Unlike Linear, other labels are not used as a fallback.
+- **Priority:** the value of a `priority:<value>` label (prefix matched case-insensitively).
+- **Comments:** every page is read; the author is the GitHub login.
+- **Status:** `get_card_status()` returns `"<display name>|<status label>"`, with the display name taken from the `STATUS_<sanitized label>` entry in the adapter config (or the label without its prefix). An issue without a status label reports `open|open` or `closed|closed`.
+- **Links:** GitHub's issues API has no blocking links, so the adapter reads the issue body for `Depends on` / `Blocked by` followed by references: `#12`, `owner/repo#12`, or an issue URL on the same host, separated by commas, `&` or `and`. Only references to the configured repository count. Each becomes `blocks|inward|GH-<n>|<status name>|<status id>`; closed issues are left out (resolved), and a reference that cannot be fetched is reported with status `Unknown` and no ID, so it blocks.
+- **Transitions:** a label swap. The adapter re-reads the issue's labels without the cache, adds the target label if it is missing (`POST .../labels`), then removes every other `status:` label one at a time (`DELETE .../labels/<name>`; an already-removed label is fine). Other labels, including ones a person added while Claude was working, are never touched. Adding before removing means a failure leaves the card in some lane. `target_status` is ignored.
+- **GitHub Enterprise:** when `BOARD_DOMAIN` is not `github.com` (or `api.github.com` / `www.github.com`), the REST base becomes `https://<BOARD_DOMAIN>/api/v3`, `gh` calls get `--hostname <BOARD_DOMAIN>`, and issue URLs in `Depends on` lines must be on that host.
+
+---
+
+## Writing a new adapter
+
+### 1. Implement the class
+
+Create `sortafit/adapters/<name>.py` with a class that implements every abstract method. The constructor takes the `Config`. The skeleton below targets a hypothetical REST API (`/api/v1/issues/...`); the endpoints are placeholders, the structure is what matters:
+
+```python
+"""Sorta.Fit Acme adapter -- example board integration (hypothetical REST API)."""
+from __future__ import annotations
+
+import re
+
+import requests
+
+from sortafit.adapters.base import BoardAdapter, is_bot_comment, request_with_retry
+from sortafit.config import Config
+from sortafit.utils import log_error
+
+
+class AcmeAdapter(BoardAdapter):
+    """Acme REST API adapter."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.base_url = f"https://{config.board_domain}/api/v1"
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Authorization": f"Bearer {config.board_api_token}",
+            "Content-Type": "application/json",
+        })
+        self._issues: dict[str, dict] = {}
+        self._comments: dict[str, list[dict]] = {}
+
+    def _request(self, method: str, path: str, **kwargs) -> dict:
+        """Timeout + throttle retry; raise on HTTP errors and HTML pages."""
+        url = f"{self.base_url}/{path}"
+        resp = request_with_retry(self.session, method, url, label="Acme", **kwargs)
+        if resp.status_code >= 400 or resp.text.lstrip()[:1] == "<":
+            log_error(f"Acme API error (HTTP {resp.status_code})")
+            raise requests.HTTPError(f"Acme API error (HTTP {resp.status_code})", response=resp)
+        return resp.json() if resp.text.strip() else {}
+
+    def _issue(self, issue_key: str) -> dict:
+        if issue_key not in self._issues:
+            self._issues[issue_key] = self._request("GET", f"issues/{issue_key}")
+        return self._issues[issue_key]
+
+    def clear_cache(self, issue_key: str | None = None) -> None:
+        if issue_key is None:
+            self._issues.clear()
+            self._comments.clear()
+        else:
+            self._issues.pop(issue_key, None)
+            self._comments.pop(issue_key, None)
+
+    # -- reads -----------------------------------------------------------
+
+    def get_cards_in_status(self, status: str, max_count: int = 10, start_at: int = 0) -> list[str]:
+        if not status:
+            log_error("No status ID configured for this runner. Check RUNNER_*_FROM in .env.")
+            return []
+        data = self._request("GET", "issues", params={
+            "project": self.config.board_project_key, "status": status,
+            "offset": start_at, "limit": max_count,
+        })
+        return [str(issue["id"]) for issue in data.get("issues", [])]
+
+    def get_card_key(self, issue_id: str) -> str:
+        data = self._request("GET", f"issues/{issue_id}")
+        self._issues[data["key"]] = data  # fresh copy warms the cache
+        return data["key"]
+
+    def get_card_title(self, issue_key: str) -> str:
+        return self._issue(issue_key).get("title", "")
+
+    def get_card_type(self, issue_key: str) -> str:
+        return self._issue(issue_key).get("type") or "Issue"
+
+    def get_card_description(self, issue_key: str) -> str:
+        return self._issue(issue_key).get("body") or ""
+
+    def get_card_labels(self, issue_key: str) -> list[str]:
+        return [str(label) for label in self._issue(issue_key).get("labels") or []]
+
+    def get_card_comments(self, issue_key: str, for_prompt: bool = False) -> str:
+        if issue_key not in self._comments:
+            data = self._request("GET", f"issues/{issue_key}/comments")
+            self._comments[issue_key] = sorted(
+                data.get("comments", []), key=lambda c: c.get("created", ""))  # oldest first
+        parts: list[str] = []
+        for c in self._comments[issue_key]:
+            body = c.get("body") or ""
+            if for_prompt and is_bot_comment(body):
+                continue
+            parts.append("---")
+            parts.append(f"Author: {c.get('author') or 'Unknown'}")
+            if not for_prompt:
+                parts.append(f"Date: {c.get('created', '')}")
+            parts.append(body)
+        return "\n".join(parts) if parts else "No comments"
+
+    def get_card_status(self, issue_key: str) -> str:
+        status = self._issue(issue_key).get("status") or {}
+        return f"{status.get('name', '')}|{status['id']}" if status.get("id") else ""
+
+    # -- writes: raise on failure ---------------------------------------
+
+    def update_description(self, issue_key: str, markdown: str) -> None:
+        self._request("PATCH", f"issues/{issue_key}", json={"body": markdown})
+        self._issues.pop(issue_key, None)
+
+    def add_comment(self, issue_key: str, comment: str) -> None:
+        self._request("POST", f"issues/{issue_key}/comments", json={"body": comment})
+        self._comments.pop(issue_key, None)
+
+    def transition(self, issue_key: str, transition_id: str,
+                   target_status: str | None = None) -> None:
+        self._request("POST", f"issues/{issue_key}/transitions", json={"id": transition_id})
+        self._issues.pop(issue_key, None)
+
+    def discover(self) -> str:
+        data = self._request("GET", f"projects/{self.config.board_project_key}/statuses")
+        lines = ["=== Statuses ==="]
+        for status in data.get("statuses", []):
+            safe = re.sub(r"[^a-zA-Z0-9_]", "_", str(status["id"]))
+            lines.append(f"{status['id']} - {status['name']}")
+            lines.append(f'  STATUS_{safe}="{status["name"]}"')
+            lines.append(f"  TRANSITION_TO_{safe}={status['id']}")
+        return "\n".join(lines)
 ```
 
-## Supported Adapters
+Guidelines:
 
-All three Python adapters (`sortafit/adapters/`) apply a request timeout to every API call (and to `gh` subprocesses), and retry throttled requests -- HTTP 429/503 and GitHub's rate-limit 403 -- up to 3 times, honouring `Retry-After` / `x-ratelimit-reset` with at most 60 seconds per wait.
+- Read credentials and project settings from `config` (`board_domain`, `board_api_token`, `board_email`, `board_project_key`), never from `os.environ`; `.env` values are not exported to the environment.
+- Never log a token or the full request headers.
+- Convert rich text to markdown on read and back on write, without dropping links, code blocks or tables.
+- Implement `get_card_status()` and `get_card_links()` if the board has dependency links, and `get_card_priority()` / `get_card_created_at()` if it has those fields.
+- Log with `log_error` / `log_warn` from `sortafit.utils`; never `print()`.
 
-### Jira (`adapters/jira.sh`)
+### 2. Register it
 
-The Jira adapter is the original reference implementation.
+- Add the name to `ADAPTER_REGISTRY` in `sortafit/adapters/__init__.py`: `"acme": ("sortafit.adapters.acme", "AcmeAdapter")`.
+- Add the name to the allowed adapters in `load_config()` in `sortafit/config.py` (the `if adapter not in ("jira", "linear", "github-issues")` check and its `BOARD_ADAPTER not set (...)` message). If your board needs no token, extend the `BOARD_API_TOKEN` check there too.
+- Check `_is_cross_project()` in `sortafit/deps.py`: it assumes keys look like `<BOARD_PROJECT_KEY>-<n>`. If yours do not, linked cards may be treated as cross-project and never block.
 
-- **Authentication:** Basic auth using `BOARD_EMAIL:BOARD_API_TOKEN`
-- **Base URL:** `https://{BOARD_DOMAIN}/rest/api/3`
-- **Card queries:** Uses JQL via the `/search/jql` endpoint, paging with `nextPageToken` (the endpoint ignores `startAt`)
-- **Rich text:** Jira uses Atlassian Document Format (ADF). The adapter converts ADF to markdown for reading (headings, nested lists, tables, code blocks, links, mentions, task items; attachments become `![name](attachment:<id>)` and are rebuilt on write) and markdown to ADF for writing descriptions and comments. Comments over Jira's 32,767-character limit are truncated with a note
-- **JSON parsing:** All JSON processing uses inline `node -e` scripts that read from stdin
-- **Transitions:** Uses the `/issue/{key}/transitions` endpoint with numeric transition IDs. Because transition IDs depend on the workflow and the card's current status, the Python adapter lists the card's available transitions and uses the one that leads to the configured target status (`TRANSITION_TO_<statusId>`), failing with a clear error if none does
-- **Status IDs:** Numeric (e.g., `10000`, `10070`)
+### 3. Add a config example
 
-### Linear (`adapters/linear.sh`)
+Create `adapters/<name>.config.sh.example` with commented `STATUS_<id>="Name"` and `TRANSITION_TO_<id>=<transition id>` lines and a note on where the IDs come from.
 
-- **Authentication:** Bearer token against the GraphQL API (`https://api.linear.app/graphql`)
-- **Card queries:** GraphQL queries filtered by team key and workflow state ID
-- **Rich text:** Native markdown -- no format conversion needed for descriptions or comments
-- **Transitions:** Direct state-to-state updates via `issueUpdate` mutation; no intermediate transition IDs
-- **Status IDs:** UUIDs (e.g., `f2b1c3d4-5678-9abc-def0-1234567890ab`); sanitized to underscores in config variable names
-- **Card keys:** Uses Linear's identifier format (e.g., `ENG-123`)
-- **Dependencies:** Issue relations (`blocks` / blocked by), the parent issue and sub-issues are reported to dependency detection
+### 4. Add it to the setup wizard
 
-### GitHub Issues (`adapters/github-issues.sh`)
+The wizard does not use the adapter class. Add a branch for the new board to `_handle_test_connection()` and `_handle_discover_board()` in `sortafit/setup/server.py` (discovery returns `statuses` as `{"id", "name"}` and `transitions` as `{"id", "name", "toName", "toId"}`), and an `<option>` to the adapter dropdown of the Connect Board step in `setup/index.html`. Until then the wizard replies that the adapter is not yet supported.
 
-- **Authentication:** Prefers `gh` CLI (handles auth automatically); falls back to `curl` with `BOARD_API_TOKEN` if `gh` is unavailable
-- **Card queries:** REST API, filtering by label (e.g., `status:todo`)
-- **Rich text:** Native markdown -- no conversion needed
-- **Transitions:** Label swap -- re-reads the issue's labels, adds the target label and removes each other `status:*` label individually; all other labels are left untouched
-- **Status IDs:** Label names (e.g., `status:todo`, `status:refined`); sanitized to underscores in config variable names
-- **Card keys:** Issue numbers with `GH-` prefix (e.g., `GH-42`)
-- **GitHub Enterprise:** Supported; set `BOARD_DOMAIN` to your GHE domain and the adapter derives the `/api/v3` base URL and passes `--hostname` to `gh`
+### 5. Test it
 
-For detailed usage, configuration examples, and setup instructions for each adapter, see [Board Adapters](features/board-adapters.md).
+Put the tests in `tests/integration/test_<name>_adapter.py`. Model them on `tests/integration/test_linear_adapter.py`: build a `Config` with fake credentials (`test-token-do-not-use`), mock HTTP with the `responses` library, and patch `sortafit.adapters.base._sleep` in an autouse fixture. Cover the comment framing (oldest first, the `for_prompt` view, `No comments`), paging with `start_at`, cache invalidation on writes, errors on failed writes, and the `get_card_links()` lines. `tests/integration/test_github_issues_adapter.py` shows how to fake `gh` subprocess calls. `tests/unit/test_adapter_base.py` and `tests/unit/test_config_loader.py` cover the shared helpers.
+
+### 6. Try it against a real board
+
+1. Set `BOARD_ADAPTER=<name>` and the board settings in `.env`, then run the [discovery command](#discovery) and write `adapters/<name>.config.sh`.
+2. Run `python -m sortafit --validate`.
+3. Set `DRY_RUN=true`, enable one runner (for example `RUNNERS_ENABLED=refine`), run `python -m sortafit` for a cycle, and check `.sorta/dry-run-report.jsonl`.
+4. Turn `DRY_RUN` off and confirm that comments, description updates and transitions land on the board.

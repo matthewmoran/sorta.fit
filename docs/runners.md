@@ -18,7 +18,7 @@ Runners are not run on their own. The polling loop (`sortafit/loop.py`, started 
 | documenter | `DocumenterRunner` / `documenter.py` | `RUNNER_DOCUMENTER_FROM` | `RUNNER_DOCUMENTER_TO` | Writes feature docs in a worktree and opens a docs PR |
 | release notes | `release_notes()` / `release_notes.py` | git history | stdout / file | Generates release notes (CLI only, not in the loop) |
 
-Lane values are board status IDs. `RUNNER_<NAME>_TO` empty (or without a `TRANSITION_TO_<id>` mapping in the adapter config) is allowed: the card is processed but stays in its lane. Each runner processes at most `MAX_CARDS_<NAME>` cards per batch; when every card in a batch is skipped it fetches the next batch, up to `MAX_SKIP_RETRIES` times.
+Lane values are board status IDs. `RUNNER_<NAME>_TO` empty (or without a `TRANSITION_TO_<id>` mapping in the adapter config) is allowed: the card is processed but stays in its lane. Each runner processes at most `MAX_CARDS_<NAME>` cards per batch; when no card in a batch succeeds (every card was skipped or failed) it fetches the next batch. `MAX_SKIP_RETRIES` caps the total number of batches a runner fetches per cycle.
 
 ### Shared behavior
 

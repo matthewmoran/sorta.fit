@@ -1,139 +1,125 @@
 # GitHub App Authentication
 
-Sorta.Fit can authenticate as a GitHub App instead of your personal account. When configured, all Git pushes, PR creation, and PR reviews show as a bot user (e.g., `sorta-fit-bot[bot]`), which solves the key problem: GitHub does not allow you to approve your own pull requests, so a bot identity lets the review runner post approvals and change requests on PRs that the code runner created.
+Sorta.Fit can post its pull request reviews as a GitHub App (a bot such as `sorta-fit-bot[bot]`) instead of as you. This solves one specific problem: GitHub does not let you approve your own pull request. The code runner opens PRs with your normal GitHub credentials, so without a second identity the review runner cannot approve them. The merge runner only merges PRs whose review decision is `APPROVED`, so it then waits for a human approval.
 
 ## Overview
 
-Without a GitHub App, Sorta.Fit uses whatever authentication the `gh` CLI has configured -- typically your personal GitHub account. This works for most operations, but the review runner cannot approve PRs created by the same account. With a GitHub App:
+Without a GitHub App, every GitHub operation uses whatever the `gh` CLI and git are logged in as, usually your personal account. When the review runner tries to approve or request changes on a PR you authored, GitHub refuses, and the runner falls back to posting the review as an ordinary PR comment marked `[APPROVED]` or `[CHANGES REQUESTED]`. A comment is not a review, so the PR never reaches `APPROVED`.
 
-- PRs are created and pushed as `sorta-fit-bot[bot]` (or whatever you name the app)
-- The review runner can approve or request changes, since the PR author is the bot, not you
-- You retain full control -- the app only has the permissions you grant
-- Token refresh is automatic -- the system generates short-lived tokens each polling cycle
+With a GitHub App configured:
+
+- The code runner still pushes branches and opens PRs as you.
+- The review runner submits its reviews (`gh pr review`), and its fallback comments, as the bot. Since the bot is not the PR author, approvals and change requests work.
+- The merge runner then sees a real `APPROVED` decision and can merge.
+- The app only needs pull request access, and the token it uses is short-lived and refreshed every polling cycle.
+
+The token is deliberately not used for anything else. If PRs were opened as the bot, the bot could not review them either.
 
 ## Setup
 
 ### 1. Register a GitHub App
 
-Go to **Settings > Developer settings > GitHub Apps > New GitHub App** on GitHub.
+On GitHub, go to **Settings > Developer settings > GitHub Apps > New GitHub App** (or the same page under your organization's settings).
 
-- **Name:** Choose a name (e.g., `sorta-fit-bot`). This appears as the commit/PR author.
-- **Homepage URL:** Any valid URL (required by GitHub but not used).
-- **Webhooks:** Uncheck "Active" -- Sorta.Fit polls the board, it does not listen for GitHub events.
-- **Callback URLs:** Leave empty -- not needed for this use case.
+- **Name:** for example `sorta-fit-bot`. This is the name reviews appear under.
+- **Homepage URL:** any valid URL. GitHub requires one; Sorta.Fit does not use it.
+- **Webhooks:** clear **Active**. Sorta.Fit polls; it does not receive GitHub events.
+- **Callback URL:** leave empty.
 
-### 2. Set Permissions
+### 2. Set permissions
 
-Under **Repository permissions**, grant only what Sorta.Fit needs:
+Under **Repository permissions**, grant:
 
-| Permission | Access | Purpose |
-|------------|--------|---------|
-| Contents | Read & Write | Push branches to the repository |
-| Pull requests | Read & Write | Create PRs, post reviews, merge |
+| Permission | Access | Used for |
+|------------|--------|----------|
+| Pull requests | Read and write | Submitting reviews and posting review comments |
 
-No other permissions are required. Leave everything else at "No access".
+Leave everything else at **No access**. Sorta.Fit never pushes, opens PRs or merges with the app token, so the app does not need write access to repository contents.
 
-### 3. Install the App
+### 3. Install the app
 
-After creating the app:
+1. On the app's settings page, click **Install App**.
+2. Choose the repository (or repositories) Sorta.Fit works on.
+3. Confirm.
 
-1. Go to the app's settings page and click **Install App**
-2. Select the repository (or repositories) Sorta.Fit operates on
-3. Confirm the installation
+### 4. Collect the credentials
 
-### 4. Generate Credentials
-
-You need three values from the GitHub App settings:
-
-1. **App ID** -- Shown on the app's general settings page (a numeric ID)
-2. **Private key** -- Click **Generate a private key** on the settings page. Save the downloaded `.pem` file in a secure location (it is gitignored by default)
-3. **Installation ID** -- Go to the app's installations page. The installation ID is the numeric value in the URL when you click on your installation (e.g., `https://github.com/settings/installations/12345678` -- the ID is `12345678`)
+1. **App ID:** the number shown on the app's **General** settings page.
+2. **Private key:** click **Generate a private key** on the same page and save the downloaded `.pem` file somewhere safe. `*.pem` is gitignored in the sorta.fit folder, but a location outside any repository is better.
+3. **Installation ID:** open the installation (for a personal account, **Settings > Applications > Installed GitHub Apps**, then **Configure**). The number at the end of the URL, for example `https://github.com/settings/installations/12345678`, is the installation ID.
 
 ### 5. Configure Sorta.Fit
 
-Add the three values to your `.env` file:
+Add the three values to `.env` by hand. The setup wizard does not have fields for them, but it keeps them when it saves.
 
 ```bash
-GH_APP_ID=your-app-id
-GH_APP_INSTALLATION_ID=your-installation-id
-GH_APP_PRIVATE_KEY_PATH=/absolute/path/to/private-key.pem
+GH_APP_ID=123456
+GH_APP_INSTALLATION_ID=78901234
+GH_APP_PRIVATE_KEY_PATH=/absolute/path/to/sorta-fit-bot.pem
 ```
 
-- `GH_APP_ID` -- The numeric App ID from the app settings page
-- `GH_APP_INSTALLATION_ID` -- The numeric Installation ID from the installations page
-- `GH_APP_PRIVATE_KEY_PATH` -- Absolute path to the `.pem` private key file
+Set all three or none. If none is set, GitHub App authentication is off and everything uses your default `gh` login. If only some are set, Sorta.Fit logs an error naming the missing ones (see [Failure behavior](#failure-behavior)).
 
-All three variables must be set for GitHub App authentication to activate. If any are empty or missing, the system silently falls back to default `gh` CLI authentication.
+## How it works
 
-## How It Works
+### Token generation
 
-### Token Generation
+`sortafit/gh_auth.py` does the exchange with PyJWT and requests:
 
-GitHub App authentication uses a two-step process, handled automatically by `core/gh-token.js`:
+1. `generate_github_app_token()` reads the private key and signs a JWT with RS256. The JWT's issuer is the App ID, it is backdated 60 seconds to allow for clock skew, and it expires after 5 minutes (GitHub accepts at most 10).
+2. It sends the JWT to `POST https://api.github.com/app/installations/{installation_id}/access_tokens` with a 30-second timeout and expects `201 Created` with a `token` in the body.
+3. `refresh_gh_token(config)` stores that installation token on `config.gh_app_token`. It is kept in memory only; it is not written to disk and not exported to the process environment.
 
-1. **JWT creation** -- A JSON Web Token is signed with the app's private key (RS256 algorithm). The JWT is valid for 10 minutes and includes a 60-second clock skew allowance.
-2. **Token exchange** -- The JWT is sent to the GitHub API (`POST /app/installations/{id}/access_tokens`) and exchanged for a short-lived installation access token.
+### Where the token is used
 
-The resulting token is exported as `GH_TOKEN`, which the `gh` CLI and `git push` pick up automatically.
+`ReviewRunner._gh_review_env()` in `sortafit/runners/review.py` copies the environment and sets `GH_TOKEN` to the app token for two subprocesses only: `gh pr review` and, if that fails, the fallback `gh pr comment`. Fetching the PR diff, pushing, opening PRs and merging all keep using your default credentials.
 
-### Refresh Cycle
+### Refresh cycle
 
-The token is refreshed once per polling cycle in `core/loop.sh`, before any runners execute. If the refresh fails, the system logs a warning and falls back to default `gh` CLI authentication for that cycle. This means a transient GitHub API error won't halt the entire automation -- it gracefully degrades.
+`run_loop()` in `sortafit/loop.py` calls `refresh_gh_token(config)` at the start of every polling cycle, after taking `.automation.lock` and before the `cycle_started` event and any runner:
 
 ```
-Poll cycle starts
-  --> refresh_gh_token()        # Generate new installation token
-  --> GH_TOKEN exported          # gh CLI and git push use bot identity
-  --> Runners execute            # All GitHub operations use the bot token
-  --> Sleep POLL_INTERVAL
+Cycle starts
+  -> lock acquired
+  -> refresh_gh_token(config)        new installation token on config.gh_app_token
+  -> cycle_started event
+  -> runners run                     review runner posts reviews as the bot
+  -> cycle_completed event
+  -> lock released, sleep until the next cycle
 ```
 
-### Fallback Behavior
+GitHub installation tokens expire after one hour. Because a new one is minted every cycle, the token in use is always recent.
 
-| Scenario | Behavior |
-|----------|----------|
-| All `GH_APP_*` variables set | Authenticates as GitHub App bot |
-| Any `GH_APP_*` variable empty/missing | Uses default `gh` CLI auth (personal account) |
-| Private key file not found | Logs error, falls back to default auth |
-| GitHub API rejects the JWT | Logs error, falls back to default auth for that cycle |
+### Failure behavior
+
+| Situation | What happens |
+|-----------|--------------|
+| No `GH_APP_*` setting is set | Nothing to do. Reviews are posted with your default `gh` login. |
+| All three set and the token is minted | Reviews are posted as the bot. |
+| `GH_APP_ID` and `GH_APP_INSTALLATION_ID` set, but the key path is empty, the key file is missing, or GitHub rejects the request | An error is logged and the whole cycle is skipped: no runner runs and a `cycle_completed` event with `outcome: auth_failed` is written. The next cycle tries again. This keeps the review runner from silently posting as you when you asked for the bot. |
+| Some settings set, but `GH_APP_ID` or `GH_APP_INSTALLATION_ID` is missing | An error names the missing settings, a warning says Sorta.Fit is falling back to default auth, and the cycle runs with your default `gh` login. |
 
 ## Security
 
-- **Private key storage** -- The `.pem` file should be stored outside the repository or in the project root (where `*.pem` is gitignored by default). Never commit private keys.
-- **Short-lived tokens** -- Installation tokens are generated fresh each polling cycle. They expire after 1 hour (GitHub's limit), but Sorta.Fit generates a new one every cycle regardless.
-- **Minimal permissions** -- Only Contents (read/write) and Pull requests (read/write) are required. Grant nothing else.
-- **File permissions** -- On macOS/Linux, restrict the private key file: `chmod 600 /path/to/private-key.pem`
+- **Private key.** Keep the `.pem` file outside any repository, or at least rely on the `*.pem` ignore rule, and restrict it on macOS/Linux with `chmod 600 /path/to/key.pem`. Never commit it.
+- **Short-lived tokens.** Installation tokens expire after an hour and only exist in the running process.
+- **Minimal permissions.** Pull requests read and write is all the app needs.
+- **No logging.** The token and the JWT are never printed. The only log line on success is `GitHub App token refreshed (sorta-fit-bot)`.
 
-## Examples
+See [Security Model](security.md) for the rest of Sorta.Fit's protections.
 
-### Typical .env Configuration
+## Verifying the setup
 
-```bash
-# GitHub App (bot identity for PRs and reviews)
-GH_APP_ID=123456
-GH_APP_INSTALLATION_ID=78901234
-GH_APP_PRIVATE_KEY_PATH=/home/user/.keys/sorta-fit-bot.pem
-```
+### Check that a token can be minted
 
-### Verifying the Setup
-
-After configuring, run a single runner and check that the GitHub operations show the bot identity:
+From the sorta.fit folder, with the package installed:
 
 ```bash
-bash runners/review.sh
+python -c "from sortafit.config import load_config; from sortafit.gh_auth import refresh_gh_token; c = load_config(); refresh_gh_token(c); print('token minted' if c.gh_app_token else 'no token')"
 ```
 
-On the resulting PR review, the author should appear as `sorta-fit-bot[bot]` (or whatever you named your app) instead of your personal account.
+`token minted` means the App ID, installation ID and key work. Otherwise the error logged just above the last line says what failed. The command prints neither the token nor any other secret.
 
-### Testing Token Generation Manually
+### Check a real review
 
-```bash
-# Source the config and auth modules, then refresh
-source core/config.sh
-source core/utils.sh
-source core/gh-auth.sh
-refresh_gh_token
-echo "Token starts with: ${GH_TOKEN:0:8}..."
-```
-
-If successful, `GH_TOKEN` is set and the `gh` CLI will use the bot identity for subsequent commands in that shell session.
+Make sure `review` is in `RUNNERS_ENABLED`, move a card whose PR Sorta.Fit opened into the review lane, and let the loop run (`python -m sortafit`). On the PR, the review should appear under the app's name (for example `sorta-fit-bot[bot]`) as a formal approval or change request, not as a comment.

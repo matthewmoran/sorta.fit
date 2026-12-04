@@ -76,8 +76,8 @@ class BaseRunner(ABC):
       3. For each card: get key, title, description, comments -> process -> transition -> log event
       4. Log runner_completed
 
-    Subclasses override ``process_card`` (and optionally ``fetch_card_data``)
-    to implement runner-specific logic.
+    Subclasses override ``process_card`` (and optionally ``_predict_files``
+    for parallel conflict detection) to implement runner-specific logic.
     """
 
     name: str = ""
