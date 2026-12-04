@@ -65,12 +65,11 @@ Unit test files are named after the module they cover (`sortafit/claude.py` is t
 
 ## Shared fixtures
 
-`tests/conftest.py` defines three fixtures. Everything else comes from pytest itself (`tmp_path`, `monkeypatch`, `capsys`) or pytest-mock (`mocker`).
+`tests/conftest.py` defines two fixtures. Everything else comes from pytest itself (`tmp_path`, `monkeypatch`, `capsys`) or pytest-mock (`mocker`).
 
 | Fixture | What it gives you |
 |---|---|
-| `test_env` | A fresh `tmp_path / "sorta"` directory with `core/`, `adapters/`, `runners/`, `prompts/` and `.sorta/` subdirectories. Use it as `sorta_root`. |
-| `valid_env_file` | The same directory with a minimal valid `.env` (Jira adapter, `test.atlassian.net`, project `TEST`, token `test-token-do-not-use`). Returns the directory. |
+| `test_env` | A fresh `tmp_path / "sorta"` directory with `adapters/`, `prompts/` and `.sorta/` subdirectories. Use it as `sorta_root`. |
 | `test_git_repo` | A real git repository at `tmp_path / "test-repo"` with a configured identity, one commit and the branch forced to `main`, so base-branch validation passes on any git version. |
 
 `tests/integration/test_config_loading.py` is the main user of `test_env` and `test_git_repo`: it writes a `.env` that points `TARGET_REPO` at the throwaway repo and calls `load_config(test_env / ".env", test_env)`.

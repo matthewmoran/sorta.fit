@@ -69,7 +69,7 @@ Tests use [pytest](https://docs.pytest.org/) with pytest-mock and responses.
 
 - **Unit tests** in `tests/unit/` -- test individual functions and classes in isolation
 - **Integration tests** in `tests/integration/` -- test multi-module interactions (config loading pipeline, adapter validation, event logging)
-- **Shared fixtures** in `tests/conftest.py` -- temp dir management, mock `.env` generation, test git repos
+- **Shared fixtures** in `tests/conftest.py` -- a temp `sorta_root` (`test_env`) and a throwaway git repo (`test_git_repo`)
 
 ## Architecture
 

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Linear adapter configuration — workflow state IDs
-# Run the setup wizard or use board_discover to find these values
+# Run the setup wizard to find these values (or see "Finding your IDs" in
+# docs/features/board-adapters.md)
 # Copy this to linear.config.sh and fill in your team's workflow state UUIDs
 #
 # In Linear, status IDs are UUIDs (e.g., "f2b1c3d4-5678-9abc-def0-1234567890ab")
 # Transition IDs are the same as target state IDs (Linear allows direct state changes)
 #
-# IMPORTANT: Bash variable names cannot contain hyphens.
+# IMPORTANT: config key names cannot contain hyphens.
 # Config keys use underscores in place of hyphens (e.g., UUID f2b1c3d4-... becomes f2b1c3d4_...).
 # Config values use the real UUID with hyphens (for API calls).
-# The board_discover command outputs both forms for easy copy-paste.
+# The setup wizard writes both forms; discovery prints both for copy-paste.
 
 # Status UUID (sanitized) → display name (from your Linear workflow)
 # STATUS_f2b1c3d4_5678_9abc_def0_1234567890ab="Backlog"

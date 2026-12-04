@@ -40,7 +40,7 @@ pytest tests/integration/          # integration tests
 pytest tests/unit/test_utils.py    # one file
 ```
 
-Shared fixtures are in `tests/conftest.py` (`test_env`, `valid_env_file`, `test_git_repo`). See `docs/features/testing.md` for test patterns.
+Shared fixtures are in `tests/conftest.py` (`test_env`, `test_git_repo`). See `docs/features/testing.md` for test patterns.
 
 ## Architecture
 

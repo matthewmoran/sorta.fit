@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # GitHub Issues adapter configuration — label-based status mappings
-# Run the setup wizard or use board_discover to find these values
+# Run the setup wizard to find these values (or see "Finding your IDs" in
+# docs/features/board-adapters.md)
 # Copy this to github-issues.config.sh and fill in your repo's labels
 #
 # GitHub Issues uses labels with a "status:" prefix for lane mapping.
 # Create labels like: status:todo, status:refined, status:in-progress, status:qa, status:done
 #
-# IMPORTANT: Bash variable names cannot contain colons or hyphens.
+# IMPORTANT: config key names cannot contain colons or hyphens.
 # Config keys use underscores in place of special characters (e.g., status:todo becomes status_todo).
 # Config values use the real label names (for API calls).
-# The board_discover command outputs both forms for easy copy-paste.
+# The setup wizard writes both forms; discovery prints both for copy-paste.
 
 # Status label (sanitized key) → display name
 # Key: label name with special chars replaced by underscores

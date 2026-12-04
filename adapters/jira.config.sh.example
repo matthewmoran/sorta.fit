@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Jira adapter configuration — status and transition IDs
-# Run the setup wizard or use board_discover to find these values
+# Run the setup wizard to find these values (or see "Finding your IDs" in
+# docs/features/board-adapters.md)
 # Copy this to jira.config.sh and fill in your project's IDs
 
 # Status ID → display name (from your Jira workflow)

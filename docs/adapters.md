@@ -10,7 +10,7 @@ This page is for developers: the interface, its return formats, how adapters are
 | `linear` | `LinearAdapter` | `sortafit/adapters/linear.py` | Linear GraphQL API |
 | `github-issues` | `GitHubIssuesAdapter` | `sortafit/adapters/github_issues.py` | GitHub REST API, through `gh api` or plain HTTPS |
 
-The `adapters/` directory at the repo root holds the per-board config files (`<board>.config.sh` and their `.example` templates). The `adapters/jira.sh`, `linear.sh` and `github-issues.sh` scripts there are left over from the bash implementation; the Python runtime does not load them.
+The `adapters/` directory at the repo root holds the per-board config files (`<board>.config.sh` and their `.example` templates).
 
 ---
 

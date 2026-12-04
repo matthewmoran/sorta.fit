@@ -11,26 +11,10 @@ def test_env(tmp_path):
     """Create an isolated test environment with standard directory structure."""
     sorta_root = tmp_path / "sorta"
     sorta_root.mkdir()
-    (sorta_root / "core").mkdir()
     (sorta_root / "adapters").mkdir()
-    (sorta_root / "runners").mkdir()
     (sorta_root / "prompts").mkdir()
     (sorta_root / ".sorta").mkdir()
     return sorta_root
-
-
-@pytest.fixture
-def valid_env_file(test_env):
-    """Write a minimal valid .env file and return the sorta_root path."""
-    env_content = (
-        'BOARD_ADAPTER=jira\n'
-        'BOARD_DOMAIN=test.atlassian.net\n'
-        'BOARD_API_TOKEN=test-token-do-not-use\n'
-        'BOARD_PROJECT_KEY=TEST\n'
-        'BOARD_EMAIL=test@example.com\n'
-    )
-    (test_env / ".env").write_text(env_content)
-    return test_env
 
 
 @pytest.fixture
