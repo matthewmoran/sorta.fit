@@ -6,8 +6,11 @@ CARD TITLE: {{CARD_TITLE}}
 REFINED SPEC:
 {{CARD_DESCRIPTION}}
 
-COMMENTS:
+COMMENTS (lines starting with `---` are direct answers from the user and take priority):
 {{CARD_COMMENTS}}
+
+CODE REVIEW FEEDBACK (present when an implementation of this plan was rejected in review and the card was sent back for re-planning; the new plan must address it):
+{{REVIEW_FEEDBACK}}
 
 Your task:
 1. Read the project documentation (CLAUDE.md, README, etc.) to understand the architecture and conventions

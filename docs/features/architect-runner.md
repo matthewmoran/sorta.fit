@@ -11,11 +11,13 @@ The architect runner sits between `refine` and `code` in the pipeline. It picks 
 When a card reaches the architect's pickup lane, the runner:
 
 1. Fetches the card's title, description, and comments
-2. Renders the `prompts/architect.md` template with the card data
-3. Passes the prompt to Claude Code CLI, which reads the codebase and produces a structured implementation plan
-4. **Appends** the plan to the existing card description (the refined spec is preserved, not replaced)
-5. Posts a comment indicating the card was architected
-6. Transitions the card to the configured target lane
+2. Skips the card if it was already architected and nothing new arrived since (see [Already-architected cards](#already-architected-cards))
+3. Skips the card if it has unresolved [dependencies](dependency-detection.md)
+4. Renders the `prompts/architect.md` template with the card data — including the latest code review when the card was bounced back for re-planning
+5. Passes the prompt to Claude Code CLI (run in the target repo, with file-writing tools disabled), which reads the codebase and produces a structured implementation plan
+6. Re-reads the description and writes the plan under `## Architecture Plan (Sorta)` (the refined spec is preserved; an earlier Sorta plan is replaced, not stacked)
+7. Posts `Card architected by Sorta.Fit on <time>. Ready for implementation.`
+8. Transitions the card to the configured target lane
 
 The architecture plan Claude produces includes:
 
@@ -25,17 +27,28 @@ The architecture plan Claude produces includes:
 - **Technology & Approach** — technology choices consistent with the codebase
 - **Open Questions** — ambiguities the implementer should decide (omitted if none)
 
+### Already-architected cards
+
+A card is treated as done when it has the `Card architected by Sorta.Fit` comment **and** its description contains `## Architecture Plan (Sorta)`. Such a card is skipped — so a card that stays in the lane (empty or unmapped `RUNNER_ARCHITECT_TO`) is not re-planned and re-appended every cycle — unless, after that comment, there is:
+
+- a human comment (anything not posted by Sorta, e.g. a `---` note answering an open question), or
+- a `Bounced by Sorta.Fit` comment (the bounce runner sent the card back after a logic-level review rejection; see `RUNNER_BOUNCE_TO_ARCHITECT`).
+
+Removing the plan section from the description also lets the card be planned again. To force a re-plan without other changes, add a comment to the card.
+
+### Re-planning after a review rejection
+
+When the bounce runner routes a logic-level rejection to the architect lane, the most recent `Code Review —` comment (plus the bounce note) is passed to Claude as `{{REVIEW_FEEDBACK}}`, so the new plan addresses what the reviewer found. On a first plan the placeholder reads "None -- this card has not been bounced back from code review." The previous Sorta plan section is replaced by the new one.
+
+### How the description is written
+
+The board adapters only support replacing the whole description, so the runner still does a read-modify-write. To avoid losing edits a human makes while Claude is planning, it re-reads the description immediately before writing and adds the plan to that fresh copy. The Sorta section always runs from its `---` / `## Architecture Plan (Sorta)` heading to the end of the description; anything a human appends *below* the plan is replaced on a re-plan — put notes in comments instead.
+
 ## Usage
-
-### Running Standalone
-
-```bash
-bash runners/architect.sh
-```
 
 ### In the Polling Loop
 
-Add `architect` to `RUNNERS_ENABLED` in `.env`:
+Runners are not run on their own; add `architect` to `RUNNERS_ENABLED` in `.env`:
 
 ```bash
 RUNNERS_ENABLED=refine,architect,code,review
@@ -45,7 +58,7 @@ The loop runs runners in the order listed. Place `architect` after `refine` and 
 
 ## Configuration
 
-All configuration is set in `.env`. Defaults are defined in `core/config.sh`.
+All configuration is set in `.env`. Defaults are defined in `sortafit/config.py`.
 
 | Variable | Purpose | Default |
 |---|---|---|
@@ -55,11 +68,7 @@ All configuration is set in `.env`. Defaults are defined in `core/config.sh`.
 
 ### Finding Status IDs
 
-Status IDs are board-specific. Use the setup wizard (`bash setup.sh`) to discover them, or call `board_discover` directly:
-
-```bash
-bash -c "source core/config.sh && source adapters/jira.sh && board_discover"
-```
+Status IDs are board-specific. Use the setup wizard (`python setup_wizard.py`) to discover them; it calls the adapter's `discover()` method.
 
 ### Setup Wizard
 
@@ -125,4 +134,14 @@ When [dependency detection](dependency-detection.md) is enabled (`DEPS_CHECK_ENA
 
 ### Skipping Transition
 
-If `RUNNER_ARCHITECT_TO` is left empty, the runner updates the card description and posts a comment but does not move the card to a new lane. This is useful if you want to architect cards in place without changing their board status.
+If `RUNNER_ARCHITECT_TO` is left empty, the runner updates the card description and posts a comment but does not move the card to a new lane. This is useful if you want to architect cards in place without changing their board status. The already-architected guard keeps such cards from being planned again on every cycle.
+
+### Prompt Placeholders
+
+| Placeholder | Value |
+|-------------|-------|
+| `{{CARD_KEY}}` | Issue key |
+| `{{CARD_TITLE}}` | Card title |
+| `{{CARD_DESCRIPTION}}` | Current description (the refined spec, plus any earlier Sorta plan) |
+| `{{CARD_COMMENTS}}` | Human comments (Sorta's bookkeeping comments are stripped) |
+| `{{REVIEW_FEEDBACK}}` | Latest code review when the card was bounced back for re-planning; otherwise "None ..." |

@@ -4,6 +4,11 @@ Port of runners/review.sh. Extracts PR URL from card comments -> gets diff via
 gh pr diff -> filters noise files -> smart-truncates by whole files -> renders
 review.md -> runs Claude -> parses VERDICT line -> posts review to GitHub ->
 posts to card comments -> transitions.
+
+A review without a recognisable verdict is a failed run: nothing is posted
+(no GitHub review, no ``Code Review —`` card comment), so the next cycle
+reviews the PR again instead of leaving the card stuck behind a verdict-less
+marker.
 """
 from __future__ import annotations
 
@@ -14,6 +19,11 @@ import tempfile
 from fnmatch import fnmatch
 from pathlib import Path
 
+from sortafit.comment_thread import (
+    CODE_REVIEW_RE,
+    REWORK_PUSHED_RE,
+    last_bot_comment_matches,
+)
 from sortafit.runners.base import BaseRunner, ClaudeRateLimited
 from sortafit.utils import (
     extract_pr_url,
@@ -23,6 +33,43 @@ from sortafit.utils import (
     log_step,
     log_warn,
 )
+
+MERGE_CONFLICT_PREFIX = "Sorta.Fit: PR has merge conflicts"
+
+# The verdict line Claude is asked to end its review with. Tolerates the
+# markdown decoration models add around it -- ``VERDICT: APPROVE``,
+# `` `VERDICT: APPROVE` ``, ``**VERDICT:** REQUEST_CHANGES``, ``> Verdict:
+# request changes`` -- but must start its own line, so a verdict quoted in
+# prose never counts.
+_VERDICT_RE = re.compile(
+    r"(?im)^[ \t>*_`#-]*verdict[ \t*_`]*:[ \t*_`]*"
+    r"(approved?|request[ \t_-]*changes)[ \t*_`.!]*$"
+)
+
+
+def parse_verdict(review: str) -> str | None:
+    """Return ``"APPROVE"``, ``"REQUEST_CHANGES"``, or ``None`` (no verdict).
+
+    The last verdict line wins, matching the prompt's "verdict at the very
+    end" instruction.
+    """
+    matches = list(_VERDICT_RE.finditer(review or ""))
+    if not matches:
+        return None
+    token = matches[-1].group(1).upper()
+    return "APPROVE" if token.startswith("APPROVE") else "REQUEST_CHANGES"
+
+
+def strip_verdict_lines(review: str) -> str:
+    """Remove verdict lines from the review body before it is posted."""
+    return _VERDICT_RE.sub("", review or "").rstrip() + "\n"
+
+
+def _temp_path(suffix: str) -> Path:
+    fd, name = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    return Path(name)
+
 
 # Files that add noise to reviews -- lock files, minified assets, source maps, snapshots
 NOISE_PATTERNS = [
@@ -186,18 +233,15 @@ class ReviewRunner(BaseRunner):
             return "skipped"
 
         # Check if already reviewed by Sorta.Fit (allow re-review after rework)
-        if "Code Review \u2014" in comments or "Code Review --" in comments:
-            review_pattern = r"Code Review [—\-]+"
-            rework_pattern = r"Rework pushed by Sorta\.Fit"
-
+        if CODE_REVIEW_RE.search(comments):
             # Find line numbers of last review and last rework
             lines = comments.splitlines()
             last_review_line = 0
             last_rework_line = 0
             for i, line in enumerate(lines, 1):
-                if re.search(review_pattern, line):
+                if CODE_REVIEW_RE.search(line):
                     last_review_line = i
-                if re.search(rework_pattern, line):
+                if REWORK_PUSHED_RE.search(line):
                     last_rework_line = i
 
             if last_review_line > 0:
@@ -213,10 +257,12 @@ class ReviewRunner(BaseRunner):
                 self._dry_run_log(issue_key, "pr_review",
                                   pr_url=pr_url, review_event="request-changes",
                                   reason="merge_conflicts")
+            elif last_bot_comment_matches(comments, MERGE_CONFLICT_PREFIX, contains=pr_url):
+                log_info(f"{issue_key}: merge conflicts already reported; not re-posting.")
             else:
                 self.adapter.add_comment(
                     issue_key,
-                    f"Sorta.Fit: PR has merge conflicts — resolve conflicts and push "
+                    f"{MERGE_CONFLICT_PREFIX} — resolve conflicts and push "
                     f"before review can proceed. PR: {pr_url} ({self._timestamp()})",
                 )
             return "skipped"
@@ -267,18 +313,22 @@ class ReviewRunner(BaseRunner):
             log_warn(f"Empty review for {issue_key}. Skipping.")
             return "failed"
 
-        # Parse verdict line from Claude's output
-        review_event = "comment"
-        verdict_match = re.search(r"^VERDICT: (APPROVE|REQUEST_CHANGES)", review, re.MULTILINE)
-        if verdict_match:
-            verdict = verdict_match.group(1)
-            if verdict == "APPROVE":
-                review_event = "approve"
-            elif verdict == "REQUEST_CHANGES":
-                review_event = "request-changes"
+        # Parse the verdict line from Claude's output. Without one there is
+        # nothing safe to post: a verdict-less "Code Review —" marker would
+        # make later cycles think the PR was reviewed and leave it stuck.
+        verdict = parse_verdict(review)
+        if verdict is None:
+            log_warn(
+                f"Review for {issue_key} has no VERDICT line; not posting it. "
+                f"The PR will be reviewed again next cycle."
+            )
+            self._last_failure_category = "no_verdict"
+            self._last_failure_detail = "review output had no VERDICT line"
+            return "failed"
+        review_event = "approve" if verdict == "APPROVE" else "request-changes"
 
         # Strip verdict lines from review body before posting
-        review_body = re.sub(r"^VERDICT: .*\n?", "", review, flags=re.MULTILINE)
+        review_body = strip_verdict_lines(review)
 
         # Post to GitHub
         if self.config.dry_run:
@@ -288,7 +338,7 @@ class ReviewRunner(BaseRunner):
         else:
             log_info(f"Posting review ({review_event}) to {pr_url}...")
 
-            review_body_file = Path(tempfile.mktemp(suffix=".review.md"))
+            review_body_file = _temp_path(".review.md")
             try:
                 review_body_file.write_text(review_body, encoding="utf-8")
 
@@ -312,7 +362,7 @@ class ReviewRunner(BaseRunner):
                             "**[APPROVED]** _(posted as comment because "
                             "the bot cannot submit a formal review on this PR)_\n\n"
                         )
-                    fallback_file = Path(tempfile.mktemp(suffix=".fallback.md"))
+                    fallback_file = _temp_path(".fallback.md")
                     try:
                         fallback_file.write_text(
                             fallback_prefix + review_body, encoding="utf-8",
@@ -328,11 +378,7 @@ class ReviewRunner(BaseRunner):
                 review_body_file.unlink(missing_ok=True)
 
         # Post full review to card so board watchers see everything
-        verdict_label = "Comment"
-        if review_event == "approve":
-            verdict_label = "Approved"
-        elif review_event == "request-changes":
-            verdict_label = "Changes Requested"
+        verdict_label = "Approved" if review_event == "approve" else "Changes Requested"
 
         if self.config.dry_run:
             log_info(f"[DRY-RUN] Would add review comment to {issue_key}")

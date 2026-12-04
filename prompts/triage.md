@@ -6,6 +6,9 @@ CARD TITLE: {{CARD_TITLE}}
 BUG REPORT:
 {{CARD_DESCRIPTION}}
 
+COMMENTS (lines starting with `---` are direct answers from the reporter and take priority):
+{{CARD_COMMENTS}}
+
 Your task:
 1. Search the codebase for files related to this bug
 2. Analyze the likely root cause

@@ -1,36 +1,53 @@
 """Sorta.Fit code runner -- implements cards in isolated git worktrees.
 
-Port of runners/code.sh. The most complex runner: fetch origin -> for each card:
-create branch slug -> setup_worktree -> render code.md -> run Claude in worktree ->
-check for commits -> push branch -> check for existing PR (rework) or create new PR ->
+Port of runners/code.sh. The most complex runner: for each card resolve the
+target repo -> create branch slug -> setup_worktree -> render code.md (or the
+smart-retry prompt after a bounce) -> run Claude in the worktree -> require
+new commits -> pre-push guardrails (protected paths, diff limits) -> optional
+``code:pre-pr`` approval gate -> push branch -> create or update the PR ->
 transition -> cleanup worktree.
+
+All per-card state (resolved repo, branch, worktree) lives in a ``_CardRun``
+passed explicitly between helpers, never on the runner instance, so parallel
+workers (``MAX_CONCURRENT_CARDS > 1``) can never act on each other's repo.
 """
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from sortafit.claude import CLAUDE_NONPROGRESS, get_last_blocker, get_last_stderr
+from sortafit.comment_thread import (
+    REWORK_PUSHED,
+    CommentCollector,
+    last_bot_comment_matches,
+    latest_review_feedback,
+    pending_bounce_comment,
+)
 from sortafit.deps import has_label_blockers
 from sortafit.events import log_event
 from sortafit.failure_classifier import classify_failure
 from sortafit.runners.base import BaseRunner, ClaudeRateLimited
 from sortafit.runner_lib import (
+    BranchSyncError,
     SetupCommandError,
+    WorktreeSetupError,
+    claude_timeout_seconds,
     enforce_diff_limits,
     enforce_protected_paths,
     is_deterministically_blocked,
     missing_write_permissions,
     resolve_chain_base,
     resolve_repo_label_and_path,
-    runner_transition,
     setup_worktree,
     write_permission_error_message,
 )
 from sortafit.utils import (
-    extract_pr_url,
     find_gh,
     log_error,
     log_info,
@@ -38,6 +55,77 @@ from sortafit.utils import (
     log_warn,
     slugify,
 )
+
+# Placeholder text for {{REVIEW_FEEDBACK}} when the card has no pending
+# review feedback (first attempt, or the last bounce was already reworked).
+NO_REVIEW_FEEDBACK = "None -- this is the first attempt at this card."
+
+# Implementation summaries persisted in an approval request are capped so a
+# runaway Claude output cannot bloat ``.sorta/approvals/``.
+_SUMMARY_MAX_CHARS = 20000
+
+# Lines left behind by an unresolved merge conflict.
+_CONFLICT_MARKER_RE = re.compile(r"(?m)^(?:<{7}|>{7})(?: |$)|^={7}$")
+
+WORKTREE_FAILED_PREFIX = "Sorta.Fit: worktree creation failed"
+
+
+@dataclass(frozen=True)
+class _CardRun:
+    """Per-card routing state, passed explicitly (never stored on the runner)."""
+
+    issue_key: str
+    title: str
+    repo_root: str
+    repo_label: str
+    branch_name: str
+    effective_base: str
+    pr_base: str
+
+
+def _git(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args], capture_output=True, text=True, encoding="utf-8",
+        **kwargs,
+    )
+
+
+def _stdout(result) -> str:
+    out = getattr(result, "stdout", "")
+    return out.strip() if isinstance(out, str) else ""
+
+
+def _temp_path(suffix: str) -> Path:
+    """Create an empty temp file safely (no ``mktemp`` race) and return its path."""
+    fd, name = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    return Path(name)
+
+
+def fail_worktree_setup(runner: BaseRunner, issue_key: str, exc: Exception) -> str:
+    """Fail a card whose worktree setup raised ``WorktreeSetupError``.
+
+    The exception text is actionable (which command failed, which remote
+    branch conflicts), so it is posted on the card -- deterministically,
+    because the same setup fails the same way until a human steps in.
+    """
+    if isinstance(exc, SetupCommandError):
+        category, what = "setup", "dependency setup failed"
+    elif isinstance(exc, BranchSyncError):
+        category, what = "branch_sync", "branch sync with origin failed"
+    else:
+        category, what = "worktree", "worktree setup failed"
+    log_error(f"{what.capitalize()} for {issue_key}: {exc}")
+    runner._last_failure_category = category
+    runner._last_failure_detail = str(exc)
+    if runner.config.dry_run:
+        runner._dry_run_log(issue_key, "add_comment", comment=what)
+    else:
+        runner._fail_deterministic(
+            issue_key,
+            f"Sorta.Fit: {what} on {runner._timestamp()}.\n\n{exc}",
+        )
+    return "failed"
 
 
 class CodeRunner(BaseRunner):
@@ -47,18 +135,6 @@ class CodeRunner(BaseRunner):
     def __init__(self, config, adapter) -> None:
         super().__init__(config, adapter)
         self._gh = find_gh()
-        # Per-card resolution: ``self._repo_root`` and ``self._repo_label``
-        # are assigned in ``process_card`` after consulting
-        # ``resolve_repo_label_and_path``. Default to ``config.target_repo``
-        # so single-repo mode keeps working before the first card runs.
-        self._repo_root = config.target_repo
-        self._repo_label = ""
-        # Worktrees are created under the resolved target repo (assigned
-        # per-card in ``process_card``) so Claude and its tooling run from the
-        # target, not sorta.fit. ``_worktree_base`` keeps a single-repo default
-        # for callers / tests that read it before the first card resolves.
-        self._worktree_base = str(Path(config.target_repo) / ".worktrees")
-        self._worktree_dir = self._worktree_base
 
     def run(self) -> int:
         """Override to clean up the worktree dir after the main loop.
@@ -91,6 +167,10 @@ class CodeRunner(BaseRunner):
 
         return cards
 
+    # ------------------------------------------------------------------
+    # Main flow
+    # ------------------------------------------------------------------
+
     def process_card(self, issue_key: str) -> str:
         try:
             title = self.adapter.get_card_title(issue_key)
@@ -102,21 +182,25 @@ class CodeRunner(BaseRunner):
         # The resolver swallows adapter exceptions internally (logs a
         # warning and falls back to ``config.target_repo``), so a label
         # fetch failure routes the card to the default repo instead of
-        # crashing the runner.
-        self._repo_label, self._repo_root = resolve_repo_label_and_path(
+        # crashing the runner. The result stays local to this call.
+        repo_label, repo_root = resolve_repo_label_and_path(
             issue_key, self.adapter, self.config,
         )
 
-        # Deterministic-failure guard (failure modes 2-4). If a prior cycle
-        # blocked this card for a reason that will repeat identically (missing
-        # write permission, setup failure, non-progress) and no human has
-        # replied with a ``---`` note since, skip instead of burning tokens
-        # re-running the same failure. Reads the unfiltered thread so the bot
-        # marker comment is visible.
+        # The unfiltered thread (bot comments included) carries the retry
+        # marker, the review feedback, and the deterministic-block marker.
         try:
             full_comments = self._get_card_comments(issue_key)
         except Exception:
             full_comments = ""
+        if not isinstance(full_comments, str):
+            full_comments = ""
+
+        # Deterministic-failure guard (failure modes 2-4). If a prior cycle
+        # blocked this card for a reason that will repeat identically (missing
+        # write permission, setup failure, non-progress, guardrail violation)
+        # and no human has replied with a ``---`` note since, skip instead of
+        # burning tokens re-running the same failure.
         if is_deterministically_blocked(full_comments):
             log_info(
                 f"Skipping {issue_key}: previously blocked by a deterministic "
@@ -128,20 +212,20 @@ class CodeRunner(BaseRunner):
         # no interactive approver, so a target repo that does not grant
         # Write/Edit produces a silent zero-commit run. Fail loudly and
         # deterministically with an actionable message instead.
-        missing = missing_write_permissions(self._repo_root, self.config)
+        missing = missing_write_permissions(repo_root, self.config)
         if missing:
             log_error(
                 f"Claude lacks {'/'.join(missing)} permission for "
-                f"{self._repo_root}; failing {issue_key} loudly."
+                f"{repo_root}; failing {issue_key} loudly."
             )
             self._last_failure_category = "permissions"
             self._last_failure_detail = (
                 f"Claude lacks {'/'.join(missing)} permission for "
-                f"{self._repo_root} in headless mode."
+                f"{repo_root} in headless mode."
             )
             self._fail_deterministic(
                 issue_key,
-                write_permission_error_message(self._repo_root, missing),
+                write_permission_error_message(repo_root, missing),
             )
             return "failed"
 
@@ -151,8 +235,8 @@ class CodeRunner(BaseRunner):
         #    (_iter_blocking_deps intentionally skips labels; they need a dedicated check)
         # 3. When chaining doesn't apply, _check_dependencies catches all dep types
         chain_branch = resolve_chain_base(
-            issue_key, self.adapter, self.config, self._repo_root,
-            repo_label=self._repo_label,
+            issue_key, self.adapter, self.config, repo_root,
+            repo_label=repo_label,
         )
 
         if not chain_branch:
@@ -165,7 +249,6 @@ class CodeRunner(BaseRunner):
                 return "skipped"
 
         effective_base = chain_branch or self.config.git_base_branch
-        pr_base = chain_branch or self.config.git_base_branch
         base_ref = f"origin/{chain_branch}" if chain_branch else None
 
         try:
@@ -174,37 +257,41 @@ class CodeRunner(BaseRunner):
             log_warn(f"Failed to fetch description for {issue_key}. Skipping.")
             return "skipped"
 
+        # Prompt view of the thread: Sorta's bookkeeping comments stripped,
+        # human comments (including ``---`` answers) kept.
         try:
-            comments = self._get_card_comments(issue_key, for_prompt=True)
+            prompt_comments = self._get_card_comments(issue_key, for_prompt=True)
         except Exception:
             log_warn(f"Failed to fetch comments for {issue_key}. Skipping.")
             return "skipped"
+        if not isinstance(prompt_comments, str):
+            prompt_comments = ""
 
-        # Approval-gate fast path: if a previous cycle already posted the
-        # ``code:pre-pr`` request and the operator has not yet decided,
-        # bail out before spending Claude credits re-running the
-        # implementation. Same for an already-rejected record. We only
-        # short-circuit when a record exists; the first encounter still
-        # falls through so Claude builds the diff that would be merged.
+        branch_slug = slugify(title)
+        # The repo label stays in the branch name (multi-repo) so two repos
+        # never collide on a shared remote branch.
+        if repo_label:
+            branch_name = f"claude/{repo_label}/{issue_key}-{branch_slug}"
+        else:
+            branch_name = f"claude/{issue_key}-{branch_slug}"
+
+        run = _CardRun(
+            issue_key=issue_key,
+            title=title,
+            repo_root=repo_root,
+            repo_label=repo_label,
+            branch_name=branch_name,
+            effective_base=effective_base,
+            pr_base=effective_base,
+        )
+
+        # Approval-gate fast path: a stored ``code:pre-pr`` request decides
+        # this cycle without re-running Claude (pending -> wait, rejected ->
+        # fail, approved -> push + open the PR from the approved commit).
         if self._is_gate_configured("pre-pr") and not self.config.dry_run:
-            from sortafit.approval_store import read_decision
-            existing = read_decision(self.config.sorta_root, issue_key, "pre-pr")
-            if existing is not None and existing.status in ("pending", "rejected"):
-                gate = self._check_approval_gate(issue_key, "pre-pr")
-                if gate == "pending":
-                    log_info(
-                        f"{issue_key}: pre-pr approval still pending; "
-                        f"skipping Claude rerun this cycle."
-                    )
-                    return "skipped"
-                if gate == "rejected":
-                    log_info(
-                        f"{issue_key}: pre-pr approval rejected; "
-                        f"skipping Claude rerun."
-                    )
-                    return "failed"
-                # gate == "approved" — fall through and run the
-                # implementation as the operator has authorised the PR.
+            outcome = self._pre_pr_fast_path(run, full_comments)
+            if outcome is not None:
+                return outcome
 
         log_step(f"Implementing: {issue_key} -- {title}")
 
@@ -213,10 +300,8 @@ class CodeRunner(BaseRunner):
         # against the resolved repo so multi-repo cards refresh the
         # right remote before ``setup_worktree`` branches off.
         log_info(f"Fetching latest {self.config.git_base_branch}...")
-        fetch_result = subprocess.run(
-            ["git", "-C", self._repo_root, "fetch", "origin",
-             self.config.git_base_branch],
-            capture_output=True, text=True, encoding="utf-8",
+        fetch_result = _git(
+            ["-C", repo_root, "fetch", "origin", self.config.git_base_branch],
         )
         if fetch_result.returncode != 0:
             log_warn(
@@ -225,80 +310,91 @@ class CodeRunner(BaseRunner):
             )
             return "failed"
 
-        branch_slug = slugify(title)
         # Worktrees are created under the resolved target repo so Claude runs
-        # from the target, not sorta.fit. ``_repo_root`` is already per-card, so
-        # it uniquely scopes the path; the repo label stays in the branch name
-        # (multi-repo) so two repos never collide on a shared remote branch.
-        card_worktree_dir = str(Path(self._repo_root) / ".worktrees")
-        if self._repo_label:
-            branch_name = f"claude/{self._repo_label}/{issue_key}-{branch_slug}"
-        else:
-            branch_name = f"claude/{issue_key}-{branch_slug}"
-
-        # Setup worktree
+        # from the target, not sorta.fit.
+        card_worktree_dir = str(Path(repo_root) / ".worktrees")
         try:
             card_worktree = setup_worktree(
-                issue_key, branch_name, self._repo_root,
+                issue_key, branch_name, repo_root,
                 card_worktree_dir, self.config,
                 base_ref=base_ref,
             )
-        except SetupCommandError as exc:
-            # Dependency setup failed (SETUP_CMD or the default npm install).
-            # Fail loudly and deterministically instead of proceeding with an
-            # empty toolchain (which previously surfaced only as "No commits").
-            log_error(f"Dependency setup failed for {issue_key}: {exc}")
-            self._last_failure_category = "setup"
-            self._last_failure_detail = str(exc)
-            if self.config.dry_run:
-                self._dry_run_log(issue_key, "add_comment",
-                                  comment="dependency setup failed")
-            else:
-                self._fail_deterministic(
-                    issue_key,
-                    f"Sorta.Fit: dependency setup failed on "
-                    f"{self._timestamp()}.\n\n{exc}",
-                )
-            return "failed"
+        except WorktreeSetupError as exc:
+            # Setup failed with an actionable reason (dependency install,
+            # or origin/<branch> conflicting with the local branch). Post it
+            # and park the card: the same setup would fail every cycle.
+            return fail_worktree_setup(self, issue_key, exc)
         except Exception:
             card_worktree = None
 
         if not card_worktree:
             log_error(f"Worktree creation failed for {issue_key}")
+            self._last_failure_detail = "worktree creation failed"
             if self.config.dry_run:
                 self._dry_run_log(issue_key, "add_comment",
                                   comment="worktree creation failed")
+            elif last_bot_comment_matches(full_comments, WORKTREE_FAILED_PREFIX):
+                log_info(f"{issue_key}: worktree failure already reported; not re-posting.")
             else:
                 self.adapter.add_comment(
                     issue_key,
-                    f"Sorta.Fit: worktree creation failed on {self._timestamp()}.",
+                    f"{WORKTREE_FAILED_PREFIX} on {self._timestamp()}.",
                 )
-            log_event("card_processed", self.config, runner_name=self.name,
-                      card_key=issue_key, outcome="failed")
+            # The failed ``card_processed`` event is emitted by BaseRunner.
             return "failed"
 
-        # Detect smart retry: if the bounce runner left a category marker,
-        # use the per-category retry prompt instead of code.md.
+        try:
+            return self._implement(
+                run, card_worktree, description, prompt_comments, full_comments,
+            )
+        finally:
+            self._remove_worktree(card_worktree, repo_root)
+
+    def _implement(
+        self,
+        run: _CardRun,
+        worktree: str,
+        description: str,
+        prompt_comments: str,
+        full_comments: str,
+    ) -> str:
+        """Run Claude in ``worktree`` and ship the result. Worktree cleanup is
+        the caller's job (``finally``), so every exit path here — including
+        exceptions — leaves no worktree behind."""
+        issue_key = run.issue_key
+
+        # Snapshot the branch before Claude runs. Success requires Claude to
+        # add commits on top of this — commits from an earlier attempt (or the
+        # base merge setup_worktree just made) never count as new work.
+        pre_head = self._head_sha(worktree)
+        prior_commits = self._count_commits(worktree, f"origin/{run.effective_base}..HEAD")
+
+        # Rework context: only a bounce that has not been reworked yet counts,
+        # so a stale marker from an earlier round never steers a new attempt.
+        # Both come from the unfiltered thread — the prompt view strips them.
+        pending_bounce = pending_bounce_comment(full_comments)
+        review_feedback = latest_review_feedback(full_comments) if pending_bounce else ""
+
         retry_category = None
-        if self.config.smart_retry:
+        if self.config.smart_retry and pending_bounce:
             from sortafit.retry import extract_retry_category
-            retry_category = extract_retry_category(comments)
+            retry_category = extract_retry_category(pending_bounce)
 
         if retry_category is not None:
             log_info(f"Smart retry for {issue_key}: category={retry_category.value}")
-            review_feedback = self._extract_latest_review(comments)
             rc, implementation_result = self._render_and_run_claude_retry(
                 retry_category,
                 {
                     "CARD_KEY": issue_key,
-                    "CARD_TITLE": title,
+                    "CARD_TITLE": run.title,
                     "CARD_DESCRIPTION": description,
-                    "BRANCH_NAME": branch_name,
-                    "BASE_BRANCH": effective_base,
-                    "WORKTREE": card_worktree,
-                    "REVIEW_FEEDBACK": review_feedback,
+                    "CARD_COMMENTS": prompt_comments,
+                    "BRANCH_NAME": run.branch_name,
+                    "BASE_BRANCH": run.effective_base,
+                    "WORKTREE": worktree,
+                    "REVIEW_FEEDBACK": review_feedback or "(no review text was recorded)",
                 },
-                work_dir=card_worktree,
+                work_dir=worktree,
                 card_key=issue_key,
             )
             log_event("smart_retry", self.config,
@@ -306,18 +402,17 @@ class CodeRunner(BaseRunner):
                       card_key=issue_key,
                       category=retry_category.value)
         else:
-            # Run Claude in worktree (first attempt)
             rc, implementation_result = self._render_and_run_claude("code.md", {
                 "CARD_KEY": issue_key,
-                "CARD_TITLE": title,
+                "CARD_TITLE": run.title,
                 "CARD_DESCRIPTION": description,
-                "CARD_COMMENTS": comments,
-                "BRANCH_NAME": branch_name,
-                "BASE_BRANCH": effective_base,
-            }, work_dir=card_worktree, card_key=issue_key)
+                "CARD_COMMENTS": prompt_comments,
+                "REVIEW_FEEDBACK": review_feedback or NO_REVIEW_FEEDBACK,
+                "BRANCH_NAME": run.branch_name,
+                "BASE_BRANCH": run.effective_base,
+            }, work_dir=worktree, card_key=issue_key)
 
         if rc == 2:
-            self._remove_worktree(card_worktree)
             raise ClaudeRateLimited()
 
         if rc == CLAUDE_NONPROGRESS:
@@ -343,7 +438,6 @@ class CodeRunner(BaseRunner):
                                   comment="no progress (deterministic)")
             else:
                 self._fail_deterministic(issue_key, detail)
-            self._remove_worktree(card_worktree)
             return "failed"
 
         if rc != 0:
@@ -361,168 +455,353 @@ class CodeRunner(BaseRunner):
                     f"Sorta.Fit: implementation failed on {self._timestamp()}. "
                     f"Manual intervention needed.",
                 )
-            self._remove_worktree(card_worktree)
             return "failed"
 
-        # Check for commits
-        try:
-            result = subprocess.run(
-                ["git", "-C", self._repo_root, "log",
-                 f"origin/{effective_base}..{branch_name}", "--oneline"],
-                capture_output=True, text=True, encoding="utf-8",
-            )
-            commit_count = len([l for l in result.stdout.strip().splitlines() if l.strip()])
-        except Exception:
-            commit_count = 0
+        new_commits = self._count_new_commits(worktree, run, pre_head)
+        if new_commits == 0:
+            return self._fail_no_new_commits(run, prior_commits)
 
-        if commit_count == 0:
-            log_warn(f"No commits on branch for {issue_key}.")
-            if self.config.dry_run:
-                self._dry_run_log(issue_key, "add_comment",
-                                  comment="no commits produced")
-            else:
-                self.adapter.add_comment(
-                    issue_key,
-                    f"Sorta.Fit: no commits produced on {self._timestamp()}. Review needed.",
-                )
-            self._remove_worktree(card_worktree)
-            return "failed"
-
-        log_info(f"{commit_count} commit(s) on branch.")
+        log_info(f"{new_commits} new commit(s) on branch.")
 
         if self.config.dry_run:
-            log_info(f"[DRY-RUN] Would push branch {branch_name} to origin")
-            self._dry_run_log(issue_key, "push", branch=branch_name)
+            return self._dry_run_ship(run)
 
-            # Read-only check: see if a PR already exists from a previous
-            # non-dry-run cycle so the report can distinguish pr_create vs pr_update.
-            existing_pr = ""
-            try:
-                result = subprocess.run(
-                    [self._gh, "pr", "list", "--head", branch_name,
-                     "--state", "open", "--json", "url", "--jq", ".[0].url"],
-                    capture_output=True, text=True, encoding="utf-8", timeout=30,
-                    cwd=self._repo_root,
-                )
-                existing_pr = result.stdout.strip()
-                if existing_pr == "null":
-                    existing_pr = ""
-            except Exception:
-                pass
+        # Guardrails run before anything leaves the machine. Claude is told
+        # not to push; the runner pushes only after these checks pass.
+        base_ref = f"origin/{run.effective_base}"
+        if self._guardrails_block(issue_key, run.repo_root, base_ref, run.branch_name):
+            return "failed"
 
-            if existing_pr:
-                log_info(f"[DRY-RUN] Would update existing PR {existing_pr}")
-                self._dry_run_log(issue_key, "pr_update",
-                                  pr_url=existing_pr, branch=branch_name)
-            else:
-                log_info(f"[DRY-RUN] Would create PR for {issue_key}")
-                self._dry_run_log(issue_key, "pr_create",
-                                  branch=branch_name, base=pr_base)
-                try:
-                    from sortafit.notifications import notify
-                    notify(
-                        self.config, "pr_opened",
-                        card_key=issue_key, card_title=title,
-                        runner_name=self.name, pr_url=existing_pr,
-                    )
-                except Exception:
-                    pass
-        else:
-            # Check protected paths
-            if enforce_protected_paths(
-                self._repo_root, f"origin/{effective_base}", branch_name,
-                self.config, self.adapter, issue_key, self.name,
-            ):
-                self._remove_worktree(card_worktree)
-                return "failed"
-
-            # Check diff size limits
-            if enforce_diff_limits(
-                self._repo_root, f"origin/{effective_base}", branch_name,
-                self.config, self.adapter, issue_key, self.name,
-            ):
-                self._remove_worktree(card_worktree)
-                return "failed"
-
-            # Push branch to remote
-            push_result = subprocess.run(
-                ["git", "-C", card_worktree, "push", "-u", "origin", branch_name],
-                capture_output=True, text=True, encoding="utf-8",
+        gated = self._is_gate_configured("pre-pr")
+        if gated:
+            head_sha = self._head_sha(worktree)
+            gate = self._check_approval_gate(
+                issue_key, "pre-pr",
+                head_sha=head_sha,
+                context={
+                    "branch": run.branch_name,
+                    "summary": (implementation_result or "")[:_SUMMARY_MAX_CHARS],
+                },
             )
-            if push_result.returncode != 0:
-                log_error(f"Failed to push branch {branch_name} for {issue_key}")
-                self.adapter.add_comment(
-                    issue_key,
-                    f"Sorta.Fit: push failed on {self._timestamp()}. Branch: {branch_name}",
-                )
-                self._remove_worktree(card_worktree)
+            if gate == "pending":
+                # Nothing is pushed until the approver signs off; the approved
+                # commit stays on the local branch for the fast path.
+                return "skipped"
+            if gate == "rejected":
                 return "failed"
 
-            # Prepare PR body
-            pr_body = (
-                f"## {issue_key}: {title}\n\n"
-                f"### Implementation Notes\n"
-                f"{implementation_result}\n\n"
-                f"### Test Plan\n"
-                f"- [ ] All tests pass\n"
-                f"- [ ] Build succeeds\n"
-                f"- [ ] Acceptance criteria met\n"
-                f"- [ ] Manual QA\n\n"
-                f"---\n"
-                f"Automated by Sorta.Fit"
+        push_result = _git(["-C", worktree, "push", "-u", "origin", run.branch_name])
+        if push_result.returncode != 0:
+            log_error(f"Failed to push branch {run.branch_name} for {issue_key}")
+            self._last_failure_detail = f"push of {run.branch_name} failed"
+            self.adapter.add_comment(
+                issue_key,
+                f"Sorta.Fit: push failed on {self._timestamp()}. Branch: {run.branch_name}",
             )
+            return "failed"
 
-            # Approval gate (human-in-the-loop checkpoint). When configured
-            # for ``code:pre-pr`` we pause here — the worktree is removed
-            # and the card returns "skipped" so the next polling cycle
-            # picks it back up once an approval (or rejection) lands.
-            if self._is_gate_configured("pre-pr"):
-                gate = self._check_approval_gate(issue_key, "pre-pr")
-                if gate == "pending":
-                    self._remove_worktree(card_worktree)
-                    return "skipped"
-                if gate == "rejected":
-                    self._remove_worktree(card_worktree)
-                    return "failed"
+        pr_url = self._open_or_update_pr(run, implementation_result)
+        if not pr_url:
+            self._last_failure_detail = "branch pushed but no PR could be opened"
+            return "failed"
 
-            pr_body_file = Path(tempfile.mktemp(suffix=".pr-body.md"))
-            try:
-                pr_body_file.write_text(pr_body, encoding="utf-8")
-
-                # Check for existing open PR on this branch
-                pr_url = self._handle_pr(issue_key, title, branch_name, pr_body_file, pr_base=pr_base)
-            finally:
-                pr_body_file.unlink(missing_ok=True)
+        if gated:
+            self._clear_approval(issue_key, "pre-pr")
 
         # After push/PR, check if the PR has merge conflicts and resolve them
-        if not self.config.dry_run:
-            self._resolve_if_conflicting(
-                issue_key, branch_name, effective_base, card_worktree,
-            )
+        self._resolve_if_conflicting(
+            issue_key, run.branch_name, run.effective_base, worktree,
+            repo_root=run.repo_root,
+        )
 
         self._transition(issue_key, "implemented")
-        self._remove_worktree(card_worktree)
         return "success"
 
-    def _extract_latest_review(self, comments: str) -> str:
-        """Pull the most recent PR review section out of the card comments.
+    # ------------------------------------------------------------------
+    # Commit accounting
+    # ------------------------------------------------------------------
 
-        The bounce comment includes a ``Review feedback:`` block — we want
-        that block so the retry prompt has the actual reviewer findings to
-        respond to. Falls back to the last bounce message when no review
-        block is present.
-        """
-        if not comments:
+    def _head_sha(self, cwd: str, ref: str = "HEAD") -> str:
+        try:
+            result = _git(["-C", cwd, "rev-parse", "--verify", "--quiet", ref])
+        except Exception:
             return ""
-        marker = "Review feedback:"
-        idx = comments.rfind(marker)
-        if idx == -1:
-            # No explicit review block — return the last bounce message
-            bounce_idx = comments.rfind("Bounced by Sorta.Fit")
-            if bounce_idx == -1:
-                return comments[-4000:]  # last 4k chars as fallback
-            return comments[bounce_idx:bounce_idx + 4000]
-        return comments[idx:idx + 4000]
+        if getattr(result, "returncode", 1) != 0:
+            return ""
+        return _stdout(result)
+
+    def _count_commits(self, cwd: str, rev_range: str) -> int:
+        try:
+            result = _git(["-C", cwd, "rev-list", "--count", rev_range])
+            return int(_stdout(result)) if result.returncode == 0 else 0
+        except Exception:
+            return 0
+
+    def _count_new_commits(self, worktree: str, run: _CardRun, pre_head: str) -> int:
+        """Commits Claude added in this run (``pre_head..HEAD``).
+
+        Falls back to ``origin/<base>..<branch>`` only when the pre-run HEAD
+        could not be read.
+        """
+        if pre_head:
+            cmd = ["-C", worktree, "log", f"{pre_head}..HEAD", "--oneline"]
+        else:
+            cmd = ["-C", run.repo_root, "log",
+                   f"origin/{run.effective_base}..{run.branch_name}", "--oneline"]
+        try:
+            result = _git(cmd)
+            return len([line for line in _stdout(result).splitlines() if line.strip()])
+        except Exception:
+            return 0
+
+    def _fail_no_new_commits(self, run: _CardRun, prior_commits: int) -> str:
+        issue_key = run.issue_key
+        self._last_failure_detail = "Claude produced no new commits"
+        if prior_commits > 0:
+            # Rework that changed nothing: re-running the same prompt every
+            # cycle would only burn tokens, so park the card for a human.
+            log_warn(f"Rework for {issue_key} produced no new commits.")
+            self._last_failure_category = "no_new_commits"
+            message = (
+                f"Sorta.Fit: rework produced no new commits on "
+                f"{self._timestamp()} — the branch {run.branch_name} is "
+                f"unchanged, so nothing was pushed. Review the feedback and "
+                f"reply with a `---` note to retry."
+            )
+            if self.config.dry_run:
+                self._dry_run_log(issue_key, "add_comment",
+                                  comment="rework produced no new commits")
+            else:
+                self._fail_deterministic(issue_key, message)
+            return "failed"
+
+        log_warn(f"No commits on branch for {issue_key}.")
+        if self.config.dry_run:
+            self._dry_run_log(issue_key, "add_comment",
+                              comment="no commits produced")
+        else:
+            self.adapter.add_comment(
+                issue_key,
+                f"Sorta.Fit: no commits produced on {self._timestamp()}. Review needed.",
+            )
+        return "failed"
+
+    # ------------------------------------------------------------------
+    # Guardrails
+    # ------------------------------------------------------------------
+
+    def _guardrails_block(
+        self, issue_key: str, repo_root: str, base_ref: str, branch: str,
+    ) -> bool:
+        """Protected-path and diff-size checks. A violation is deterministic —
+        rerunning Claude produces the same diff — so the card is parked with
+        the block marker until a human replies."""
+        collector = CommentCollector(self.adapter)
+        blocked = enforce_protected_paths(
+            repo_root, base_ref, branch, self.config, collector, issue_key, self.name,
+        ) or enforce_diff_limits(
+            repo_root, base_ref, branch, self.config, collector, issue_key, self.name,
+        )
+        if not blocked:
+            return False
+        message = "\n\n".join(collector.comments) or (
+            f"Sorta.Fit: pre-push checks failed for {branch} on {self._timestamp()}."
+        )
+        self._last_failure_category = "guardrail"
+        self._last_failure_detail = message
+        self._fail_deterministic(
+            issue_key,
+            f"{message}\n\nNothing was pushed. Fix the branch (or adjust "
+            f"GIT_PROTECTED_PATHS / MAX_DIFF_FILES / MAX_DIFF_LINES) and reply "
+            f"with a `---` note to retry.",
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # Dry run
+    # ------------------------------------------------------------------
+
+    def _dry_run_ship(self, run: _CardRun) -> str:
+        issue_key = run.issue_key
+        log_info(f"[DRY-RUN] Would push branch {run.branch_name} to origin")
+        self._dry_run_log(issue_key, "push", branch=run.branch_name)
+
+        # Read-only check: see if a PR already exists from a previous
+        # non-dry-run cycle so the report can distinguish pr_create vs pr_update.
+        existing_pr = self._find_open_pr(run.branch_name, run.repo_root)
+        if existing_pr:
+            log_info(f"[DRY-RUN] Would update existing PR {existing_pr}")
+            self._dry_run_log(issue_key, "pr_update",
+                              pr_url=existing_pr, branch=run.branch_name)
+        else:
+            log_info(f"[DRY-RUN] Would create PR for {issue_key}")
+            self._dry_run_log(issue_key, "pr_create",
+                              branch=run.branch_name, base=run.pr_base)
+            try:
+                from sortafit.notifications import notify
+                notify(
+                    self.config, "pr_opened",
+                    card_key=issue_key, card_title=run.title,
+                    runner_name=self.name, pr_url="",
+                )
+            except Exception:
+                pass
+        self._transition(issue_key, "implemented")
+        return "success"
+
+    # ------------------------------------------------------------------
+    # Approval gate (code:pre-pr)
+    # ------------------------------------------------------------------
+
+    def _check_approval_gate(
+        self,
+        issue_key: str,
+        checkpoint: str,
+        context_url: str = "",
+        head_sha: str = "",
+        context: dict | None = None,
+    ) -> str:
+        """Like ``BaseRunner._check_approval_gate`` but pins the request to a
+        commit (``head_sha``) and stores ``context`` for the approved path.
+        Fails closed (``"pending"``) on unexpected errors."""
+        try:
+            from sortafit.approval_gate import check_gate
+            return check_gate(
+                self.config, self.adapter,
+                runner_name=self.name,
+                card_key=issue_key,
+                checkpoint=checkpoint,
+                context_url=context_url,
+                head_sha=head_sha,
+                context=context,
+            )
+        except Exception as exc:  # noqa: BLE001 — failure-tolerant boundary
+            log_warn(f"Approval gate check failed for {issue_key}/{checkpoint}: {exc}")
+            return "pending"
+
+    def _clear_approval(self, issue_key: str, checkpoint: str) -> None:
+        """Approvals are single-use: drop the record once the action is done."""
+        try:
+            from sortafit.approval_store import clear
+            clear(self.config.sorta_root, issue_key, checkpoint)
+        except Exception as exc:  # noqa: BLE001
+            log_warn(f"Could not clear approval record for {issue_key}/{checkpoint}: {exc}")
+
+    def _pre_pr_fast_path(self, run: _CardRun, full_comments: str) -> str | None:
+        """Decide a card that already has a ``code:pre-pr`` record.
+
+        Returns the card outcome, or ``None`` to run the full implementation
+        (no record, or a rejection a human has since replied to).
+        """
+        from sortafit.approval_gate import human_replied_after_rejection
+        from sortafit.approval_store import read_decision
+
+        issue_key = run.issue_key
+        record = read_decision(self.config.sorta_root, issue_key, "pre-pr")
+        if record is None:
+            return None
+
+        if record.status == "rejected":
+            if human_replied_after_rejection(full_comments, "pre-pr"):
+                log_info(
+                    f"{issue_key}: pre-pr rejection answered by a human; "
+                    f"re-implementing and requesting a fresh approval."
+                )
+                self._clear_approval(issue_key, "pre-pr")
+                return None
+            gate = self._check_approval_gate(issue_key, "pre-pr")
+            log_info(
+                f"{issue_key}: pre-pr approval rejected; reply on the card to "
+                f"retry or run `sortafit approve {issue_key} pre-pr`."
+            )
+            return "failed" if gate == "rejected" else "skipped"
+
+        if record.status == "pending":
+            gate = self._check_approval_gate(issue_key, "pre-pr")
+            if gate == "rejected":
+                return "failed"
+            if gate != "approved":
+                log_info(
+                    f"{issue_key}: pre-pr approval still pending; "
+                    f"skipping Claude rerun this cycle."
+                )
+                return "skipped"
+            record = read_decision(self.config.sorta_root, issue_key, "pre-pr")
+            if record is None:
+                return None
+
+        return self._ship_approved_commit(run, record)
+
+    def _ship_approved_commit(self, run: _CardRun, record) -> str | None:
+        """Push the approved commit and open/update the PR — no Claude rerun."""
+        issue_key = run.issue_key
+        context = record.context if isinstance(record.context, dict) else {}
+        branch = context.get("branch") or run.branch_name
+        local_sha = self._head_sha(run.repo_root, f"refs/heads/{branch}")
+
+        if not local_sha:
+            log_warn(
+                f"{issue_key}: approved branch {branch} no longer exists locally; "
+                f"re-implementing and requesting a fresh approval."
+            )
+            self._clear_approval(issue_key, "pre-pr")
+            return None
+
+        if not record.head_sha or local_sha != record.head_sha:
+            # The branch moved since the request (or the record predates
+            # commit pinning): the approval does not cover this code.
+            log_warn(
+                f"{issue_key}: approval covered "
+                f"{record.head_sha[:12] or 'an unrecorded commit'} but {branch} is "
+                f"now at {local_sha[:12]}; requesting a fresh approval."
+            )
+            self._clear_approval(issue_key, "pre-pr")
+            if self._guardrails_block(
+                issue_key, run.repo_root, f"origin/{run.effective_base}", branch,
+            ):
+                return "failed"
+            gate = self._check_approval_gate(
+                issue_key, "pre-pr", head_sha=local_sha, context=context,
+            )
+            if gate == "rejected":
+                return "failed"
+            return "skipped"
+
+        log_step(f"Shipping approved commit {local_sha[:12]} for {issue_key}")
+        push_result = _git([
+            "-C", run.repo_root, "push", "-u", "origin",
+            f"{local_sha}:refs/heads/{branch}",
+        ])
+        if push_result.returncode != 0:
+            log_error(f"Failed to push approved commit for {issue_key}")
+            self._last_failure_detail = f"push of approved commit to {branch} failed"
+            self.adapter.add_comment(
+                issue_key,
+                f"Sorta.Fit: push failed on {self._timestamp()}. Branch: {branch}",
+            )
+            return "failed"
+
+        approved_run = _CardRun(
+            issue_key=issue_key, title=run.title, repo_root=run.repo_root,
+            repo_label=run.repo_label, branch_name=branch,
+            effective_base=run.effective_base, pr_base=run.pr_base,
+        )
+        pr_url = self._open_or_update_pr(approved_run, context.get("summary", ""))
+        if not pr_url:
+            self._last_failure_detail = "approved commit pushed but no PR could be opened"
+            return "failed"
+
+        self._clear_approval(issue_key, "pre-pr")
+        self._transition(issue_key, "implemented")
+        return "success"
+
+    # ------------------------------------------------------------------
+    # Prompts
+    # ------------------------------------------------------------------
+
+    def _extract_latest_review(self, comments: str) -> str:
+        """Most recent review feedback in the (unfiltered) comment thread."""
+        return latest_review_feedback(comments)
 
     def _render_and_run_claude_retry(
         self,
@@ -536,16 +815,30 @@ class CodeRunner(BaseRunner):
         from sortafit.runner_lib import emit_claude_usage
         prompt = render_retry_prompt(self.config.sorta_root, category, **extra_vars)
 
-        prompt_file = Path(tempfile.mktemp(suffix=".prompt.md"))
-        result_file = Path(tempfile.mktemp(suffix=".result.md"))
+        prompt_file = _temp_path(".prompt.md")
+        result_file = _temp_path(".result.md")
+        # run_claude writes the result only on success; never read a stale
+        # empty file as a result.
+        result_file.unlink(missing_ok=True)
         try:
             prompt_file.write_text(prompt, encoding="utf-8")
+            # Same contract as BaseRunner._render_and_run_claude: starting
+            # Claude is when the card counts as picked up, and the run gets
+            # the CLAUDE_TIMEOUT_MINUTES limit.
+            self._mark_card_started(card_key or None)
             log_event("claude_started", self.config, runner_name=self.name)
             from sortafit.claude import run_claude
-            rc = run_claude(prompt_file, result_file, work_dir, self.agent,
-                            api_key=self.config.anthropic_api_key)
+            start = time.monotonic()
+            rc = run_claude(
+                prompt_file, result_file, work_dir, self.agent,
+                api_key=self.config.anthropic_api_key,
+                timeout_seconds=claude_timeout_seconds(self.config),
+                disallowed_tools=self._claude_disallowed_tools(),
+            )
             log_event("claude_completed", self.config,
-                      runner_name=self.name, exit_code=str(rc))
+                      runner_name=self.name,
+                      duration_s=str(int(time.monotonic() - start)),
+                      exit_code=str(rc))
             if rc == 0:
                 emit_claude_usage(self.config, self.name, card_key=card_key)
             if rc == 2:
@@ -561,17 +854,24 @@ class CodeRunner(BaseRunner):
             prompt_file.unlink(missing_ok=True)
             result_file.unlink(missing_ok=True)
 
+    # ------------------------------------------------------------------
+    # Conflict resolution
+    # ------------------------------------------------------------------
+
     def _resolve_if_conflicting(
         self, issue_key: str, branch_name: str, base_branch: str, worktree: str,
+        repo_root: str = "",
     ) -> None:
         """Check if the PR has merge conflicts. If so, merge the base branch
-        locally, run Claude to resolve conflicts, and push the resolution as
-        a separate commit. This keeps implementation and conflict resolution
-        in distinct commits for human review.
+        locally, run Claude to resolve conflicts, verify the result, commit,
+        and push the resolution as a separate commit. This keeps
+        implementation and conflict resolution in distinct commits for human
+        review.
 
         Best-effort — failures here are logged but don't fail the card since
         the implementation PR is already up.
         """
+        cwd = repo_root or self.config.target_repo
         # Give GitHub a moment to compute mergeable state after push
         time.sleep(2)
 
@@ -581,7 +881,7 @@ class CodeRunner(BaseRunner):
                 [self._gh, "pr", "list", "--head", branch_name,
                  "--state", "open", "--json", "mergeable", "--jq", ".[0].mergeable"],
                 capture_output=True, text=True, encoding="utf-8", timeout=30,
-                cwd=self._repo_root,
+                cwd=cwd,
             )
             mergeable = result.stdout.strip()
         except Exception:
@@ -594,41 +894,34 @@ class CodeRunner(BaseRunner):
         log_warn(f"PR has merge conflicts with {base_branch}. Attempting resolution...")
 
         # Fetch latest base
-        subprocess.run(
-            ["git", "-C", worktree, "fetch", "origin", base_branch],
-            capture_output=True, text=True, encoding="utf-8",
-        )
+        _git(["-C", worktree, "fetch", "origin", base_branch])
+
+        pre_merge_head = self._head_sha(worktree)
 
         # Start the merge — this will leave conflict markers in the worktree
-        merge_result = subprocess.run(
-            ["git", "-C", worktree, "merge", f"origin/{base_branch}", "--no-edit"],
-            capture_output=True, text=True, encoding="utf-8",
-        )
+        merge_result = _git(["-C", worktree, "merge", f"origin/{base_branch}", "--no-edit"])
 
         if merge_result.returncode == 0:
             # Merged cleanly locally (GitHub state may have been stale) — push the merge commit
-            subprocess.run(
-                ["git", "-C", worktree, "push", "origin", branch_name],
-                capture_output=True, text=True, encoding="utf-8",
-            )
-            log_info(f"Merge commit pushed for {issue_key}.")
+            push = _git(["-C", worktree, "push", "origin", branch_name])
+            if push.returncode == 0:
+                log_info(f"Merge commit pushed for {issue_key}.")
+            else:
+                log_error(f"Failed to push merge commit for {issue_key}.")
             return
 
         # Verify we actually have conflicts (not some other merge failure)
-        status_result = subprocess.run(
-            ["git", "-C", worktree, "diff", "--name-only", "--diff-filter=U"],
-            capture_output=True, text=True, encoding="utf-8",
-        )
-        conflicted_files = status_result.stdout.strip()
-        if not conflicted_files:
+        conflicted = [
+            line.strip()
+            for line in _stdout(_git(["-C", worktree, "diff", "--name-only", "--diff-filter=U"])).splitlines()
+            if line.strip()
+        ]
+        if not conflicted:
             log_error(f"Merge with {base_branch} failed (not a conflict): {merge_result.stderr[:200]}")
-            subprocess.run(
-                ["git", "-C", worktree, "merge", "--abort"],
-                capture_output=True, text=True, encoding="utf-8",
-            )
+            _git(["-C", worktree, "merge", "--abort"])
             return
 
-        log_info(f"Conflicts in: {conflicted_files}")
+        log_info(f"Conflicts in: {', '.join(conflicted)}")
         log_info(f"Running Claude to resolve conflicts for {issue_key}...")
 
         rc, _ = self._render_and_run_claude("resolve_conflicts.md", {
@@ -638,83 +931,136 @@ class CodeRunner(BaseRunner):
         }, work_dir=worktree, card_key=issue_key)
 
         if rc == 2:
-            subprocess.run(
-                ["git", "-C", worktree, "merge", "--abort"],
-                capture_output=True, text=True, encoding="utf-8",
-            )
+            _git(["-C", worktree, "merge", "--abort"])
             # Don't raise — the implementation PR is already up, just log it
             log_warn(f"Rate limited during conflict resolution for {issue_key}. PR remains conflicting.")
             return
 
         if rc != 0:
             log_error(f"Claude failed to resolve conflicts for {issue_key}. PR remains conflicting.")
-            subprocess.run(
-                ["git", "-C", worktree, "merge", "--abort"],
-                capture_output=True, text=True, encoding="utf-8",
-            )
+            _git(["-C", worktree, "merge", "--abort"])
             return
 
-        # Verify no unmerged files remain
-        check = subprocess.run(
-            ["git", "-C", worktree, "diff", "--name-only", "--diff-filter=U"],
-            capture_output=True, text=True, encoding="utf-8",
-        )
-        if check.stdout.strip():
-            log_error(f"Unresolved conflicts remain after Claude for {issue_key}. PR remains conflicting.")
-            subprocess.run(
-                ["git", "-C", worktree, "merge", "--abort"],
-                capture_output=True, text=True, encoding="utf-8",
+        merge_in_progress = bool(self._head_sha(worktree, "MERGE_HEAD"))
+
+        # 1. No unmerged index entries may remain.
+        unmerged = _stdout(_git(["-C", worktree, "diff", "--name-only", "--diff-filter=U"]))
+        # 2. No conflict markers may remain in the files that conflicted.
+        with_markers = self._files_with_conflict_markers(worktree, conflicted)
+        if unmerged or with_markers:
+            detail = unmerged.replace("\n", ", ") or ", ".join(with_markers)
+            log_error(
+                f"Unresolved conflicts remain after Claude for {issue_key} "
+                f"({detail}). PR remains conflicting; nothing pushed."
             )
+            if merge_in_progress:
+                _git(["-C", worktree, "merge", "--abort"])
             return
 
-        # Push the conflict resolution commit
-        push_result = subprocess.run(
-            ["git", "-C", worktree, "push", "origin", branch_name],
-            capture_output=True, text=True, encoding="utf-8",
-        )
+        # 3. Conclude the merge (the prompt asks Claude to stage, not commit)
+        #    and require a new commit before claiming success.
+        if merge_in_progress:
+            commit = _git(["-C", worktree, "commit", "--no-edit"])
+            if commit.returncode != 0:
+                log_error(f"Could not commit conflict resolution for {issue_key}.")
+                _git(["-C", worktree, "merge", "--abort"])
+                return
+        post_head = self._head_sha(worktree)
+        if not post_head or post_head == pre_merge_head:
+            log_error(f"No conflict-resolution commit was created for {issue_key}. PR remains conflicting.")
+            return
+
+        push_result = _git(["-C", worktree, "push", "origin", branch_name])
         if push_result.returncode == 0:
             log_info(f"Conflict resolution pushed for {issue_key}.")
         else:
             log_error(f"Failed to push conflict resolution for {issue_key}.")
 
-    def _handle_pr(
-        self, issue_key: str, title: str, branch_name: str, pr_body_file: Path,
-        pr_base: str = "",
-    ) -> str:
-        """Create or update a PR. Returns the PR URL."""
-        if not pr_base:
-            pr_base = self.config.git_base_branch
+    @staticmethod
+    def _files_with_conflict_markers(worktree: str, files: list[str]) -> list[str]:
+        found: list[str] = []
+        for rel in files:
+            path = Path(worktree) / rel
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _CONFLICT_MARKER_RE.search(text):
+                found.append(rel)
+        return found
 
-        # Check for existing open PR on this branch
-        existing_pr_url = ""
+    # ------------------------------------------------------------------
+    # Pull requests
+    # ------------------------------------------------------------------
+
+    def _pr_body(self, issue_key: str, title: str, implementation_result: str) -> str:
+        return (
+            f"## {issue_key}: {title}\n\n"
+            f"### Implementation Notes\n"
+            f"{implementation_result}\n\n"
+            f"### Test Plan\n"
+            f"- [ ] All tests pass\n"
+            f"- [ ] Build succeeds\n"
+            f"- [ ] Acceptance criteria met\n"
+            f"- [ ] Manual QA\n\n"
+            f"---\n"
+            f"Automated by Sorta.Fit"
+        )
+
+    def _open_or_update_pr(self, run: _CardRun, implementation_result: str) -> str:
+        pr_body_file = _temp_path(".pr-body.md")
+        try:
+            pr_body_file.write_text(
+                self._pr_body(run.issue_key, run.title, implementation_result),
+                encoding="utf-8",
+            )
+            return self._handle_pr(
+                run.issue_key, run.title, run.branch_name, pr_body_file,
+                pr_base=run.pr_base, repo_root=run.repo_root,
+            )
+        finally:
+            pr_body_file.unlink(missing_ok=True)
+
+    def _find_open_pr(self, branch_name: str, repo_root: str) -> str:
         try:
             result = subprocess.run(
                 [self._gh, "pr", "list", "--head", branch_name,
                  "--state", "open", "--json", "url", "--jq", ".[0].url"],
                 capture_output=True, text=True, encoding="utf-8", timeout=30,
-                cwd=self._repo_root,
+                cwd=repo_root,
             )
-            existing_pr_url = result.stdout.strip()
-            if existing_pr_url == "null":
-                existing_pr_url = ""
+            url = result.stdout.strip()
         except Exception:
-            pass
+            return ""
+        return "" if url == "null" else url
 
+    def _handle_pr(
+        self, issue_key: str, title: str, branch_name: str, pr_body_file: Path,
+        pr_base: str = "", repo_root: str = "",
+    ) -> str:
+        """Create or update a PR. Returns the PR URL ("" on failure)."""
+        if not pr_base:
+            pr_base = self.config.git_base_branch
+        cwd = repo_root or self.config.target_repo
+
+        existing_pr_url = self._find_open_pr(branch_name, cwd)
         if existing_pr_url:
-            return self._update_existing_pr(issue_key, existing_pr_url, pr_body_file)
-        else:
-            return self._create_new_pr(issue_key, title, branch_name, pr_body_file, pr_base=pr_base)
+            return self._update_existing_pr(issue_key, existing_pr_url, pr_body_file, cwd)
+        return self._create_new_pr(
+            issue_key, title, branch_name, pr_body_file, pr_base=pr_base, repo_root=cwd,
+        )
 
     def _update_existing_pr(
-        self, issue_key: str, pr_url: str, pr_body_file: Path,
+        self, issue_key: str, pr_url: str, pr_body_file: Path, repo_root: str = "",
     ) -> str:
         """Rework case -- update existing PR."""
+        cwd = repo_root or self.config.target_repo
         pr_edit_ok = False
         try:
             result = subprocess.run(
                 [self._gh, "pr", "edit", pr_url, "--body-file", str(pr_body_file)],
                 capture_output=True, text=True, encoding="utf-8", timeout=30,
-                cwd=self._repo_root,
+                cwd=cwd,
             )
             pr_edit_ok = result.returncode == 0
         except Exception:
@@ -724,44 +1070,42 @@ class CodeRunner(BaseRunner):
         try:
             subprocess.run(
                 [self._gh, "pr", "comment", pr_url,
-                 "--body", "Rework pushed by Sorta.Fit \u2014 ready for re-review"],
+                 "--body", f"{REWORK_PUSHED} — ready for re-review"],
                 capture_output=True, text=True, encoding="utf-8", timeout=30,
-                cwd=self._repo_root,
+                cwd=cwd,
             )
         except Exception:
             log_warn(f"Failed to post rework comment on {pr_url}")
 
+        # Both variants carry REWORK_PUSHED so the review and bounce runners
+        # recognise the rework, and start with ``PR updated:`` so the PR URL
+        # is found by ``extract_pr_url``.
         if pr_edit_ok:
             log_info(f"PR updated: {pr_url}")
             self.adapter.add_comment(
                 issue_key,
-                f"PR updated: {pr_url} \u2014 Rework pushed by Sorta.Fit {self._timestamp()}",
-            )
-            log_event(
-                "pr_updated", self.config,
-                runner_name=self.name,
-                card_key=issue_key, pr_url=pr_url,
+                f"PR updated: {pr_url} — {REWORK_PUSHED} {self._timestamp()}",
             )
         else:
             log_warn("PR body update failed, but rework commits pushed to branch")
             self.adapter.add_comment(
                 issue_key,
-                f"Rework pushed to branch (PR body update failed): {pr_url} "
-                f"\u2014 Sorta.Fit {self._timestamp()}",
+                f"PR updated: {pr_url} — {REWORK_PUSHED} {self._timestamp()} "
+                f"(PR description could not be updated)",
             )
-            log_event(
-                "pr_updated", self.config,
-                runner_name=self.name,
-                card_key=issue_key, pr_url=pr_url,
-            )
-
+        log_event(
+            "pr_updated", self.config,
+            runner_name=self.name,
+            card_key=issue_key, pr_url=pr_url,
+        )
         return pr_url
 
     def _create_new_pr(
         self, issue_key: str, title: str, branch_name: str, pr_body_file: Path,
-        pr_base: str,
+        pr_base: str, repo_root: str = "",
     ) -> str:
         """Create a new PR with retry (GitHub may not have indexed the pushed ref yet)."""
+        cwd = repo_root or self.config.target_repo
         pr_url = ""
         pr_created = False
 
@@ -774,12 +1118,14 @@ class CodeRunner(BaseRunner):
                      "--base", pr_base,
                      "--head", branch_name],
                     capture_output=True, text=True, encoding="utf-8", timeout=60,
-                    cwd=self._repo_root,
+                    cwd=cwd,
                 )
                 if result.returncode == 0:
-                    pr_url = result.stdout.strip()
-                    pr_created = True
-                    break
+                    lines = [l.strip() for l in result.stdout.splitlines() if l.strip()]
+                    pr_url = lines[-1] if lines else ""
+                    pr_created = bool(pr_url)
+                    if pr_created:
+                        break
                 else:
                     pr_url = result.stdout + result.stderr
             except Exception as exc:
@@ -801,7 +1147,7 @@ class CodeRunner(BaseRunner):
         log_info(f"PR created: {pr_url}")
         self.adapter.add_comment(
             issue_key,
-            f"PR opened: {pr_url} \u2014 Sorta.Fit {self._timestamp()}",
+            f"PR opened: {pr_url} — Sorta.Fit {self._timestamp()}",
         )
         log_event(
             "pr_opened", self.config,
@@ -819,12 +1165,13 @@ class CodeRunner(BaseRunner):
             pass
         return pr_url
 
-    def _remove_worktree(self, worktree_path: str) -> None:
+    def _remove_worktree(self, worktree_path: str, repo_root: str = "") -> None:
         """Force-remove a git worktree."""
+        cwd = repo_root or self.config.target_repo
         try:
-            subprocess.run(
-                ["git", "-C", self._repo_root, "worktree", "remove", worktree_path, "--force"],
-                capture_output=True, text=True, encoding="utf-8",
-            )
+            _git(["-C", cwd, "worktree", "remove", worktree_path, "--force"])
         except Exception:
             pass
+
+
+__all__ = ["CodeRunner", "NO_REVIEW_FEEDBACK"]

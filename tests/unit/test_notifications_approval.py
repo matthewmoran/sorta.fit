@@ -175,3 +175,64 @@ class TestPostApprovalRequestBoth:
             correlation_id="abc",
         )
         assert notified == ["teams"]
+
+
+class TestApprovalCodeInPayloads:
+    def test_slack_reply_lines_quote_the_approval_code(self):
+        payload = format_slack_payload(
+            card_key="TEST-1", card_title="t",
+            runner_name="code", checkpoint="pre-pr",
+            correlation_id="TEST-1-pre-pr-abc", approval_code="f00dfeed12345678",
+        )
+        text = payload["text"]
+        assert "Sorta.Fit-Approve: f00dfeed12345678" in text
+        assert "Sorta.Fit-Reject: f00dfeed12345678" in text
+        # The public correlation id is shown, but never as an approval line.
+        assert "Sorta.Fit-Approve: TEST-1-pre-pr-abc" not in text
+
+    def test_teams_reply_lines_quote_the_approval_code(self):
+        payload = format_teams_payload(
+            config=_config(),
+            card_key="TEST-1", card_title="t",
+            runner_name="code", checkpoint="pre-pr",
+            correlation_id="TEST-1-pre-pr-abc", approval_code="f00dfeed12345678",
+        )
+        blocks = payload["attachments"][0]["content"]["body"]
+        text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "TextBlock")
+        assert "Sorta.Fit-Approve: f00dfeed12345678" in text
+
+    @responses.activate
+    def test_post_passes_code_through(self):
+        responses.add(responses.POST, SLACK_URL, status=200)
+        cfg = _config(slack_webhook_url=SLACK_URL)
+        post_approval_request(
+            cfg, runner_name="code", card_key="TEST-1", card_title="t",
+            checkpoint="pre-pr", correlation_id="corr",
+            approval_code="f00dfeed12345678",
+        )
+        import json
+        body = json.loads(responses.calls[0].request.body)
+        assert "f00dfeed12345678" in body["text"]
+
+
+class TestSlackEscaping:
+    def test_card_title_is_escaped(self):
+        payload = format_slack_payload(
+            card_key="TEST-1",
+            card_title="Ping <!channel> & see <https://evil.example|docs>",
+            runner_name="code", checkpoint="pre-pr",
+            correlation_id="corr", approval_code="code",
+        )
+        text = payload["text"]
+        assert "<!channel>" not in text
+        assert "<https://evil.example|docs>" not in text
+        assert "&lt;!channel&gt;" in text
+        assert "&amp;" in text
+
+    def test_card_key_is_escaped(self):
+        payload = format_slack_payload(
+            card_key="<!here>", card_title="t",
+            runner_name="code", checkpoint="pre-pr",
+            correlation_id="corr", approval_code="code",
+        )
+        assert "<!here>" not in payload["text"]

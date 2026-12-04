@@ -409,7 +409,8 @@ class TestDocumenterRunnerMultiRepoRouting:
 
         assert result == "success"
         backend_path = str(tmp_path / "backend")
-        assert runner._repo_root == backend_path
+        # No per-card routing state is left on the shared runner instance.
+        assert not hasattr(runner, "_repo_root")
         fetch_calls = [c for c in captured["calls"] if "fetch" in c]
         assert any(backend_path in c for c in fetch_calls)
         wt_call = mock_wt.call_args
@@ -438,12 +439,12 @@ class TestDocumenterRunnerMultiRepoRouting:
             mock_wt.return_value = str(tmp_path / "worktree")
             runner.process_card("TEST-1")
 
-        assert runner._repo_root == str(tmp_path / "frontend")
+        assert mock_wt.call_args[0][2] == str(tmp_path / "frontend")
 
     @patch("sortafit.runners.documenter.find_gh", return_value="gh")
     def test_gh_pr_create_uses_resolved_repo_cwd(self, mock_find_gh, tmp_path):
         """``gh pr create`` resolves the target repo from cwd. The
-        documenter must pass ``cwd=self._repo_root`` so the docs PR is
+        documenter must pass the per-card repo as ``cwd`` so the docs PR is
         opened against the per-card resolved repo, not whichever repo
         the polling loop is sitting in."""
         config = self._multi_repo_config(tmp_path)
@@ -565,3 +566,277 @@ class TestDocumenterRunnerRepoSegmentedBranchAndWorktree:
         assert "frontend" not in branch_name
         # Single-repo: worktree relocated under the target repo.
         assert worktree_dir == str(Path(config.target_repo) / ".worktrees")
+
+
+# ---------------------------------------------------------------------------
+# Behavioural fixes (bugs 2, 7, 9, 15, 16, 21)
+# ---------------------------------------------------------------------------
+
+import threading  # noqa: E402
+
+from sortafit.comment_thread import format_thread  # noqa: E402
+from sortafit.runner_lib import DETERMINISTIC_BLOCK_MARKER  # noqa: E402
+
+
+def _doc_patches(runner, tmp_path, subprocess_fake, real_guardrails=False):
+    from contextlib import ExitStack
+    stack = ExitStack()
+    stack.enter_context(patch("sortafit.runners.documenter.setup_worktree",
+                              return_value=str(tmp_path / "worktree")))
+    stack.enter_context(patch("sortafit.runners.documenter.resolve_chain_base", return_value=None))
+    stack.enter_context(patch.object(runner, "_check_dependencies", return_value=False))
+    stack.enter_context(patch("sortafit.runners.documenter.subprocess.run", side_effect=subprocess_fake))
+    if not real_guardrails:
+        stack.enter_context(patch("sortafit.runners.documenter.enforce_protected_paths", return_value=False))
+        stack.enter_context(patch("sortafit.runners.documenter.enforce_diff_limits", return_value=False))
+    return stack
+
+
+def _adapter(comments=""):
+    adapter = MagicMock()
+    adapter.get_card_title.return_value = "Feature Title"
+    adapter.get_card_description.return_value = "Description"
+    adapter.get_card_comments.return_value = comments
+    return adapter
+
+
+class TestDocumenterFailurePaths:
+    @pytest.mark.parametrize("which", ["enforce_protected_paths", "enforce_diff_limits"])
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_guardrail_violation_is_deterministic(self, _gh, which, tmp_path):
+        """Bug 7: a guardrail violation parks the card with the block marker."""
+        config = _make_config(tmp_path)
+        adapter = _adapter()
+        runner = DocumenterRunner(config, adapter)
+        calls = []
+
+        def _fake(cmd, **kwargs):
+            calls.append(cmd)
+            return _subprocess_side_effect()(cmd, **kwargs)
+
+        def _violate(repo_root, base_ref, branch, cfg, adapter_arg, key, runner_name):
+            adapter_arg.add_comment(key, "Sorta.Fit: PR too large \u2014 900 files changed")
+            return True
+
+        other = ({"enforce_protected_paths", "enforce_diff_limits"} - {which}).pop()
+        with _doc_patches(runner, tmp_path, _fake, real_guardrails=True), \
+             patch(f"sortafit.runners.documenter.{which}", side_effect=_violate), \
+             patch(f"sortafit.runners.documenter.{other}", return_value=False), \
+             patch.object(runner, "_render_and_run_claude", return_value=(0, "docs")), \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        assert result == "failed"
+        assert not [c for c in calls if "push" in c]
+        mock_transition.assert_not_called()
+        assert adapter.add_comment.call_count == 1
+        posted = adapter.add_comment.call_args[0][1]
+        assert "900 files changed" in posted
+        assert DETERMINISTIC_BLOCK_MARKER in posted
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_pr_creation_failure_does_not_transition(self, _gh, tmp_path):
+        """Bug 9: a failed ``gh pr create`` returns failed and leaves the card."""
+        config = _make_config(tmp_path)
+        adapter = _adapter()
+        runner = DocumenterRunner(config, adapter)
+
+        def _fake(cmd, **kwargs):
+            if "pr" in cmd and "create" in cmd:
+                return MagicMock(returncode=1, stdout="", stderr="GraphQL error")
+            return _subprocess_side_effect()(cmd, **kwargs)
+
+        with _doc_patches(runner, tmp_path, _fake), \
+             patch.object(runner, "_render_and_run_claude", return_value=(0, "docs")), \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        assert result == "failed"
+        mock_transition.assert_not_called()
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_exception_still_removes_worktree(self, _gh, tmp_path):
+        """Bug 15."""
+        config = _make_config(tmp_path)
+        runner = DocumenterRunner(config, _adapter())
+
+        with _doc_patches(runner, tmp_path, _subprocess_side_effect()), \
+             patch.object(runner, "_render_and_run_claude", side_effect=RuntimeError("boom")), \
+             patch.object(runner, "_remove_worktree") as mock_rm:
+            with pytest.raises(RuntimeError):
+                runner.process_card("TEST-1")
+
+        mock_rm.assert_called_once_with(str(tmp_path / "worktree"), str(tmp_path))
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_worktree_failure_logs_no_duplicate_event(self, _gh, tmp_path):
+        """Bug 16: BaseRunner owns the failed card_processed event."""
+        import json as _json
+        config = _make_config(tmp_path)
+        runner = DocumenterRunner(config, _adapter())
+
+        with patch("sortafit.runners.documenter.setup_worktree", return_value=None), \
+             patch("sortafit.runners.documenter.resolve_chain_base", return_value=None), \
+             patch.object(runner, "_check_dependencies", return_value=False), \
+             patch("sortafit.runners.documenter.subprocess.run",
+                   return_value=MagicMock(returncode=0, stdout="", stderr="")):
+            assert runner.process_card("TEST-1") == "failed"
+
+        events_file = tmp_path / ".sorta" / "events.jsonl"
+        events = [
+            _json.loads(line)["event"]
+            for line in (events_file.read_text().splitlines() if events_file.exists() else [])
+        ]
+        assert "card_processed" not in events
+
+
+class TestDocumenterParallelRepoIsolation:
+    """Bug 2: two cards for two repos in flight at once keep their own repo."""
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_two_cards_two_repos_concurrently(self, _gh, tmp_path):
+        frontend = str(tmp_path / "frontend")
+        backend = str(tmp_path / "backend")
+        config = _make_config(tmp_path)
+        config.target_repos = {"frontend": frontend, "backend": backend}
+        config.default_repo = "frontend"
+        config.max_concurrent_cards = 2
+        config.max_cards_documenter = 5
+        config.max_skip_retries = 1
+
+        cards = {
+            "FE-1": ("repo:frontend", "## Relevant Files\n- web/app.ts -- ui\n"),
+            "BE-1": ("repo:backend", "## Relevant Files\n- api/server.py -- api\n"),
+        }
+        lane = list(cards)
+        adapter = MagicMock()
+        adapter.get_cards_in_status.side_effect = (
+            lambda status, max_count=10, start_at=0: lane[start_at:start_at + max_count]
+        )
+        adapter.get_card_key.side_effect = lambda i: i
+        adapter.get_card_title.side_effect = lambda k: f"Title {k}"
+        adapter.get_card_description.side_effect = lambda k: cards[k][1]
+        adapter.get_card_comments.side_effect = lambda k, for_prompt=False: "No comments"
+        adapter.get_card_labels.side_effect = lambda k: [cards[k][0]]
+        runner = DocumenterRunner(config, adapter)
+
+        calls = []
+        lock = threading.Lock()
+
+        def _fake(cmd, **kwargs):
+            with lock:
+                calls.append((list(cmd), kwargs))
+            if "log" in cmd:
+                return MagicMock(returncode=0, stdout="c0ffee docs\n", stderr="")
+            if "pr" in cmd and "create" in cmd:
+                return MagicMock(returncode=0, stdout="https://github.com/o/r/pull/9\n", stderr="")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        barrier = threading.Barrier(2, timeout=10)
+
+        def _claude(template, extra_vars, work_dir="", card_key=""):
+            barrier.wait()
+            return (0, f"docs {card_key}")
+
+        def _worktree(issue_key, branch, repo_root, worktree_dir, cfg, base_ref=None):
+            return str(Path(worktree_dir) / issue_key)
+
+        with patch("sortafit.runners.documenter.setup_worktree", side_effect=_worktree), \
+             patch("sortafit.runners.documenter.resolve_chain_base", return_value=None), \
+             patch.object(runner, "_check_dependencies", return_value=False), \
+             patch("sortafit.runners.documenter.subprocess.run", side_effect=_fake), \
+             patch("sortafit.runners.documenter.enforce_protected_paths", return_value=False), \
+             patch("sortafit.runners.documenter.enforce_diff_limits", return_value=False), \
+             patch.object(runner, "_render_and_run_claude", side_effect=_claude), \
+             patch.object(runner, "_transition"), \
+             patch.object(runner, "_snapshot_prompts"):
+            processed = runner.run()
+
+        assert processed == 2
+        for key, repo in {"FE-1": frontend, "BE-1": backend}.items():
+            worktree = str(Path(repo) / ".worktrees" / key)
+            pushes = [c for c, _ in calls if "push" in c and worktree in c]
+            assert len(pushes) == 1, key
+            creates = [kw for c, kw in calls if "create" in c and any(key in p for p in c)]
+            assert creates and all(kw.get("cwd") == repo for kw in creates)
+            logs = [c for c, _ in calls if "log" in c and any(key in p for p in c)]
+            assert logs and all(c[2] == repo for c in logs)
+
+
+class TestDocumenterLaneStarvation:
+    """Bug 21: with FROM == TO, documented cards stay in the lane forever;
+    they must not use up the batch/skip-retry budget and starve new cards."""
+
+    def _runner(self, tmp_path, lane, documented):
+        config = _make_config(tmp_path)
+        config.max_cards_documenter = 5
+        config.max_skip_retries = 3
+        adapter = MagicMock()
+        adapter.get_cards_in_status.side_effect = (
+            lambda status, max_count=10, start_at=0: lane[start_at:start_at + max_count]
+        )
+        adapter.get_card_key.side_effect = lambda i: f"K-{i}"
+        adapter.get_card_comments.side_effect = lambda key, for_prompt=False: (
+            "Docs PR opened: https://github.com/o/r/pull/1 -- Sorta.Fit 2026"
+            if key in documented else "No comments"
+        )
+        with patch("sortafit.runners.documenter.find_gh", return_value="gh"):
+            runner = DocumenterRunner(config, adapter)
+        return runner, adapter
+
+    def test_new_card_behind_many_documented_cards_is_processed(self, tmp_path):
+        lane = list(range(1, 32))  # 30 documented cards, then a new one
+        documented = {f"K-{i}" for i in range(1, 31)}
+        runner, adapter = self._runner(tmp_path, lane, documented)
+        seen = []
+
+        def _process(self_, issue_key):
+            seen.append(issue_key)
+            return "success"
+
+        with patch.object(DocumenterRunner, "process_card", _process), \
+             patch.object(runner, "_snapshot_prompts"):
+            processed = runner.run()
+
+        assert processed == 1
+        assert seen == ["K-31"]
+
+    def test_documented_cards_are_remembered_across_cycles(self, tmp_path):
+        lane = list(range(1, 12))
+        documented = {f"K-{i}" for i in range(1, 11)}
+        runner, adapter = self._runner(tmp_path, lane, documented)
+
+        with patch.object(DocumenterRunner, "process_card", lambda s, k: "success"), \
+             patch.object(runner, "_snapshot_prompts"):
+            runner.run()
+
+        adapter.get_card_comments.reset_mock()
+        runner2, _ = self._runner(tmp_path, lane, documented)
+        runner2.adapter = adapter
+        with patch.object(DocumenterRunner, "process_card", lambda s, k: "success"), \
+             patch.object(runner2, "_snapshot_prompts"):
+            runner2.run()
+
+        checked = {c[0][0] for c in adapter.get_card_comments.call_args_list}
+        assert not (checked & documented)
+
+
+class TestDocumenterWorktreeSetupErrors:
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_branch_sync_error_is_posted_and_deterministic(self, _gh, tmp_path):
+        from sortafit.runner_lib import BranchSyncError
+        config = _make_config(tmp_path)
+        adapter = _adapter()
+        runner = DocumenterRunner(config, adapter)
+
+        with patch("sortafit.runners.documenter.setup_worktree",
+                   side_effect=BranchSyncError("docs branch diverged; merge origin first")), \
+             patch("sortafit.runners.documenter.resolve_chain_base", return_value=None), \
+             patch.object(runner, "_check_dependencies", return_value=False), \
+             patch("sortafit.runners.documenter.subprocess.run",
+                   return_value=MagicMock(returncode=0, stdout="", stderr="")):
+            assert runner.process_card("TEST-1") == "failed"
+
+        posted = adapter.add_comment.call_args[0][1]
+        assert "docs branch diverged" in posted
+        assert DETERMINISTIC_BLOCK_MARKER in posted

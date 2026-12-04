@@ -1,12 +1,21 @@
 """Sorta.Fit triage runner -- analyzes bug reports and appends root-cause analysis.
 
-Port of runners/triage.sh. Like refine but uses triage_filter_type and appends
-"## Triage Analysis (Sorta)" to the existing description.
+Port of runners/triage.sh. Like refine but uses triage_filter_type and adds a
+"## Triage Analysis (Sorta)" section to the existing description. The card's
+comments (including human ``---`` answers) are part of the prompt.
+
+A card that already carries this runner's analysis (and the matching
+"Bug triaged by Sorta.Fit" comment) is skipped unless a human commented after
+that; a re-triage replaces the previous Sorta section instead of stacking.
 """
 from __future__ import annotations
 
+from sortafit.comment_thread import TRIAGED_MARKER, already_done
+from sortafit.runners.architect import fresh_description, with_sorta_section
 from sortafit.runners.base import BaseRunner, ClaudeRateLimited
 from sortafit.utils import log_error, log_info, log_step, log_warn, matches_type_filter
+
+TRIAGE_HEADING = "## Triage Analysis (Sorta)"
 
 
 class TriageRunner(BaseRunner):
@@ -37,12 +46,27 @@ class TriageRunner(BaseRunner):
             log_warn(f"Failed to fetch description for {issue_key}. Skipping.")
             return "skipped"
 
+        try:
+            full_comments = self.adapter.get_card_comments(issue_key)
+            comments = self.adapter.get_card_comments(issue_key, for_prompt=True)
+        except Exception:
+            log_warn(f"Failed to fetch comments for {issue_key}. Skipping.")
+            return "skipped"
+
+        if TRIAGE_HEADING in (description or "") and already_done(full_comments, TRIAGED_MARKER):
+            log_info(
+                f"Skipping {issue_key}: already triaged and nothing new since "
+                f"(add a comment, e.g. a `---` note, to re-triage)."
+            )
+            return "skipped"
+
         log_step(f"Triaging: {issue_key} -- {title}")
 
         rc, triage = self._render_and_run_claude("triage.md", {
             "CARD_KEY": issue_key,
             "CARD_TITLE": title,
             "CARD_DESCRIPTION": description,
+            "CARD_COMMENTS": comments if isinstance(comments, str) else "",
         }, work_dir=self._resolve_work_dir(issue_key), card_key=issue_key)
 
         if rc == 2:
@@ -54,12 +78,11 @@ class TriageRunner(BaseRunner):
             log_warn(f"Empty triage for {issue_key}. Skipping.")
             return "failed"
 
-        # Append triage analysis to existing description
-        updated_desc = (
-            f"{description}\n\n---\n"
-            f"## Triage Analysis (Sorta)\n"
-            f"{triage}"
-        )
+        # Add (or replace) the triage section on the current description.
+        current = description
+        if not self.config.dry_run:
+            current = fresh_description(self.adapter, issue_key, description)
+        updated_desc = with_sorta_section(current, TRIAGE_HEADING, triage)
 
         if self.config.dry_run:
             log_info(f"[DRY-RUN] Would update description for {issue_key}")
@@ -72,7 +95,7 @@ class TriageRunner(BaseRunner):
             self.adapter.update_description(issue_key, updated_desc)
             self.adapter.add_comment(
                 issue_key,
-                f"Bug triaged by Sorta.Fit on {self._timestamp()}.",
+                f"{TRIAGED_MARKER} on {self._timestamp()}.",
             )
 
         self._transition(issue_key, "triaged")

@@ -214,7 +214,7 @@ class TestMergeRunnerMultiRepoRouting:
         config = self._multi_repo_config(tmp_path)
         adapter = MagicMock()
         adapter.get_card_title.return_value = "Title"
-        adapter.get_card_comments.return_value = "PR: https://github.com/o/r/pull/1"
+        adapter.get_card_comments.return_value = "PR opened: https://github.com/o/r/pull/1 — Sorta.Fit 2026-01-01 10:00"
         adapter.get_card_labels.return_value = ["repo:backend"]
         runner = MergeRunner(config, adapter)
 
@@ -236,7 +236,7 @@ class TestMergeRunnerApprovalGate:
         config.approval_gates = {"merge": ["pre-merge"]}
         adapter = MagicMock()
         adapter.get_card_title.return_value = "Title"
-        adapter.get_card_comments.return_value = "PR: https://github.com/o/r/pull/1"
+        adapter.get_card_comments.return_value = "PR opened: https://github.com/o/r/pull/1 — Sorta.Fit 2026-01-01 10:00"
         runner = MergeRunner(config, adapter)
 
         with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
@@ -259,7 +259,7 @@ class TestMergeRunnerApprovalGate:
         config.approval_gates = {"merge": ["pre-merge"]}
         adapter = MagicMock()
         adapter.get_card_title.return_value = "Title"
-        adapter.get_card_comments.return_value = "PR: https://github.com/o/r/pull/1"
+        adapter.get_card_comments.return_value = "PR opened: https://github.com/o/r/pull/1 — Sorta.Fit 2026-01-01 10:00"
         runner = MergeRunner(config, adapter)
 
         with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
@@ -277,7 +277,7 @@ class TestMergeRunnerApprovalGate:
         config.dry_run = True  # avoid subprocess gh pr merge
         adapter = MagicMock()
         adapter.get_card_title.return_value = "Title"
-        adapter.get_card_comments.return_value = "PR: https://github.com/o/r/pull/1"
+        adapter.get_card_comments.return_value = "PR opened: https://github.com/o/r/pull/1 — Sorta.Fit 2026-01-01 10:00"
         runner = MergeRunner(config, adapter)
 
         with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
@@ -293,7 +293,7 @@ class TestMergeRunnerApprovalGate:
         config.dry_run = True
         adapter = MagicMock()
         adapter.get_card_title.return_value = "Title"
-        adapter.get_card_comments.return_value = "PR: https://github.com/o/r/pull/1"
+        adapter.get_card_comments.return_value = "PR opened: https://github.com/o/r/pull/1 — Sorta.Fit 2026-01-01 10:00"
         runner = MergeRunner(config, adapter)
 
         with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
@@ -324,3 +324,141 @@ class TestExtractCardKey:
 
     def test_non_claude_branch(self):
         assert MergeRunner._extract_card_key("feature/something") == ""
+
+
+# ---------------------------------------------------------------------------
+# Bugs 3b/3c (approval lifecycle) and 12 (merge-failure comment spam)
+# ---------------------------------------------------------------------------
+
+from sortafit.comment_thread import format_thread  # noqa: E402
+
+PR = "https://github.com/o/r/pull/1"
+PR_OPENED = f"PR opened: {PR} — Sorta.Fit 2026-01-01 10:00"
+
+
+def _gated_runner(tmp_path, bodies, dry_run=False):
+    config = _make_config(tmp_path)
+    config.approval_gates = {"merge": ["pre-merge"]}
+    config.dry_run = dry_run
+    adapter = MagicMock()
+    adapter.get_card_title.return_value = "Title"
+    adapter.get_card_comments.return_value = format_thread(bodies)
+    with patch("sortafit.runners.merge.find_gh", return_value="gh"):
+        runner = MergeRunner(config, adapter)
+    return runner, adapter
+
+
+class TestMergeApprovalLifecycle:
+    def test_successful_merge_clears_the_approval(self, tmp_path):
+        from sortafit.approval_store import read_decision, record_decision
+        record_decision(tmp_path, "TEST-1", "pre-merge", status="approved",
+                        decided_by="cli", runner_name="merge", correlation_id="c")
+        runner, _ = _gated_runner(tmp_path, [PR_OPENED])
+
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
+             patch("sortafit.runners.merge.subprocess.run",
+                   return_value=MagicMock(returncode=0, stdout="", stderr="")), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        assert read_decision(tmp_path, "TEST-1", "pre-merge") is None
+
+    def test_failed_merge_keeps_the_approval(self, tmp_path):
+        from sortafit.approval_store import read_decision, record_decision
+        record_decision(tmp_path, "TEST-1", "pre-merge", status="approved",
+                        decided_by="cli", runner_name="merge", correlation_id="c")
+        runner, _ = _gated_runner(tmp_path, [PR_OPENED])
+
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
+             patch("sortafit.runners.merge.subprocess.run",
+                   return_value=MagicMock(returncode=1, stdout="", stderr="not mergeable")):
+            assert runner.process_card("TEST-1") == "failed"
+
+        assert read_decision(tmp_path, "TEST-1", "pre-merge").status == "approved"
+
+    def test_human_reply_after_rejection_requests_again(self, tmp_path):
+        """Bug 3c: a rejection is not permanent -- replying on the card after
+        the rejection notice starts a fresh request."""
+        from sortafit.approval_store import read_decision, record_decision
+        record_decision(tmp_path, "TEST-1", "pre-merge", status="rejected",
+                        reason="wait for launch", runner_name="merge",
+                        correlation_id="c")
+        from sortafit.approval_store import mark_notified
+        mark_notified(tmp_path, "TEST-1", "pre-merge")
+        runner, adapter = _gated_runner(tmp_path, [
+            PR_OPENED,
+            "Sorta.Fit: pre-merge approval rejected — wait for launch",
+            "--- launch is done, please merge now",
+        ])
+
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
+             patch("sortafit.runners.merge.subprocess.run") as mock_sub:
+            assert runner.process_card("TEST-1") == "skipped"
+
+        assert not [c for c in mock_sub.call_args_list if "merge" in c.args[0]]
+        record = read_decision(tmp_path, "TEST-1", "pre-merge")
+        assert record.status == "pending"
+        assert record.approval_code
+
+    def test_rejection_without_reply_stays_rejected(self, tmp_path):
+        from sortafit.approval_store import mark_notified, record_decision
+        record_decision(tmp_path, "TEST-1", "pre-merge", status="rejected",
+                        reason="no", runner_name="merge", correlation_id="c")
+        mark_notified(tmp_path, "TEST-1", "pre-merge")
+        runner, _ = _gated_runner(tmp_path, [
+            PR_OPENED, "Sorta.Fit: pre-merge approval rejected — no",
+        ])
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True):
+            assert runner.process_card("TEST-1") == "failed"
+
+
+class TestMergeFailureCommentDedupe:
+    def _run(self, tmp_path, bodies):
+        config = _make_config(tmp_path)
+        adapter = MagicMock()
+        adapter.get_card_title.return_value = "Title"
+        adapter.get_card_comments.return_value = format_thread(bodies)
+        with patch("sortafit.runners.merge.find_gh", return_value="gh"):
+            runner = MergeRunner(config, adapter)
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
+             patch("sortafit.runners.merge.subprocess.run",
+                   return_value=MagicMock(returncode=1, stdout="", stderr="blocked")):
+            assert runner.process_card("TEST-1") == "failed"
+        return adapter
+
+    def test_first_failure_is_reported(self, tmp_path):
+        adapter = self._run(tmp_path, [PR_OPENED])
+        adapter.add_comment.assert_called_once()
+        assert "merge failed" in adapter.add_comment.call_args[0][1]
+
+    def test_repeated_failure_is_not_reposted(self, tmp_path):
+        adapter = self._run(tmp_path, [
+            PR_OPENED,
+            f"Sorta.Fit merge failed on 2026-01-01 10:00. PR: {PR}. Error: blocked",
+        ])
+        adapter.add_comment.assert_not_called()
+
+
+class TestMergeMarksCardStarted:
+    def test_pickup_notice_precedes_completion_notice(self, tmp_path):
+        """The one-per-card 'picked up' notice must go out before the
+        'card completed' notice the merge sends."""
+        config = _make_config(tmp_path)
+        adapter = MagicMock()
+        adapter.get_card_title.return_value = "Title"
+        adapter.get_card_comments.return_value = format_thread([PR_OPENED])
+        with patch("sortafit.runners.merge.find_gh", return_value="gh"):
+            runner = MergeRunner(config, adapter)
+        order = []
+
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
+             patch("sortafit.runners.merge.subprocess.run",
+                   return_value=MagicMock(returncode=0, stdout="", stderr="")), \
+             patch.object(runner, "_mark_card_started",
+                          side_effect=lambda key=None: order.append("started")), \
+             patch("sortafit.notifications.notify",
+                   side_effect=lambda cfg, event, **kw: order.append(event)), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        assert order.index("started") < order.index("card_completed")

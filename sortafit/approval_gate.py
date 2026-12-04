@@ -2,13 +2,21 @@
 
 The gate sits between configurable runner checkpoints (currently
 ``code:pre-pr`` and ``merge:pre-merge``) and the action they protect.
-On first encounter it generates a correlation id, posts an approval
-request to whichever chat backends are configured, persists a
-``pending`` record under ``.sorta/approvals/``, and returns
-``"pending"`` so the runner skips the card. On subsequent cycles it
-reads any approve/reject signal recorded by the operator (via the
-``sortafit approve|reject`` CLI or by replying on the card with the
-documented convention) and returns ``"approved"`` / ``"rejected"``.
+On first encounter it generates a public correlation id plus a secret
+approval code, posts the request (with the code) to whichever chat
+backends are configured, prints the code to the runner log, persists a
+``pending`` record under ``.sorta/approvals/``, posts a notice *without
+the code* on the card, and returns ``"pending"`` so the runner skips the
+card. On subsequent cycles it reads any approve/reject signal recorded
+by the operator (via the ``sortafit approve|reject`` CLI or by replying
+on the card with a line that quotes the secret code) and returns
+``"approved"`` / ``"rejected"``.
+
+Because the code never appears on the card, being able to comment on the
+card is not enough to approve -- the approver must have seen the chat
+message or the runner log. A request can be pinned to a commit
+(``head_sha``): a decision recorded for one commit never applies to
+another; a different commit starts a fresh request.
 
 Dry-run is special-cased: nothing is posted or persisted, the
 suppressed approval request is recorded via ``dry_run_log``, and the
@@ -17,17 +25,21 @@ the rest of the runner.
 """
 from __future__ import annotations
 
+import hmac
 import re
+import secrets
 import uuid
 from dataclasses import dataclass
 from typing import Optional
 
 from sortafit.approval_store import (
+    clear,
     mark_notified,
     read_decision,
     record_decision,
     write_request,
 )
+from sortafit.comment_thread import human_comment_after, split_comments
 from sortafit.config import Config
 from sortafit.events import log_event
 from sortafit.notifications.approval import post_approval_request
@@ -43,6 +55,7 @@ DISABLED = "disabled"
 
 # Match the documented reply convention. Anchored to a line so a card
 # description that quotes the line in prose doesn't accidentally trigger.
+# The token after the colon must be the request's secret approval code.
 _APPROVE_RE = re.compile(
     r"(?im)^\s*Sorta\.Fit-Approve:\s*(?P<corr>[A-Za-z0-9_\-]+)\s*$"
 )
@@ -66,29 +79,44 @@ def _gate_active(config: Config, runner_name: str, checkpoint: str) -> bool:
 
 
 def _generate_correlation_id(card_key: str, checkpoint: str) -> str:
-    """Generate a short unique id for a fresh approval request."""
+    """Generate a short public id for a fresh approval request.
+
+    The correlation id is *not* a secret: it appears on the card, in
+    events, and in logs so a request can be traced end to end.
+    """
     short = uuid.uuid4().hex[:8]
     return f"{card_key}-{checkpoint}-{short}"
 
 
+def _generate_approval_code() -> str:
+    """Generate the secret a card-comment approval must quote (64 bits)."""
+    return secrets.token_hex(8)
+
+
+def _codes_match(candidate: str, approval_code: str) -> bool:
+    return bool(approval_code) and hmac.compare_digest(
+        candidate.encode("utf-8"), approval_code.encode("utf-8"),
+    )
+
+
 def _scan_comments_for_decision(
-    comments: str, correlation_id: str,
+    comments: str, approval_code: str,
 ) -> Optional[tuple[str, str]]:
-    """Scan card comments for a matching approve/reject reply.
+    """Scan card comments for an approve/reject reply quoting the secret code.
 
     Returns ``(status, reason)`` for the textually-last match found in
-    document order, so a later approve overrides an earlier reject from
-    the same correlation id (and vice versa). Returns ``None`` when no
-    matching line is present.
+    document order, so a later approve overrides an earlier reject (and
+    vice versa). Returns ``None`` when no matching line is present or the
+    record has no approval code (legacy records are CLI-only).
     """
-    if not comments or not correlation_id:
+    if not comments or not approval_code:
         return None
     hits: list[tuple[int, str, str]] = []
     for match in _APPROVE_RE.finditer(comments):
-        if match.group("corr") == correlation_id:
+        if _codes_match(match.group("corr"), approval_code):
             hits.append((match.start(), APPROVED, ""))
     for match in _REJECT_RE.finditer(comments):
-        if match.group("corr") == correlation_id:
+        if _codes_match(match.group("corr"), approval_code):
             reason = (match.group("reason") or "").strip()
             hits.append((match.start(), REJECTED, reason))
     if not hits:
@@ -128,6 +156,31 @@ def _safe_add_comment(adapter, card_key: str, body: str) -> None:
         log_warn(f"approval_gate: failed to comment on {card_key}: {exc}")
 
 
+def rejection_notice(checkpoint: str, reason: str) -> str:
+    """The one-time card comment posted when a request is rejected."""
+    return (
+        f"Sorta.Fit: {checkpoint} approval rejected — "
+        f"{reason or '(no reason supplied)'}"
+    )
+
+
+def human_replied_after_rejection(comments: str, checkpoint: str) -> bool:
+    """True when a human commented after the latest rejection notice.
+
+    The runners use this as the "try again" signal for a rejected gate: a
+    human reply (for example a ``---`` note explaining what to change)
+    posted after ``Sorta.Fit: <checkpoint> approval rejected`` clears the
+    rejection so the next cycle can produce a fresh request.
+    """
+    bodies = split_comments(comments)
+    prefix = f"Sorta.Fit: {checkpoint} approval rejected"
+    idx = -1
+    for i, body in enumerate(bodies):
+        if body.lstrip().startswith(prefix):
+            idx = i
+    return idx != -1 and human_comment_after(bodies, idx)
+
+
 def check_gate(
     config: Config,
     adapter,
@@ -136,6 +189,8 @@ def check_gate(
     card_key: str,
     checkpoint: str,
     context_url: str = "",
+    head_sha: str = "",
+    context: Optional[dict] = None,
 ) -> str:
     """Evaluate the approval gate for one ``(runner, card, checkpoint)``.
 
@@ -143,6 +198,11 @@ def check_gate(
     ``"disabled"``. ``"disabled"`` means the operator has not configured
     a gate for this checkpoint (callers should treat it the same as
     ``"approved"``).
+
+    ``head_sha`` pins the request to a commit. When a stored record was
+    made for a different commit, its decision does not apply: the record
+    is replaced by a fresh request for ``head_sha``. ``context`` is stored
+    with a new request for the runner to use once it is approved.
     """
     if not _gate_active(config, runner_name, checkpoint):
         return DISABLED
@@ -170,11 +230,21 @@ def check_gate(
     sorta_root = config.sorta_root
     record = read_decision(sorta_root, card_key, checkpoint)
 
+    if record is not None and head_sha and record.head_sha != head_sha:
+        log_info(
+            f"{card_key}/{checkpoint}: the stored request covers commit "
+            f"{record.head_sha[:12] or '(none)'} but the branch is now at "
+            f"{head_sha[:12]}; requesting a fresh approval."
+        )
+        clear(sorta_root, card_key, checkpoint)
+        record = None
+
     if record is None:
         return _request_new_gate(
             config, adapter,
             runner_name=runner_name, card_key=card_key,
             checkpoint=checkpoint, context_url=context_url,
+            head_sha=head_sha, context=context,
         )
 
     if record.status == APPROVED:
@@ -202,17 +272,19 @@ def check_gate(
                 correlation_id=record.correlation_id,
                 reason=record.reason or "",
             )
-            reason_text = record.reason or "(no reason supplied)"
             _safe_add_comment(
-                adapter, card_key,
-                f"Sorta.Fit: {checkpoint} approval rejected — {reason_text}",
+                adapter, card_key, rejection_notice(checkpoint, record.reason),
             )
             mark_notified(sorta_root, card_key, checkpoint)
         return REJECTED
 
-    # status == PENDING — re-scan comments for a new decision.
-    comments = _safe_get_comments(adapter, card_key)
-    decision = _scan_comments_for_decision(comments, record.correlation_id)
+    # status == PENDING — re-scan comments for a reply quoting the secret
+    # approval code. Records without a code (written before codes existed)
+    # can only be decided from the CLI.
+    decision = None
+    if record.approval_code:
+        comments = _safe_get_comments(adapter, card_key)
+        decision = _scan_comments_for_decision(comments, record.approval_code)
     if decision is None:
         log_event(
             "approval_pending", config,
@@ -248,11 +320,7 @@ def check_gate(
         correlation_id=record.correlation_id,
         reason=reason,
     )
-    reason_text = reason or "(no reason supplied)"
-    _safe_add_comment(
-        adapter, card_key,
-        f"Sorta.Fit: {checkpoint} approval rejected — {reason_text}",
-    )
+    _safe_add_comment(adapter, card_key, rejection_notice(checkpoint, reason))
     # Persist the notified flag so the next cycle's read of the same
     # rejected record skips the comment + event emission.
     mark_notified(sorta_root, card_key, checkpoint)
@@ -267,6 +335,8 @@ def _request_new_gate(
     card_key: str,
     checkpoint: str,
     context_url: str = "",
+    head_sha: str = "",
+    context: Optional[dict] = None,
 ) -> str:
     """First-encounter handling: persist pending, then post the request.
 
@@ -274,13 +344,19 @@ def _request_new_gate(
     write failure prevents the notification from being sent (recoverable
     on the next cycle), and a post failure still leaves a record so we
     don't generate a fresh correlation id and re-notify.
+
+    The secret approval code goes to the chat backends and the runner log
+    only. The card gets a notice without it, so commenting on the card is
+    not enough to approve.
     """
     correlation_id = _generate_correlation_id(card_key, checkpoint)
+    approval_code = _generate_approval_code()
     title = _safe_get_title(adapter, card_key)
 
     write_request(
         config.sorta_root, card_key, checkpoint,
         runner_name=runner_name, correlation_id=correlation_id,
+        approval_code=approval_code, head_sha=head_sha, context=context,
     )
 
     notified = post_approval_request(
@@ -290,19 +366,41 @@ def _request_new_gate(
         card_title=title,
         checkpoint=checkpoint,
         correlation_id=correlation_id,
+        approval_code=approval_code,
         context_url=context_url,
     )
 
-    # Surface a board comment so a human can act even if Slack/Teams
-    # is misconfigured. The CLI fallback works regardless.
-    instructions = (
-        f"Sorta.Fit: approval required for `{checkpoint}` (corr: "
-        f"`{correlation_id}`). Reply with "
-        f"`Sorta.Fit-Approve: {correlation_id}` or "
-        f"`Sorta.Fit-Reject: {correlation_id} <reason>`, or run "
+    cli_hint = (
         f"`sortafit approve {card_key} {checkpoint}` / "
-        f"`sortafit reject {card_key} {checkpoint} --reason <why>`."
+        f"`sortafit reject {card_key} {checkpoint} --reason <why>`"
     )
+    log_info(
+        f"Approval required for {card_key}/{checkpoint} (request "
+        f"{correlation_id}). Approval code: {approval_code} -- reply on the "
+        f"card with `Sorta.Fit-Approve: {approval_code}` or run "
+        f"sortafit approve {card_key} {checkpoint}."
+    )
+
+    # Surface a board notice so watchers know the card is waiting. It never
+    # contains the approval code.
+    if notified:
+        instructions = (
+            f"Sorta.Fit: approval required for `{checkpoint}` (request "
+            f"`{correlation_id}`). The approval code was sent to "
+            f"{', '.join(notified)} and printed in the Sorta.Fit runner log. "
+            f"Approve or reject by replying on this card with "
+            f"`Sorta.Fit-Approve: <approval code>` or "
+            f"`Sorta.Fit-Reject: <approval code> <reason>`, or run "
+            f"{cli_hint} on the machine running Sorta.Fit."
+        )
+    else:
+        instructions = (
+            f"Sorta.Fit: approval required for `{checkpoint}` (request "
+            f"`{correlation_id}`). No chat channel received the request, so "
+            f"decide from the CLI on the machine running Sorta.Fit: "
+            f"{cli_hint}. (The approval code for a "
+            f"`Sorta.Fit-Approve: <approval code>` reply is in the runner log.)"
+        )
     _safe_add_comment(adapter, card_key, instructions)
 
     log_event(
@@ -324,4 +422,6 @@ def _request_new_gate(
 __all__ = [
     "APPROVED", "REJECTED", "PENDING", "DISABLED",
     "check_gate",
+    "human_replied_after_rejection",
+    "rejection_notice",
 ]

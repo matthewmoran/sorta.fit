@@ -1,7 +1,15 @@
 """Sorta.Fit bounce runner -- moves rejected PRs back for rework.
 
-Port of runners/bounce.sh. Extracts PR URL -> checks if PR has CHANGES_REQUESTED ->
-counts bounces -> if >= MAX_BOUNCES escalate -> else transition back to code lane.
+Port of runners/bounce.sh. Extracts PR URL -> skips if rework is already
+awaiting re-review -> checks whether the PR is rejected (CHANGES_REQUESTED on
+GitHub, or Sorta's own ``Code Review — Changes Requested`` card comment) ->
+only then counts bounces: if >= MAX_BOUNCES escalate, else transition back to
+the code lane. A PR that is not rejected is never escalated, so a card whose
+last allowed rework was approved flows on to merge.
+
+Every bounce (and escalation) clears the card's stored approval-gate
+decisions: the code is about to change, so an approval for the old version
+must not carry over.
 
 In addition to the review-rejection pass over ``runner_bounce_from``, this
 runner does a second pass over ``runner_merge_from`` to proactively detect
@@ -18,11 +26,19 @@ import json
 import re
 import subprocess
 
+from sortafit.comment_thread import (
+    CODE_REVIEW_RE,
+    REWORK_PUSHED_RE,
+    last_review_comment,
+)
 from sortafit.events import log_event
 from sortafit.failure_classifier import FailureCategory, classify_failure
 from sortafit.runners.base import BaseRunner
 from sortafit.runner_lib import check_pr_review_state, runner_transition
 from sortafit.utils import extract_pr_url, find_gh, log_info, log_step, log_warn
+
+# Approval-gate checkpoints whose decisions are invalidated by a bounce.
+_GATED_CHECKPOINTS = ("pre-pr", "pre-merge")
 
 
 class BounceRunner(BaseRunner):
@@ -58,60 +74,6 @@ class BounceRunner(BaseRunner):
         # Count previous bounces
         bounce_count = len(re.findall(r"Bounced by Sorta", comments))
 
-        # If already at max bounces, escalate
-        if bounce_count >= self._max_bounces:
-            # Only escalate once
-            if "Escalated by Sorta" in comments:
-                log_info(f"{issue_key} already escalated. Skipping.")
-                return "skipped"
-
-            # Classify the failure for the escalation event
-            escalation_category = self._classify_from_comments(pr_url, comments)
-
-            log_warn(
-                f"{issue_key} has bounced {bounce_count} times "
-                f"(max: {self._max_bounces}). Escalating for human review."
-            )
-            category_label = escalation_category.value.replace("_", " ").title()
-            if self.config.dry_run:
-                log_info(f"[DRY-RUN] Would add escalation comment to {issue_key}")
-                self._dry_run_log(issue_key, "add_comment",
-                                  comment=f"Escalated after {bounce_count} bounces")
-            else:
-                self.adapter.add_comment(
-                    issue_key,
-                    f"Escalated by Sorta.Fit on {self._timestamp()}. "
-                    f"This card has been bounced {bounce_count} times and needs human attention. "
-                    f"Last failure type: {category_label}. "
-                    f"PR: {pr_url}",
-                )
-            log_event(
-                "bounce_escalated", self.config,
-                runner_name=self.name,
-                card_key=issue_key,
-                bounce_count=str(bounce_count),
-                max_bounces=str(self._max_bounces),
-                failure_category=escalation_category.value,
-            )
-            try:
-                from sortafit.notifications import notify
-                notify(
-                    self.config, "card_bounced",
-                    card_key=issue_key, card_title=title,
-                    runner_name=self.name, pr_url=pr_url,
-                    bounce_count=bounce_count, escalated=True,
-                )
-            except Exception:
-                pass
-
-            if self._escalate_to:
-                runner_transition(
-                    issue_key, self._escalate_to, "escalated",
-                    self.config, self.adapter,
-                )
-
-            return "success"
-
         # Skip if rework already pushed after last review (needs re-review, not bounce)
         # Primary check: compare last reviewed commit against PR HEAD
         if self._has_commits_after_last_review(pr_url):
@@ -126,9 +88,9 @@ class BounceRunner(BaseRunner):
         last_review_line = 0
         last_rework_line = 0
         for i, line in enumerate(lines, 1):
-            if "Code Review \u2014" in line or "Code Review --" in line:
+            if CODE_REVIEW_RE.search(line):
                 last_review_line = i
-            if "Rework pushed by Sorta" in line:
+            if REWORK_PUSHED_RE.search(line):
                 last_rework_line = i
 
         if last_review_line and last_rework_line and last_rework_line > last_review_line:
@@ -158,14 +120,14 @@ class BounceRunner(BaseRunner):
         else:
             # Fallback: check card comments for Sorta.Fit review verdict
             # This covers when the bot can't post a formal GitHub review
-            # (e.g., can't review your own PR) and falls back to a comment
-            last_review = ""
-            for line in lines:
-                if "Code Review \u2014" in line or "Code Review --" in line:
-                    last_review = line
-            if last_review and re.search(
+            # (e.g., can't review your own PR) and falls back to a comment.
+            # The verdict is read from the header line; the classifier and
+            # the bounce feedback get the whole review comment.
+            last_review = last_review_comment(comments)
+            header = last_review.splitlines()[0] if last_review else ""
+            if header and re.search(
                 r"Changes Requested|\bCritical\b|\bWarning\b",
-                last_review, re.IGNORECASE,
+                header, re.IGNORECASE,
             ):
                 should_bounce = True
                 review_comments = last_review
@@ -174,7 +136,15 @@ class BounceRunner(BaseRunner):
             log_info(f"{issue_key}: PR not rejected. Skipping.")
             return "skipped"
 
+        # Only a rejected PR counts against the bounce budget.
+        if bounce_count >= self._max_bounces:
+            return self._escalate(issue_key, title, pr_url, comments, bounce_count)
+
         failure_category = classify_failure(review_body=review_comments)
+
+        # Real work starts here: the "picked up" notice precedes the
+        # bounce notice.
+        self._mark_card_started(issue_key)
 
         log_step(
             f"Bouncing: {issue_key} -- {title} "
@@ -199,6 +169,7 @@ class BounceRunner(BaseRunner):
                               comment=f"Bounced (attempt {bounce_count + 1}/{self._max_bounces})")
         else:
             self.adapter.add_comment(issue_key, bounce_msg)
+            self._clear_approvals(issue_key)
         log_event(
             "bounce_triggered", self.config,
             runner_name=self.name,
@@ -226,6 +197,76 @@ class BounceRunner(BaseRunner):
             self._transition(issue_key, "bounced")
         return "success"
 
+    def _escalate(
+        self, issue_key: str, title: str, pr_url: str, comments: str,
+        bounce_count: int,
+    ) -> str:
+        """Escalate a card that was rejected again after MAX_BOUNCES reworks."""
+        # Only escalate once
+        if "Escalated by Sorta" in comments:
+            log_info(f"{issue_key} already escalated. Skipping.")
+            return "skipped"
+
+        self._mark_card_started(issue_key)
+
+        # Classify the failure for the escalation event
+        escalation_category = self._classify_from_comments(pr_url, comments)
+
+        log_warn(
+            f"{issue_key} has bounced {bounce_count} times "
+            f"(max: {self._max_bounces}). Escalating for human review."
+        )
+        category_label = escalation_category.value.replace("_", " ").title()
+        if self.config.dry_run:
+            log_info(f"[DRY-RUN] Would add escalation comment to {issue_key}")
+            self._dry_run_log(issue_key, "add_comment",
+                              comment=f"Escalated after {bounce_count} bounces")
+        else:
+            self.adapter.add_comment(
+                issue_key,
+                f"Escalated by Sorta.Fit on {self._timestamp()}. "
+                f"This card has been bounced {bounce_count} times and needs human attention. "
+                f"Last failure type: {category_label}. "
+                f"PR: {pr_url}",
+            )
+            self._clear_approvals(issue_key)
+        log_event(
+            "bounce_escalated", self.config,
+            runner_name=self.name,
+            card_key=issue_key,
+            bounce_count=str(bounce_count),
+            max_bounces=str(self._max_bounces),
+            failure_category=escalation_category.value,
+        )
+        try:
+            from sortafit.notifications import notify
+            notify(
+                self.config, "card_bounced",
+                card_key=issue_key, card_title=title,
+                runner_name=self.name, pr_url=pr_url,
+                bounce_count=bounce_count, escalated=True,
+            )
+        except Exception:
+            pass
+
+        if self._escalate_to:
+            runner_transition(
+                issue_key, self._escalate_to, "escalated",
+                self.config, self.adapter,
+            )
+
+        return "success"
+
+    def _clear_approvals(self, issue_key: str) -> None:
+        """Drop stored approval-gate decisions for a card whose code is about
+        to change (bounce or escalation). Best-effort."""
+        try:
+            from sortafit.approval_store import clear
+            for checkpoint in _GATED_CHECKPOINTS:
+                clear(self.config.sorta_root, issue_key, checkpoint)
+        except Exception as exc:  # noqa: BLE001
+            log_warn(f"Could not clear approval records for {issue_key}: {exc}")
+
     def _classify_from_comments(
         self, pr_url: str, comments: str = "",
     ) -> FailureCategory:
@@ -240,6 +281,9 @@ class BounceRunner(BaseRunner):
                 return classify_failure(review_body=result.stdout.strip())
         except Exception:
             pass
+        review = last_review_comment(comments) if comments else ""
+        if review:
+            return classify_failure(review_body=review)
         if comments:
             return classify_failure(review_body=comments)
         return FailureCategory.UNKNOWN
@@ -328,7 +372,7 @@ class BounceRunner(BaseRunner):
             f"{issue_key}: PR reports conflicting. "
             f"Attempting gh pr update-branch..."
         )
-        if self._attempt_auto_rebase(pr_url):
+        if self._attempt_auto_rebase(pr_url, issue_key):
             # Re-query — GitHub may need a moment but typically updates
             # mergeable status immediately after a successful rebase.
             if not self._pr_is_conflicting(pr_url):
@@ -374,6 +418,7 @@ class BounceRunner(BaseRunner):
                 )
             else:
                 self.adapter.add_comment(issue_key, escalate_msg)
+                self._clear_approvals(issue_key)
 
             log_event(
                 "bounce_escalated", self.config,
@@ -419,6 +464,7 @@ class BounceRunner(BaseRunner):
             )
         else:
             self.adapter.add_comment(issue_key, bounce_msg)
+            self._clear_approvals(issue_key)
 
         log_event(
             "bounce_triggered", self.config,
@@ -473,8 +519,17 @@ class BounceRunner(BaseRunner):
 
         return data.get("mergeable") == "CONFLICTING"
 
-    def _attempt_auto_rebase(self, pr_url: str) -> bool:
-        """Run ``gh pr update-branch`` once. Return True on success."""
+    def _attempt_auto_rebase(self, pr_url: str, issue_key: str = "") -> bool:
+        """Run ``gh pr update-branch`` once. Return True on success.
+
+        ``update-branch`` pushes a merge commit to the PR branch, so in
+        dry-run mode it is only recorded, never run (returns False: the
+        conflict is treated as unresolved for the rest of the preview).
+        """
+        if self.config.dry_run:
+            log_info(f"[DRY-RUN] Would run gh pr update-branch {pr_url}")
+            self._dry_run_log(issue_key, "update_branch", pr_url=pr_url)
+            return False
         try:
             result = subprocess.run(
                 [self._gh, "pr", "update-branch", pr_url],

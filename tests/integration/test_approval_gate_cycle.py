@@ -20,11 +20,15 @@ from unittest.mock import MagicMock, patch
 import responses
 
 from sortafit.approval_store import read_decision, record_decision
+from sortafit.comment_thread import format_thread
 from sortafit.config import Config
 from sortafit.runners.merge import MergeRunner
 
 
 SLACK_URL = "https://hooks.slack.com/services/T0/B0/test"
+PR_THREAD = format_thread([
+    "PR opened: https://github.com/o/r/pull/9 — Sorta.Fit 2026-01-01 10:00",
+])
 
 
 def _config(tmp_path) -> Config:
@@ -56,7 +60,7 @@ class TestApprovalGateAcrossCycles:
         cfg = _config(tmp_path)
         adapter = MagicMock()
         adapter.get_card_title.return_value = "TitleA"
-        adapter.get_card_comments.return_value = "PR: https://github.com/o/r/pull/9"
+        adapter.get_card_comments.return_value = PR_THREAD
         runner = MergeRunner(cfg, adapter)
 
         # Cycle 1: gate posts the webhook, writes a pending record, and
@@ -93,6 +97,8 @@ class TestApprovalGateAcrossCycles:
         assert outcome == "success"
         # Webhook count unchanged — we did not re-post the approval request.
         assert len(responses.calls) == 1
+        # Approvals are single-use: the record is gone once the merge ran.
+        assert read_decision(tmp_path, "TEST-1", "pre-merge") is None
 
     @responses.activate
     @patch("sortafit.runners.merge.find_gh", return_value="gh")
@@ -103,7 +109,7 @@ class TestApprovalGateAcrossCycles:
         cfg = _config(tmp_path)
         adapter = MagicMock()
         adapter.get_card_title.return_value = "TitleA"
-        adapter.get_card_comments.return_value = "PR: https://github.com/o/r/pull/9"
+        adapter.get_card_comments.return_value = PR_THREAD
         runner = MergeRunner(cfg, adapter)
 
         with patch("sortafit.runners.merge.check_pr_review_state", return_value=True):
@@ -128,3 +134,48 @@ class TestApprovalGateAcrossCycles:
             call.args[1] for call in adapter.add_comment.call_args_list
         ]
         assert any("rejected" in c.lower() for c in comments_posted)
+
+
+class TestCardCommentApprovalNeedsChatCode:
+    """Bug 3d end to end: the card only ever shows a notice; an approval
+    reply must quote the secret code that went to chat."""
+
+    @responses.activate
+    @patch("sortafit.runners.merge.find_gh", return_value="gh")
+    def test_reply_with_chat_code_approves_but_public_id_does_not(
+        self, mock_find_gh, tmp_path,
+    ):
+        import json
+
+        responses.add(responses.POST, SLACK_URL, status=200)
+        cfg = _config(tmp_path)
+        adapter = MagicMock()
+        adapter.get_card_title.return_value = "TitleA"
+        thread = ["PR opened: https://github.com/o/r/pull/9 — Sorta.Fit 2026-01-01 10:00"]
+        adapter.get_card_comments.side_effect = (
+            lambda key, for_prompt=False: format_thread(thread, for_prompt=for_prompt)
+        )
+        runner = MergeRunner(cfg, adapter)
+
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True):
+            assert runner.process_card("TEST-1") == "skipped"
+
+        record = read_decision(tmp_path, "TEST-1", "pre-merge")
+        slack_text = json.loads(responses.calls[0].request.body)["text"]
+        card_notice = adapter.add_comment.call_args[0][1]
+        assert record.approval_code in slack_text
+        assert record.approval_code not in card_notice
+
+        # Someone who can only see the card quotes the public request id.
+        thread.append(card_notice)
+        thread.append(f"Sorta.Fit-Approve: {record.correlation_id}")
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True):
+            assert runner.process_card("TEST-1") == "skipped"
+
+        # The approver who saw the chat message quotes the secret code.
+        thread.append(f"Sorta.Fit-Approve: {record.approval_code}")
+        merge_result = MagicMock(returncode=0, stdout="", stderr="")
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True), \
+             patch("sortafit.runners.merge.subprocess.run", return_value=merge_result), \
+             patch("sortafit.notifications.notify"):
+            assert runner.process_card("TEST-1") == "success"

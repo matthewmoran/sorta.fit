@@ -314,7 +314,7 @@ class TestBounceFailureClassification:
         assert call_args[0][2] == "bounced"
 
     def test_escalation_still_fires_regardless_of_category(self, mock_adapter):
-        """MAX_BOUNCES escalation works even with categorized failures."""
+        """MAX_BOUNCES escalation fires when the PR is rejected yet again."""
         runner = self._make_runner(
             mock_adapter,
             max_bounces=2,
@@ -327,9 +327,10 @@ class TestBounceFailureClassification:
             "Bounced by Sorta\n"
         )
 
-        with patch("subprocess.run") as mock_run, \
+        with patch("sortafit.runners.bounce.check_pr_review_state", return_value=True), \
+             patch("subprocess.run") as mock_run, \
              patch("sortafit.runners.bounce.runner_transition") as mock_rt:
-            mock_run.return_value = MagicMock(returncode=1, stdout="")
+            mock_run.return_value = MagicMock(returncode=0, stdout="still wrong")
             result = runner.process_card("TEST-1")
 
         assert result == "success"
@@ -337,6 +338,34 @@ class TestBounceFailureClassification:
         call_args = mock_rt.call_args
         assert call_args[0][1] == "10099"
         assert call_args[0][2] == "escalated"
+
+    def test_approved_last_rework_is_not_escalated(self, mock_adapter):
+        """Bug 5: a card whose last allowed rework was approved must not be
+        escalated -- the PR state is evaluated before the bounce budget."""
+        runner = self._make_runner(
+            mock_adapter,
+            max_bounces=2,
+            runner_bounce_escalate="10099",
+        )
+        mock_adapter.get_card_title.return_value = "Test Card"
+        mock_adapter.get_card_comments.return_value = (
+            "PR opened: https://github.com/o/r/pull/1\n"
+            "Bounced by Sorta\n"
+            "Bounced by Sorta\n"
+            "Code Review \u2014 Approved (https://github.com/o/r/pull/1)\n"
+        )
+
+        with patch("sortafit.runners.bounce.check_pr_review_state", return_value=False), \
+             patch("subprocess.run") as mock_run, \
+             patch("sortafit.runners.bounce.runner_transition") as mock_rt, \
+             patch("sortafit.runner_lib.runner_transition") as mock_base_rt:
+            mock_run.return_value = MagicMock(returncode=1, stdout="")
+            result = runner.process_card("TEST-1")
+
+        assert result == "skipped"
+        mock_rt.assert_not_called()
+        mock_base_rt.assert_not_called()
+        mock_adapter.add_comment.assert_not_called()
 
     def test_null_review_body_classified_as_unknown(self, mock_adapter):
         """When gh returns the literal string 'null', classification should be UNKNOWN."""
@@ -389,10 +418,12 @@ class TestBounceFailureClassification:
         mock_adapter.get_card_comments.return_value = (
             "PR opened: https://github.com/o/r/pull/1\n"
             "Bounced by Sorta\n"
+            "Code Review \u2014 Changes Requested (https://github.com/o/r/pull/1)\n\n"
             f"{review_in_comments}"
         )
 
-        with patch("subprocess.run") as mock_run, \
+        with patch("sortafit.runners.bounce.check_pr_review_state", return_value=False), \
+             patch("subprocess.run") as mock_run, \
              patch("sortafit.runners.bounce.runner_transition"):
             mock_run.return_value = MagicMock(returncode=1, stdout="")
             runner.process_card("TEST-1")
@@ -527,7 +558,7 @@ class TestMergeConflictBounce:
         assert "sortafit-retry-category: merge_conflict" in comment_text
         # Transitioned directly to the code-agent lane (runner_bounce_to = 10110)
         # so the code runner picks the card up on the next cycle.
-        mock_adapter.transition.assert_called_once_with("TEST-1", "31")
+        mock_adapter.transition.assert_called_once_with("TEST-1", "31", target_status="10110")
 
     def test_attempt_count_uses_only_conflict_marker(
         self, bounce_runner, mock_adapter,
@@ -572,7 +603,7 @@ class TestMergeConflictBounce:
         assert outcome == "success"
         comment_text = mock_adapter.add_comment.call_args[0][1]
         assert "Conflict escalated by Sorta.Fit" in comment_text
-        mock_adapter.transition.assert_called_once_with("TEST-1", "33")
+        mock_adapter.transition.assert_called_once_with("TEST-1", "33", target_status="10130")
 
     def test_escalation_is_idempotent(self, bounce_runner, mock_adapter):
         """An already-escalated card should not re-escalate."""
@@ -694,3 +725,132 @@ class TestMaxConflictBouncesConfig:
         config = load_config(env_path, tmp_path)
         assert config.max_bounces == 5
         assert config.max_conflict_bounces == 7
+
+
+# ---------------------------------------------------------------------------
+# Bugs 3b, 11, 13
+# ---------------------------------------------------------------------------
+
+from sortafit.comment_thread import format_thread  # noqa: E402
+
+
+class TestFallbackClassifiesFullReview:
+    """Bug 11: when the bot could only comment (no formal GitHub review), the
+    classifier and the bounce comment must get the whole review, not just
+    the ``Code Review —`` header line."""
+
+    def test_full_body_reaches_classifier_and_feedback(self, tmp_path):
+        config = _make_config(event_logging="on", sorta_root=str(tmp_path))
+        (tmp_path / ".sorta").mkdir(exist_ok=True)
+        adapter = MagicMock()
+        adapter.get_card_title.return_value = "Card"
+        adapter.get_card_comments.return_value = format_thread([
+            "PR opened: https://github.com/o/r/pull/1 — Sorta.Fit 2026",
+            "Code Review — Changes Requested (https://github.com/o/r/pull/1)\n\n"
+            "### 1. Naming\n- **Severity**: Warning\n"
+            "- **What**: Inconsistent naming convention in helpers\n"
+            "- **Fix**: Rename for consistency\n",
+        ])
+        with patch("sortafit.runners.bounce.find_gh", return_value="gh"):
+            runner = BounceRunner(config, adapter)
+
+        with patch("sortafit.runners.bounce.check_pr_review_state", return_value=False), \
+             patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")), \
+             patch("sortafit.runner_lib.runner_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        posted = adapter.add_comment.call_args[0][1]
+        assert "Inconsistent naming convention" in posted
+        assert "sortafit-retry-category: review_rejection_style" in posted
+
+
+class TestBounceDryRunAutoRebase:
+    """Bug 13: ``gh pr update-branch`` pushes to the PR branch, so it must
+    not run in dry-run mode."""
+
+    def test_dry_run_skips_update_branch(self, mock_adapter, tmp_path):
+        config = _make_config(dry_run=True, sorta_root=str(tmp_path))
+        (tmp_path / ".sorta").mkdir(exist_ok=True)
+        with patch("sortafit.runners.bounce.find_gh", return_value="gh"):
+            runner = BounceRunner(config, mock_adapter)
+        mock_adapter.get_card_comments.return_value = _COMMENTS_WITH_PR
+        calls = []
+
+        def _fake(cmd, **kwargs):
+            calls.append(cmd)
+            return _gh_view_result("CONFLICTING")
+
+        with patch("subprocess.run", side_effect=_fake), \
+             patch("sortafit.runners.bounce.runner_transition"):
+            runner._check_and_bounce_conflict("TEST-1")
+
+        assert not [c for c in calls if "update-branch" in c]
+        report = (tmp_path / ".sorta" / "dry-run-report.jsonl").read_text()
+        assert "update_branch" in report
+
+
+class TestBounceClearsApprovals:
+    """Bug 3b: an approval is for one version of the code -- a bounce means
+    the code will change, so stored approvals for the card are dropped."""
+
+    def _approve_both(self, root):
+        from sortafit.approval_store import record_decision
+        for checkpoint in ("pre-pr", "pre-merge"):
+            record_decision(root, "TEST-1", checkpoint, status="approved",
+                            decided_by="cli", runner_name="x", correlation_id="c")
+
+    def test_review_bounce_clears_approvals(self, mock_adapter, tmp_path):
+        from sortafit.approval_store import read_decision
+        config = _make_config(sorta_root=str(tmp_path))
+        self._approve_both(tmp_path)
+        with patch("sortafit.runners.bounce.find_gh", return_value="gh"):
+            runner = BounceRunner(config, mock_adapter)
+        _setup_bounceable_card(mock_adapter)
+
+        with patch("sortafit.runners.bounce.check_pr_review_state", return_value=True), \
+             patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="fix it")), \
+             patch("sortafit.runner_lib.runner_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        assert read_decision(tmp_path, "TEST-1", "pre-pr") is None
+        assert read_decision(tmp_path, "TEST-1", "pre-merge") is None
+
+    def test_conflict_bounce_clears_approvals(self, mock_adapter, tmp_path):
+        from sortafit.approval_store import read_decision
+        config = _make_config(sorta_root=str(tmp_path))
+        self._approve_both(tmp_path)
+        with patch("sortafit.runners.bounce.find_gh", return_value="gh"):
+            runner = BounceRunner(config, mock_adapter)
+        mock_adapter.get_card_comments.return_value = _COMMENTS_WITH_PR
+
+        def _fake(cmd, **kwargs):
+            if "update-branch" in cmd:
+                return MagicMock(returncode=1, stdout="", stderr="conflict")
+            return _gh_view_result("CONFLICTING")
+
+        with patch("subprocess.run", side_effect=_fake), \
+             patch("sortafit.runners.bounce.runner_transition"):
+            assert runner._check_and_bounce_conflict("TEST-1") == "success"
+
+        assert read_decision(tmp_path, "TEST-1", "pre-pr") is None
+        assert read_decision(tmp_path, "TEST-1", "pre-merge") is None
+
+
+class TestBounceMarksCardStarted:
+    def test_pickup_notice_precedes_bounce_notice(self, mock_adapter, tmp_path):
+        config = _make_config(sorta_root=str(tmp_path))
+        with patch("sortafit.runners.bounce.find_gh", return_value="gh"):
+            runner = BounceRunner(config, mock_adapter)
+        _setup_bounceable_card(mock_adapter)
+        order = []
+
+        with patch("sortafit.runners.bounce.check_pr_review_state", return_value=True), \
+             patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="fix")), \
+             patch.object(runner, "_mark_card_started",
+                          side_effect=lambda key=None: order.append("started")), \
+             patch("sortafit.notifications.notify",
+                   side_effect=lambda cfg, event, **kw: order.append(event)), \
+             patch("sortafit.runner_lib.runner_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        assert order.index("started") < order.index("card_bounced")

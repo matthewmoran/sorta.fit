@@ -27,6 +27,7 @@ def _make_adapter(card_type="Bug"):
     adapter.get_card_type.return_value = card_type
     adapter.get_card_title.return_value = "Bug report title"
     adapter.get_card_description.return_value = "Steps to reproduce"
+    adapter.get_card_comments.return_value = "No comments"
     return adapter
 
 
@@ -76,3 +77,56 @@ class TestTriageWorkDir:
 
         assert outcome == "success"
         assert mock_claude.call_args.kwargs["work_dir"] == api_path
+
+
+# ---------------------------------------------------------------------------
+# Bug 8 (already-triaged guard) and bug 18 (comments reach the prompt)
+# ---------------------------------------------------------------------------
+
+from sortafit.comment_thread import format_thread  # noqa: E402
+
+TRIAGED_DESC = "Steps to reproduce\n\n---\n## Triage Analysis (Sorta)\n## Severity\nHigh"
+
+
+def _thread_adapter(bodies, description="Steps to reproduce"):
+    adapter = _make_adapter()
+    adapter.get_card_description.return_value = description
+    adapter.get_card_comments.side_effect = (
+        lambda key, for_prompt=False: format_thread(list(bodies), for_prompt=for_prompt)
+    )
+    return adapter
+
+
+class TestTriageGuardsAndComments:
+    def test_comments_reach_the_prompt(self, tmp_path):
+        adapter = _thread_adapter(["--- happens only on Safari 17"])
+        runner = TriageRunner(_make_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude", return_value=(0, "analysis")) as mock_claude, \
+             patch.object(runner, "_transition"):
+            runner.process_card("TEST-1")
+        assert "--- happens only on Safari 17" in mock_claude.call_args[0][1]["CARD_COMMENTS"]
+
+    def test_skips_card_already_triaged(self, tmp_path):
+        adapter = _thread_adapter(
+            ["Bug triaged by Sorta.Fit on 2026-01-01 10:00."], description=TRIAGED_DESC,
+        )
+        runner = TriageRunner(_make_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude") as mock_claude:
+            assert runner.process_card("TEST-1") == "skipped"
+        mock_claude.assert_not_called()
+        adapter.update_description.assert_not_called()
+
+    def test_new_human_input_retriages_and_replaces_section(self, tmp_path):
+        adapter = _thread_adapter(
+            ["Bug triaged by Sorta.Fit on 2026-01-01 10:00.", "--- also crashes on Linux"],
+            description=TRIAGED_DESC,
+        )
+        runner = TriageRunner(_make_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude", return_value=(0, "new analysis")), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+        updated = adapter.update_description.call_args[0][1]
+        assert updated.count("## Triage Analysis (Sorta)") == 1
+        assert "new analysis" in updated
+        assert "## Severity\nHigh" not in updated
+        assert updated.startswith("Steps to reproduce")

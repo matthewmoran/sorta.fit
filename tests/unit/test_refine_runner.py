@@ -64,3 +64,51 @@ class TestRefineWorkDir:
 
         assert outcome == "success"
         assert mock_claude.call_args.kwargs["work_dir"] == fe_path
+
+
+# ---------------------------------------------------------------------------
+# Bug 8: "already refined" guard (no endless re-refinement when TO is unset)
+# ---------------------------------------------------------------------------
+
+from sortafit.comment_thread import format_thread  # noqa: E402
+
+
+def _thread_adapter(bodies, description="Raw description"):
+    adapter = MagicMock()
+    adapter.get_card_title.return_value = "Raw card title"
+    adapter.get_card_description.return_value = description
+    adapter.get_card_comments.side_effect = (
+        lambda key, for_prompt=False: format_thread(list(bodies), for_prompt=for_prompt)
+    )
+    return adapter
+
+
+class TestAlreadyRefinedGuard:
+    def test_skips_card_already_refined_without_new_input(self, tmp_path):
+        adapter = _thread_adapter([
+            "please spec this",
+            "Card refined by Sorta.Fit on 2026-01-01 10:00. Review and move to Agent lane when ready.",
+        ])
+        runner = RefineRunner(_make_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude") as mock_claude:
+            assert runner.process_card("TEST-1") == "skipped"
+        mock_claude.assert_not_called()
+        adapter.update_description.assert_not_called()
+
+    def test_human_answer_after_refinement_reruns(self, tmp_path):
+        adapter = _thread_adapter([
+            "Card refined by Sorta.Fit on 2026-01-01 10:00.",
+            "--- the export must be CSV, not XLSX",
+        ])
+        runner = RefineRunner(_make_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude", return_value=(0, "spec v2")) as mock_claude, \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+        assert "--- the export must be CSV" in mock_claude.call_args[0][1]["CARD_COMMENTS"]
+
+    def test_never_refined_card_runs(self, tmp_path):
+        adapter = _thread_adapter(["please spec this"])
+        runner = RefineRunner(_make_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude", return_value=(0, "spec")), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"

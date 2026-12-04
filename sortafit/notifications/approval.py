@@ -4,6 +4,12 @@ Sibling to ``slack`` / ``teams`` lifecycle notifications. Renders an
 approval request payload for both supported chat backends and posts to
 whichever incoming webhook URLs the operator configured.
 
+The payload carries the request's secret approval code -- chat (and the
+runner log) is the only place it is published, so a card-comment approval
+proves the approver saw the request here. Card text interpolated into the
+Slack payload is escaped so a card title cannot ping ``<!channel>`` or
+smuggle a disguised link.
+
 Failure-tolerant by design: network errors, non-2xx responses, and
 unexpected exceptions are caught and logged via ``log_warn`` so a slow
 or broken webhook never raises into the runner. When neither
@@ -22,6 +28,21 @@ from sortafit.utils import log_info, log_warn
 
 TIMEOUT_SECONDS = 5
 TITLE_MAX = 150
+
+
+def _escape(text: str) -> str:
+    """Slack-escape ``&``, ``<``, ``>`` (same rules as ``notifications.slack``).
+
+    ``&`` goes first so the entities produced for ``<``/``>`` are not
+    double-escaped.
+    """
+    if not text:
+        return ""
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
 
 
 def _truncate(text: str, n: int) -> str:
@@ -44,14 +65,17 @@ def _reject_command(card_key: str, checkpoint: str) -> str:
     return f"sortafit reject {card_key} {checkpoint} --reason \"<why>\""
 
 
-def _comment_approve_line(correlation_id: str) -> str:
+_CODE_PLACEHOLDER = "<approval code>"
+
+
+def _comment_approve_line(approval_code: str) -> str:
     """The board-comment reply convention for approving a request."""
-    return f"Sorta.Fit-Approve: {correlation_id}"
+    return f"Sorta.Fit-Approve: {approval_code or _CODE_PLACEHOLDER}"
 
 
-def _comment_reject_line(correlation_id: str) -> str:
+def _comment_reject_line(approval_code: str) -> str:
     """The board-comment reply convention for rejecting a request."""
-    return f"Sorta.Fit-Reject: {correlation_id} <reason>"
+    return f"Sorta.Fit-Reject: {approval_code or _CODE_PLACEHOLDER} <reason>"
 
 
 def format_slack_payload(
@@ -61,31 +85,39 @@ def format_slack_payload(
     runner_name: str,
     checkpoint: str,
     correlation_id: str,
+    approval_code: str = "",
     context_url: str = "",
 ) -> dict:
-    """Build a Slack incoming-webhook payload for an approval request."""
-    title = _truncate(card_title or "", TITLE_MAX)
-    header = f"[{runner_name}] approval required" if runner_name else "approval required"
-    label = card_key
+    """Build a Slack incoming-webhook payload for an approval request.
+
+    Every interpolated value is Slack-escaped so card-controlled text (the
+    title in particular) cannot trigger mentions or render as links.
+    """
+    title = _escape(_truncate(card_title or "", TITLE_MAX))
+    key = _escape(card_key)
+    runner = _escape(runner_name)
+    header = f"[{runner}] approval required" if runner else "approval required"
+    label = key
     if title:
-        label = f"{card_key}: {title}" if card_key else title
+        label = f"{key}: {title}" if key else title
 
     lines = [
         f":pause_button: *{header}*",
         f"*Card:* {label}",
-        f"*Checkpoint:* `{checkpoint}`",
-        f"*Correlation ID:* `{correlation_id}`",
+        f"*Checkpoint:* `{_escape(checkpoint)}`",
+        f"*Request:* `{_escape(correlation_id)}`",
     ]
     if context_url:
-        lines.append(f"*Context:* {context_url}")
+        lines.append(f"*Context:* {_escape(context_url)}")
     lines.append("")
     lines.append(
-        "Reply on the card with one of these lines, or run the CLI:"
+        "Reply on the card with one of these lines (the approval code is "
+        "only shared here and in the runner log), or run the CLI:"
     )
-    lines.append(f"• `{_comment_approve_line(correlation_id)}`")
-    lines.append(f"• `{_comment_reject_line(correlation_id)}`")
-    lines.append(f"• `{_approve_command(card_key, checkpoint)}`")
-    lines.append(f"• `{_reject_command(card_key, checkpoint)}`")
+    lines.append(f"• `{_escape(_comment_approve_line(approval_code))}`")
+    lines.append(f"• `{_escape(_comment_reject_line(approval_code))}`")
+    lines.append(f"• `{_escape(_approve_command(card_key, checkpoint))}`")
+    lines.append(f"• `{_escape(_reject_command(card_key, checkpoint))}`")
     return {"text": "\n".join(lines)}
 
 
@@ -97,6 +129,7 @@ def format_teams_payload(
     runner_name: str,
     checkpoint: str,
     correlation_id: str,
+    approval_code: str = "",
     context_url: str = "",
 ) -> dict:
     """Build a Teams Adaptive Card payload for an approval request.
@@ -123,9 +156,10 @@ def format_teams_payload(
             "type": "TextBlock",
             "text": (
                 f"**Checkpoint:** `{checkpoint}`\n\n"
-                f"**Correlation ID:** `{correlation_id}`\n\n"
-                f"Reply on the card with `{_comment_approve_line(correlation_id)}` "
-                f"or `{_comment_reject_line(correlation_id)}`, or run "
+                f"**Request:** `{correlation_id}`\n\n"
+                f"Reply on the card with `{_comment_approve_line(approval_code)}` "
+                f"or `{_comment_reject_line(approval_code)}` (the approval "
+                f"code is only shared here and in the runner log), or run "
                 f"`{_approve_command(card_key, checkpoint)}` / "
                 f"`{_reject_command(card_key, checkpoint)}`."
             ),
@@ -166,6 +200,7 @@ def post_approval_request(
     card_title: str,
     checkpoint: str,
     correlation_id: str,
+    approval_code: str = "",
     context_url: str = "",
 ) -> list[str]:
     """Post an approval request to every configured chat webhook.
@@ -193,7 +228,8 @@ def post_approval_request(
             payload = format_slack_payload(
                 card_key=card_key, card_title=card_title,
                 runner_name=runner_name, checkpoint=checkpoint,
-                correlation_id=correlation_id, context_url=context_url,
+                correlation_id=correlation_id, approval_code=approval_code,
+                context_url=context_url,
             )
         except Exception as exc:  # noqa: BLE001
             log_warn(f"Slack approval payload formatting failed: {exc}")
@@ -207,7 +243,8 @@ def post_approval_request(
                 config=config,
                 card_key=card_key, card_title=card_title,
                 runner_name=runner_name, checkpoint=checkpoint,
-                correlation_id=correlation_id, context_url=context_url,
+                correlation_id=correlation_id, approval_code=approval_code,
+                context_url=context_url,
             )
         except Exception as exc:  # noqa: BLE001
             log_warn(f"Teams approval payload formatting failed: {exc}")

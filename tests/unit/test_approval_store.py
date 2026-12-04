@@ -176,3 +176,92 @@ class TestApprovalRecord:
         )
         assert record.card_key == "TEST-1"
         assert record.status == "approved"
+
+
+class TestGateContextFields:
+    """The gate persists the approval code and the approved head SHA so the
+    code runner can open the PR from exactly the approved commit."""
+
+    def test_write_request_persists_code_sha_and_context(self, tmp_path):
+        write_request(
+            tmp_path, "TEST-1", "pre-pr",
+            runner_name="code", correlation_id="abc",
+            approval_code="secret-code-1", head_sha="deadbeef",
+            context={"branch": "claude/TEST-1-x", "summary": "did things"},
+        )
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        assert record.approval_code == "secret-code-1"
+        assert record.head_sha == "deadbeef"
+        assert record.context == {"branch": "claude/TEST-1-x", "summary": "did things"}
+
+    def test_record_decision_preserves_code_sha_and_context(self, tmp_path):
+        write_request(
+            tmp_path, "TEST-1", "pre-pr",
+            runner_name="code", correlation_id="abc",
+            approval_code="secret-code-1", head_sha="deadbeef",
+            context={"branch": "b"},
+        )
+        record = record_decision(
+            tmp_path, "TEST-1", "pre-pr", status="approved", decided_by="cli",
+        )
+        assert record.approval_code == "secret-code-1"
+        assert record.head_sha == "deadbeef"
+        assert record.context == {"branch": "b"}
+
+    def test_legacy_record_without_new_fields_loads(self, tmp_path):
+        path = record_path(tmp_path, "TEST-1", "pre-pr")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            "card_key": "TEST-1", "checkpoint": "pre-pr",
+            "status": "pending", "correlation_id": "abc",
+        }), encoding="utf-8")
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        assert record.approval_code == ""
+        assert record.head_sha == ""
+        assert record.context == {}
+
+
+class TestAtomicWrite:
+    def test_failed_replace_leaves_previous_record_intact(self, tmp_path, monkeypatch):
+        write_request(
+            tmp_path, "TEST-1", "pre-pr",
+            runner_name="code", correlation_id="original",
+        )
+
+        def _boom(src, dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("sortafit.approval_store.os.replace", _boom)
+        record_decision(
+            tmp_path, "TEST-1", "pre-pr", status="approved", decided_by="cli",
+        )
+        monkeypatch.undo()
+
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        # The interrupted write never clobbered the existing record...
+        assert record.status == "pending"
+        assert record.correlation_id == "original"
+        # ...and left no temp files behind.
+        leftovers = [
+            p.name for p in approvals_dir(tmp_path).iterdir()
+            if p.name != "TEST-1__pre-pr.json"
+        ]
+        assert leftovers == []
+
+    def test_write_uses_replace(self, tmp_path, monkeypatch):
+        calls = []
+        import os as _os
+        real_replace = _os.replace
+
+        def _spy(src, dst):
+            calls.append((str(src), str(dst)))
+            return real_replace(src, dst)
+
+        monkeypatch.setattr("sortafit.approval_store.os.replace", _spy)
+        write_request(
+            tmp_path, "TEST-1", "pre-pr",
+            runner_name="code", correlation_id="abc",
+        )
+        assert len(calls) == 1
+        assert calls[0][1] == str(record_path(tmp_path, "TEST-1", "pre-pr"))
+        assert read_decision(tmp_path, "TEST-1", "pre-pr").correlation_id == "abc"

@@ -16,8 +16,19 @@ A single record is one JSON document with the shape::
         "requested_at": "<iso8601>",
         "decided_at": "<iso8601>" | null,
         "decided_by": "<user>" | "",
-        "reason": "<free text>" | ""
+        "reason": "<free text>" | "",
+        "notified": true | false,
+        "approval_code": "<secret>" | "",
+        "head_sha": "<commit sha the request covers>" | "",
+        "context": {...}
     }
+
+``approval_code`` is the secret a card-comment approval must quote. It is
+only ever sent to the chat backends and the runner log -- never posted on
+the card. ``head_sha`` pins the request to the exact commit that was shown
+for approval (``code:pre-pr``); ``context`` carries runner-specific data
+needed to finish the gated action without redoing work (branch, PR base,
+implementation summary).
 
 The store is intentionally simple and failure-tolerant: every read /
 write is wrapped so corrupted JSON, missing files, or read-only
@@ -26,7 +37,9 @@ filesystems never raise into the runner.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +70,9 @@ class ApprovalRecord:
     decided_by: str = ""
     reason: str = ""
     notified: bool = False
+    approval_code: str = ""
+    head_sha: str = ""
+    context: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -119,6 +135,8 @@ def read_decision(
         log_warn(f"Approval record at {path} is not an object; ignoring.")
         return None
     record = ApprovalRecord.from_dict(data)
+    if not isinstance(record.context, dict):
+        record.context = {}
     if record.status not in _VALID_STATUSES:
         log_warn(
             f"Approval record at {path} has unknown status "
@@ -135,6 +153,9 @@ def write_request(
     *,
     runner_name: str,
     correlation_id: str,
+    approval_code: str = "",
+    head_sha: str = "",
+    context: Optional[dict] = None,
 ) -> ApprovalRecord:
     """Persist a fresh ``pending`` record for a new approval request.
 
@@ -153,6 +174,9 @@ def write_request(
         decided_at=None,
         decided_by="",
         reason="",
+        approval_code=approval_code,
+        head_sha=head_sha,
+        context=dict(context or {}),
     )
     _safe_write(sorta_root, record)
     return record
@@ -233,13 +257,30 @@ def mark_notified(
 
 
 def _safe_write(sorta_root: str | Path, record: ApprovalRecord) -> None:
-    """Best-effort persist of an ``ApprovalRecord`` to disk."""
+    """Best-effort, atomic persist of an ``ApprovalRecord`` to disk.
+
+    The JSON is written to a temp file in the same directory and swapped in
+    with ``os.replace`` so a crash (or a concurrent reader such as the CLI)
+    never observes a half-written record. On failure the previous record is
+    left untouched and the temp file is removed.
+    """
     path = record_path(sorta_root, record.card_key, record.checkpoint)
+    tmp_name = ""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(record.to_dict(), indent=2, sort_keys=True),
-            encoding="utf-8",
+        payload = json.dumps(record.to_dict(), indent=2, sort_keys=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp",
         )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, path)
+        tmp_name = ""
     except OSError as exc:
         log_warn(f"Failed to write approval record {path}: {exc}")
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass

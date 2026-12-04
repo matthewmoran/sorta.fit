@@ -223,7 +223,7 @@ class TestReviewWorkDir:
         config = _review_config(tmp_path)
         adapter = MagicMock()
         adapter.get_card_comments.return_value = (
-            "PR: https://github.com/org/repo/pull/1"
+            "PR opened: https://github.com/org/repo/pull/1 — Sorta.Fit 2026-01-01 10:00"
         )
         runner = ReviewRunner(config, adapter)
 
@@ -246,7 +246,7 @@ class TestReviewWorkDir:
         config = _review_config(tmp_path, target_repos={"frontend": fe_path})
         adapter = MagicMock()
         adapter.get_card_comments.return_value = (
-            "PR: https://github.com/org/repo/pull/1"
+            "PR opened: https://github.com/org/repo/pull/1 — Sorta.Fit 2026-01-01 10:00"
         )
         adapter.get_card_labels.return_value = ["repo:frontend"]
         runner = ReviewRunner(config, adapter)
@@ -260,3 +260,143 @@ class TestReviewWorkDir:
 
         assert outcome == "success"
         assert mock_claude.call_args.kwargs["work_dir"] == fe_path
+
+
+# ---------------------------------------------------------------------------
+# Verdict parsing (bug 10), conflict-comment dedupe (bug 12)
+# ---------------------------------------------------------------------------
+
+from sortafit.comment_thread import REWORK_PUSHED, format_thread  # noqa: E402
+
+PR_URL = "https://github.com/org/repo/pull/1"
+PR_OPENED = f"PR opened: {PR_URL} — Sorta.Fit 2026-01-01 10:00"
+
+
+class TestParseVerdict:
+    @pytest.mark.parametrize("text,expected", [
+        ("Body\n\nVERDICT: APPROVE", "APPROVE"),
+        ("Body\n\nVERDICT: REQUEST_CHANGES\n", "REQUEST_CHANGES"),
+        ("Body\n\n`VERDICT: APPROVE`", "APPROVE"),
+        ("Body\n\n**VERDICT:** REQUEST_CHANGES", "REQUEST_CHANGES"),
+        ("Body\n\n**VERDICT: APPROVE**", "APPROVE"),
+        ("Body\n\n> VERDICT: APPROVE", "APPROVE"),
+        ("Body\n\nVerdict: request changes", "REQUEST_CHANGES"),
+        ("Body only, no verdict", None),
+        ("If issues exist use `VERDICT: REQUEST_CHANGES` in prose", None),
+    ])
+    def test_variants(self, text, expected):
+        from sortafit.runners.review import parse_verdict
+        assert parse_verdict(text) == expected
+
+    def test_last_verdict_wins(self):
+        from sortafit.runners.review import parse_verdict
+        text = "VERDICT: REQUEST_CHANGES\n\nOn reflection...\n\nVERDICT: APPROVE"
+        assert parse_verdict(text) == "APPROVE"
+
+    def test_strip_verdict_lines(self):
+        from sortafit.runners.review import strip_verdict_lines
+        body = strip_verdict_lines("## Review\nAll good.\n\n**VERDICT:** APPROVE\n")
+        assert "VERDICT" not in body
+        assert "All good." in body
+
+
+class TestReviewVerdictHandling:
+    def _runner(self, tmp_path, comments):
+        from sortafit.runners.review import ReviewRunner
+        adapter = MagicMock()
+        adapter.get_card_comments.return_value = comments
+        with patch("sortafit.runners.review.find_gh", return_value="gh"):
+            runner = ReviewRunner(_review_config(tmp_path), adapter)
+        return runner, adapter
+
+    def test_backticked_verdict_approves(self, tmp_path):
+        runner, adapter = self._runner(tmp_path, format_thread([PR_OPENED]))
+        calls = []
+
+        def _fake(cmd, **kwargs):
+            calls.append(cmd)
+            return _review_subprocess_side_effect()(cmd, **kwargs)
+
+        with patch("sortafit.runners.review.subprocess.run", side_effect=_fake), \
+             patch.object(runner, "_render_and_run_claude",
+                          return_value=(0, "## Review\nFine.\n\n`VERDICT: APPROVE`")), \
+             patch.object(runner, "_transition") as mock_transition:
+            assert runner.process_card("TEST-1") == "success"
+
+        mock_transition.assert_called_once_with("TEST-1", "reviewed")
+        review_calls = [c for c in calls if "review" in c]
+        assert review_calls and "--approve" in review_calls[0]
+        posted = adapter.add_comment.call_args[0][1]
+        assert posted.startswith("Code Review — Approved")
+        assert "VERDICT" not in posted
+
+    def test_missing_verdict_fails_without_review_marker(self, tmp_path):
+        runner, adapter = self._runner(tmp_path, format_thread([PR_OPENED]))
+        calls = []
+
+        def _fake(cmd, **kwargs):
+            calls.append(cmd)
+            return _review_subprocess_side_effect()(cmd, **kwargs)
+
+        with patch("sortafit.runners.review.subprocess.run", side_effect=_fake), \
+             patch.object(runner, "_render_and_run_claude",
+                          return_value=(0, "## Review\nI ran out of time.")), \
+             patch.object(runner, "_transition") as mock_transition:
+            assert runner.process_card("TEST-1") == "failed"
+
+        mock_transition.assert_not_called()
+        adapter.add_comment.assert_not_called()
+        assert not [c for c in calls if "review" in c or "comment" in c]
+
+
+class TestReviewReworkDetection:
+    def test_rework_after_review_triggers_rereview(self, tmp_path):
+        from sortafit.runners.review import ReviewRunner
+        thread = format_thread([
+            PR_OPENED,
+            f"Code Review — Changes Requested ({PR_URL})\n\nfix it",
+            f"PR updated: {PR_URL} — {REWORK_PUSHED} 2026-01-02 10:00 "
+            f"(PR description could not be updated)",
+        ])
+        adapter = MagicMock()
+        adapter.get_card_comments.return_value = thread
+        with patch("sortafit.runners.review.find_gh", return_value="gh"):
+            runner = ReviewRunner(_review_config(tmp_path), adapter)
+
+        with patch("sortafit.runners.review.subprocess.run",
+                   side_effect=_review_subprocess_side_effect()), \
+             patch.object(runner, "_render_and_run_claude",
+                          return_value=(0, "ok\n\nVERDICT: APPROVE")) as mock_claude, \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+        mock_claude.assert_called_once()
+
+
+class TestMergeConflictCommentDedupe:
+    def _conflicting(self, cmd, **kwargs):
+        if "view" in cmd and "mergeable" in " ".join(str(c) for c in cmd):
+            return MagicMock(returncode=0, stdout="CONFLICTING", stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    def _run(self, tmp_path, bodies):
+        from sortafit.runners.review import ReviewRunner
+        adapter = MagicMock()
+        adapter.get_card_comments.return_value = format_thread(bodies)
+        with patch("sortafit.runners.review.find_gh", return_value="gh"):
+            runner = ReviewRunner(_review_config(tmp_path), adapter)
+        with patch("sortafit.runners.review.subprocess.run", side_effect=self._conflicting):
+            assert runner.process_card("TEST-1") == "skipped"
+        return adapter
+
+    def test_first_detection_posts_comment(self, tmp_path):
+        adapter = self._run(tmp_path, [PR_OPENED])
+        adapter.add_comment.assert_called_once()
+        assert "merge conflicts" in adapter.add_comment.call_args[0][1]
+
+    def test_repeat_detection_does_not_repost(self, tmp_path):
+        adapter = self._run(tmp_path, [
+            PR_OPENED,
+            f"Sorta.Fit: PR has merge conflicts — resolve conflicts and push "
+            f"before review can proceed. PR: {PR_URL} (2026-01-01 10:05)",
+        ])
+        adapter.add_comment.assert_not_called()

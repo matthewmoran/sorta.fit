@@ -36,7 +36,8 @@ Documentation structure — use these sections where they make sense:
 Keep documentation concise, accurate, and useful. Match the tone and style of existing project docs.
 
 BRANCH NOTE:
-- ONLY commit and push to the feature branch: {{BRANCH_NAME}}
+- ONLY commit to the feature branch: {{BRANCH_NAME}}
+- Do NOT push — the runner pushes the branch itself after its safety checks
 - If anything goes wrong, stop immediately
 
 DOCUMENTATION OUTPUT RULES — generated docs must NEVER include:

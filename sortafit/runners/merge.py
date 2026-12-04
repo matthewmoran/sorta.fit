@@ -1,8 +1,13 @@
 """Sorta.Fit merge runner -- merges approved PRs and transitions cards to Done.
 
 Port of runners/merge.sh. Extracts PR URL -> checks APPROVED state ->
-merges via gh pr merge -> optional promotion PR to release branch.
-After merge, retargets child PRs in dependency chains.
+optional ``merge:pre-merge`` approval gate -> merges via gh pr merge ->
+optional promotion PR to release branch. After merge, retargets child PRs in
+dependency chains.
+
+A ``pre-merge`` approval is single-use: it is cleared once the merge
+succeeds. A rejection is re-requested when a human replies on the card after
+the rejection notice. A failed merge is reported once, not every cycle.
 """
 from __future__ import annotations
 
@@ -10,10 +15,14 @@ import json
 import re
 import subprocess
 
+from sortafit.comment_thread import last_bot_comment_matches
 from sortafit.events import log_event
 from sortafit.runners.base import BaseRunner
 from sortafit.runner_lib import check_pr_review_state, resolve_repo_for_card
 from sortafit.utils import extract_pr_url, find_gh, log_error, log_info, log_step, log_warn
+
+
+MERGE_FAILED_PREFIX = "Sorta.Fit merge failed"
 
 
 class MergeRunner(BaseRunner):
@@ -70,6 +79,7 @@ class MergeRunner(BaseRunner):
         # ``merge:pre-merge`` we pause before invoking ``gh pr merge``;
         # the card returns ``"skipped"`` so the next cycle re-checks.
         if self._is_gate_configured("pre-merge"):
+            self._reopen_answered_rejection(issue_key, comments)
             gate = self._check_approval_gate(
                 issue_key, "pre-merge", context_url=pr_url,
             )
@@ -77,6 +87,10 @@ class MergeRunner(BaseRunner):
                 return "skipped"
             if gate == "rejected":
                 return "failed"
+
+        # Real work starts here: send the one-per-card "picked up" notice
+        # before any merge / completion notice.
+        self._mark_card_started(issue_key)
 
         if self.config.dry_run:
             log_info(f"[DRY-RUN] Would merge {pr_url} with --{strategy}")
@@ -112,11 +126,15 @@ class MergeRunner(BaseRunner):
                 if result.returncode != 0:
                     merge_output = result.stdout + result.stderr
                     log_error(f"Merge failed for {issue_key}: {merge_output}")
-                    self.adapter.add_comment(
-                        issue_key,
-                        f"Sorta.Fit merge failed on {self._timestamp()}. "
-                        f"PR: {pr_url}. Error: {merge_output}",
-                    )
+                    self._last_failure_detail = merge_output.strip()[:500]
+                    if last_bot_comment_matches(comments, MERGE_FAILED_PREFIX, contains=pr_url):
+                        log_info(f"{issue_key}: merge failure already reported; not re-posting.")
+                    else:
+                        self.adapter.add_comment(
+                            issue_key,
+                            f"{MERGE_FAILED_PREFIX} on {self._timestamp()}. "
+                            f"PR: {pr_url}. Error: {merge_output}",
+                        )
                     return "failed"
             except Exception as exc:
                 log_error(f"Merge failed for {issue_key}: {exc}")
@@ -143,6 +161,8 @@ class MergeRunner(BaseRunner):
                 issue_key,
                 f"Merged by Sorta.Fit on {self._timestamp()}. PR: {pr_url} ({strategy})",
             )
+            # Approvals are single-use: the gated merge is done.
+            self._clear_approvals(issue_key)
 
         self._transition(issue_key, "merged")
 
@@ -166,6 +186,33 @@ class MergeRunner(BaseRunner):
             self._create_promotion_pr()
 
         return "success"
+
+    def _reopen_answered_rejection(self, issue_key: str, comments: str) -> None:
+        """Turn a rejected ``pre-merge`` decision back into a fresh request
+        when a human has replied on the card after the rejection notice."""
+        try:
+            from sortafit.approval_gate import human_replied_after_rejection
+            from sortafit.approval_store import clear, read_decision
+            record = read_decision(self.config.sorta_root, issue_key, "pre-merge")
+            if record is None or record.status != "rejected":
+                return
+            if human_replied_after_rejection(comments, "pre-merge"):
+                log_info(
+                    f"{issue_key}: pre-merge rejection answered on the card; "
+                    f"requesting a fresh approval."
+                )
+                clear(self.config.sorta_root, issue_key, "pre-merge")
+        except Exception as exc:  # noqa: BLE001 — failure-tolerant boundary
+            log_warn(f"Could not re-open pre-merge rejection for {issue_key}: {exc}")
+
+    def _clear_approvals(self, issue_key: str) -> None:
+        """Drop the card's stored gate decisions once the merge is done."""
+        try:
+            from sortafit.approval_store import clear
+            for checkpoint in ("pre-merge", "pre-pr"):
+                clear(self.config.sorta_root, issue_key, checkpoint)
+        except Exception as exc:  # noqa: BLE001
+            log_warn(f"Could not clear approval records for {issue_key}: {exc}")
 
     def _create_promotion_pr(self) -> None:
         """Create a promotion PR from base -> release branch if configured."""

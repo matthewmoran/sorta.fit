@@ -64,3 +64,60 @@ class TestReleaseNotesClaudeWorkDir:
             release_notes("v1.0", config=config, repo_path=explicit)
 
         assert mock_claude.call_args[0][2] == explicit
+
+
+class TestReleaseNotesSafety:
+    """Bug 17: BYOK key forwarded, safe temp files, bounded git call."""
+
+    def test_byok_key_is_passed_to_claude(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.anthropic_api_key = "test-key-do-not-use"
+        with patch("sortafit.runners.release_notes.subprocess.run") as mock_run, \
+             patch("sortafit.runners.release_notes.run_claude", return_value=0) as mock_claude:
+            mock_run.return_value = MagicMock(returncode=0, stdout="abc1234|Add feature", stderr="")
+            release_notes("v1.0", config=config)
+
+        assert mock_claude.call_args.kwargs["api_key"] == "test-key-do-not-use"
+
+    def test_git_log_has_a_timeout(self, tmp_path):
+        config = _make_config(tmp_path)
+        with patch("sortafit.runners.release_notes.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            release_notes("v1.0", config=config)
+        assert mock_run.call_args.kwargs.get("timeout")
+
+    def test_git_timeout_is_handled(self, tmp_path):
+        import subprocess as sp
+        config = _make_config(tmp_path)
+        with patch("sortafit.runners.release_notes.subprocess.run",
+                   side_effect=sp.TimeoutExpired(cmd="git", timeout=1)):
+            assert release_notes("v1.0", config=config) == ""
+
+    def test_uses_mkstemp_not_mktemp(self, tmp_path):
+        import tempfile as tf
+        config = _make_config(tmp_path)
+        with patch("sortafit.runners.release_notes.subprocess.run") as mock_run, \
+             patch("sortafit.runners.release_notes.run_claude", return_value=0), \
+             patch.object(tf, "mktemp", side_effect=AssertionError("mktemp is unsafe")):
+            mock_run.return_value = MagicMock(returncode=0, stdout="abc1234|Add feature", stderr="")
+            release_notes("v1.0", config=config)
+
+    def test_prompt_and_result_files_are_cleaned_up(self, tmp_path):
+        config = _make_config(tmp_path)
+        seen = {}
+
+        def _claude(prompt_file, result_file, work_dir, agent, api_key=""):
+            seen["prompt"] = prompt_file
+            seen["result"] = result_file
+            assert "Add feature" in prompt_file.read_text(encoding="utf-8")
+            result_file.write_text("## Notes\n- Added feature", encoding="utf-8")
+            return 0
+
+        with patch("sortafit.runners.release_notes.subprocess.run") as mock_run, \
+             patch("sortafit.runners.release_notes.run_claude", side_effect=_claude):
+            mock_run.return_value = MagicMock(returncode=0, stdout="abc1234|Add feature", stderr="")
+            notes = release_notes("v1.0", config=config)
+
+        assert "Added feature" in notes
+        assert not seen["prompt"].exists()
+        assert not seen["result"].exists()

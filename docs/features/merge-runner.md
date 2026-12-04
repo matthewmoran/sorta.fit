@@ -8,15 +8,9 @@ This runner is purely mechanical: it does not invoke Claude. It checks PR approv
 
 ## Usage
 
-### Running Standalone
-
-```bash
-bash runners/merge.sh
-```
-
 ### Adding to the Polling Loop
 
-Add `merge` to `RUNNERS_ENABLED` in `.env`:
+The runner is the `MergeRunner` class in `sortafit/runners/merge.py`. Runners are not run on their own; add `merge` to `RUNNERS_ENABLED` in `.env`:
 
 ```bash
 RUNNERS_ENABLED=refine,code,review,merge
@@ -44,13 +38,14 @@ Cards in the source lane (`RUNNER_MERGE_FROM`) are checked for an approved PR. I
 
 For each card in the source lane, the runner:
 
-1. **Extracts PR URL** from card comments using the same pattern as the review and bounce runners
+1. **Extracts PR URL** from Sorta's own card comments (`PR opened:`, `PR updated:`, ...), the same way as the review and bounce runners
 2. **Skips** cards with no PR URL (logged as info, not an error)
 3. **Checks approval status** via `gh pr view --json reviewDecision`. Falls back to checking the latest individual review if the top-level field is empty
 4. **Skips** cards whose PR is not approved
-5. **Merges** the PR using `gh pr merge` with the configured `MERGE_STRATEGY` (`--merge`, `--squash`, or `--rebase`)
-6. **On success**: adds a board comment with the merge timestamp, PR URL, and merge method, then transitions the card
-7. **On failure**: adds an error comment to the card and does not transition
+5. **Applies the pre-merge approval gate** when `merge:pre-merge` is configured (see below)
+6. **Merges** the PR using `gh pr merge` with the configured `MERGE_STRATEGY` (`--merge`, `--squash`, or `--rebase`)
+7. **On success**: adds a board comment with the merge timestamp, PR URL, and merge method, clears the card's stored approval-gate decisions, then transitions the card
+8. **On failure**: adds `Sorta.Fit merge failed on <time>. PR: <url>. Error: ...` to the card and does not transition. The card is retried every cycle, but the failure comment is posted only once: while Sorta's latest comment on the card is already the merge failure for the same PR, it is not posted again
 
 ### Dependency Chain Retargeting
 
@@ -66,7 +61,10 @@ Retarget failures are non-fatal — they are logged as warnings but do not preve
 
 ### Pre-Merge Approval Gate
 
-When `APPROVAL_GATES` includes `merge:pre-merge`, the runner pauses immediately before invoking `gh pr merge` and waits for an explicit human sign-off. The card stays in the source lane until somebody approves or rejects via card comment, chat reply, or the `sortafit approve` / `sortafit reject` CLI. See [Approval Gates](approval-gates.md) for the full flow and recording transports.
+When `APPROVAL_GATES` includes `merge:pre-merge`, the runner pauses immediately before invoking `gh pr merge` and waits for an explicit human sign-off. The card stays in the source lane until somebody approves or rejects — from the CLI (`sortafit approve` / `sortafit reject`) or by replying on the card with the secret approval code that was sent to Slack/Teams and the runner log. See [Approval Gates](approval-gates.md) for the full flow.
+
+- **Single use.** The approval is cleared once the merge succeeds (and whenever the bounce runner sends the card back for rework), so a later merge of reworked code asks again.
+- **Rejected?** The card fails each cycle without merging. To ask again, reply on the card after the `Sorta.Fit: pre-merge approval rejected — ...` notice (e.g. a `---` note saying what changed): the next cycle drops the rejection and posts a fresh request. `sortafit approve <CARD> pre-merge` overrides the rejection directly.
 
 ### Promotion PRs
 

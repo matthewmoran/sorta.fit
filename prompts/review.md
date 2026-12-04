@@ -49,10 +49,12 @@ If the PR looks good overall, say so. This review must be complete — anything 
 - Do not run git commands, check out branches, or run tests. Your only job is to review the diff above and provide feedback.
 - Start your output directly with the review content (e.g., "## PR Review: ..."). Do not include any preamble, thinking-out-loud, or narration before the review.
 
-After your review, output a verdict line on its own line at the very end:
+After your review, output a verdict line on its own line at the very end, as plain text (no backticks, bold, or other formatting):
 
-- If there are ANY Critical or Warning issues: `VERDICT: REQUEST_CHANGES`
-- If the PR has only Suggestions or no issues at all: `VERDICT: APPROVE`
+- If there are ANY Critical or Warning issues: VERDICT: REQUEST_CHANGES
+- If the PR has only Suggestions or no issues at all: VERDICT: APPROVE
+
+A review without this verdict line is discarded and the PR is reviewed again.
 
 Warnings are blocking. Only Suggestions are non-blocking.
 

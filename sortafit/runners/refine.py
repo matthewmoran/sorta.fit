@@ -2,11 +2,16 @@
 
 Port of runners/refine.sh. Simplest runner: fetch card -> optional type filter ->
 render refine.md -> run Claude -> update description -> add comment -> transition.
+
+A card already refined by Sorta ("Card refined by Sorta.Fit" comment) is
+skipped unless a human commented after that refinement (for example a ``---``
+answer to an open question). This keeps a card whose ``RUNNER_REFINE_TO`` is
+empty or unmapped -- so it stays in the lane -- from being re-refined every
+cycle, while still re-running when there is new input.
 """
 from __future__ import annotations
 
-from sortafit.config import Config
-from sortafit.events import log_event
+from sortafit.comment_thread import REFINED_MARKER, already_done
 from sortafit.runners.base import BaseRunner, ClaudeRateLimited
 from sortafit.utils import log_error, log_info, log_step, log_warn, matches_type_filter
 
@@ -40,9 +45,17 @@ class RefineRunner(BaseRunner):
             return "skipped"
 
         try:
+            full_comments = self.adapter.get_card_comments(issue_key)
             comments = self.adapter.get_card_comments(issue_key, for_prompt=True)
         except Exception:
             log_warn(f"Failed to fetch comments for {issue_key}. Skipping.")
+            return "skipped"
+
+        if already_done(full_comments, REFINED_MARKER):
+            log_info(
+                f"Skipping {issue_key}: already refined and nothing new since "
+                f"(add a comment, e.g. a `---` answer, to refine again)."
+            )
             return "skipped"
 
         log_step(f"Refining: {issue_key} -- {title}")
@@ -74,7 +87,7 @@ class RefineRunner(BaseRunner):
             self.adapter.update_description(issue_key, result)
             self.adapter.add_comment(
                 issue_key,
-                f"Card refined by Sorta.Fit on {self._timestamp()}. "
+                f"{REFINED_MARKER} on {self._timestamp()}. "
                 f"Review and move to Agent lane when ready.",
             )
 

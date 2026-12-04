@@ -122,6 +122,156 @@ class TestFirstEncounter:
         assert "Sorta.Fit-Reject" in body
 
 
+class TestApprovalCodeIsSecret:
+    """Anyone who can comment on the card must not be able to approve: the
+    secret approval code goes to chat + the runner log, never the card."""
+
+    def test_card_comment_never_contains_the_approval_code(self, tmp_path, capsys):
+        cfg = _config(tmp_path, slack_webhook_url=SLACK_URL)
+        adapter = _adapter()
+        with patch(
+            "sortafit.approval_gate.post_approval_request",
+            return_value=["slack"],
+        ) as mock_post:
+            check_gate(
+                cfg, adapter,
+                runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+            )
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        assert record.approval_code
+        assert record.approval_code != record.correlation_id
+        assert len(record.approval_code) >= 16
+        body = adapter.add_comment.call_args[0][1]
+        assert record.approval_code not in body
+        # The secret is delivered to the chat backend...
+        assert mock_post.call_args.kwargs["approval_code"] == record.approval_code
+        # ...and printed to the runner log.
+        out = capsys.readouterr()
+        assert record.approval_code in (out.out + out.err)
+
+    def test_code_not_in_events(self, tmp_path):
+        cfg = _config(tmp_path, slack_webhook_url=SLACK_URL)
+        with patch(
+            "sortafit.approval_gate.post_approval_request",
+            return_value=["slack"],
+        ):
+            check_gate(
+                cfg, _adapter(),
+                runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+            )
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        events = (tmp_path / ".sorta" / "events.jsonl").read_text(encoding="utf-8")
+        assert record.approval_code not in events
+
+    def test_no_webhook_comment_points_to_cli(self, tmp_path):
+        cfg = _config(tmp_path)  # no chat backend
+        adapter = _adapter()
+        check_gate(
+            cfg, adapter,
+            runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+        )
+        body = adapter.add_comment.call_args[0][1]
+        assert "sortafit approve TEST-1 pre-pr" in body
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        assert record.approval_code not in body
+
+    def test_quoting_the_public_correlation_id_does_not_approve(self, tmp_path):
+        cfg = _config(tmp_path)
+        _pending(tmp_path)
+        adapter = _adapter(comments="Sorta.Fit-Approve: abc12345")
+        result = check_gate(
+            cfg, adapter,
+            runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+        )
+        assert result == PENDING
+
+    def test_legacy_record_without_code_ignores_card_comments(self, tmp_path):
+        cfg = _config(tmp_path)
+        write_request(
+            tmp_path, "TEST-1", "pre-pr",
+            runner_name="code", correlation_id="abc12345",
+        )
+        adapter = _adapter(comments="Sorta.Fit-Approve: abc12345")
+        result = check_gate(
+            cfg, adapter,
+            runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+        )
+        assert result == PENDING
+
+
+class TestHeadShaPinning:
+    """A request is pinned to the commit that was shown for approval."""
+
+    def test_first_encounter_records_head_sha_and_context(self, tmp_path):
+        cfg = _config(tmp_path)
+        check_gate(
+            cfg, _adapter(),
+            runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+            head_sha="abc123", context={"branch": "claude/TEST-1-x"},
+        )
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        assert record.head_sha == "abc123"
+        assert record.context == {"branch": "claude/TEST-1-x"}
+
+    def test_approval_for_other_sha_becomes_new_request(self, tmp_path):
+        cfg = _config(tmp_path)
+        _pending(tmp_path, head_sha="old-sha")
+        from sortafit.approval_store import record_decision as record_dec
+        record_dec(tmp_path, "TEST-1", "pre-pr", status="approved", decided_by="cli")
+        adapter = _adapter()
+        result = check_gate(
+            cfg, adapter,
+            runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+            head_sha="new-sha",
+        )
+        assert result == PENDING
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        assert record.status == PENDING
+        assert record.head_sha == "new-sha"
+        assert record.approval_code != "s3cr3t-code"
+
+    def test_approval_for_same_sha_is_approved(self, tmp_path):
+        cfg = _config(tmp_path)
+        _pending(tmp_path, head_sha="same-sha")
+        from sortafit.approval_store import record_decision as record_dec
+        record_dec(tmp_path, "TEST-1", "pre-pr", status="approved", decided_by="cli")
+        result = check_gate(
+            cfg, _adapter(),
+            runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+            head_sha="same-sha",
+        )
+        assert result == APPROVED
+
+
+class TestHumanReplyAfterRejection:
+    def test_detects_reply_after_rejection_notice(self):
+        from sortafit.approval_gate import human_replied_after_rejection
+        from sortafit.comment_thread import format_thread
+        thread = format_thread([
+            "Sorta.Fit: pre-pr approval rejected — too risky",
+            "--- split the migration into its own PR first",
+        ])
+        assert human_replied_after_rejection(thread, "pre-pr") is True
+
+    def test_no_reply_after_rejection_notice(self):
+        from sortafit.approval_gate import human_replied_after_rejection
+        from sortafit.comment_thread import format_thread
+        thread = format_thread([
+            "--- earlier chatter",
+            "Sorta.Fit: pre-pr approval rejected — too risky",
+        ])
+        assert human_replied_after_rejection(thread, "pre-pr") is False
+
+    def test_other_checkpoint_notice_ignored(self):
+        from sortafit.approval_gate import human_replied_after_rejection
+        from sortafit.comment_thread import format_thread
+        thread = format_thread([
+            "Sorta.Fit: pre-merge approval rejected — later",
+            "--- reply",
+        ])
+        assert human_replied_after_rejection(thread, "pre-pr") is False
+
+
 class TestPendingDoesNotRePost:
     def test_subsequent_pending_does_not_repost(self, tmp_path):
         cfg = _config(tmp_path, slack_webhook_url=SLACK_URL)
@@ -142,14 +292,20 @@ class TestPendingDoesNotRePost:
         mock_post.assert_not_called()
 
 
+def _pending(tmp_path, code="s3cr3t-code", **kw):
+    """Write a pending request carrying a secret approval code."""
+    write_request(
+        tmp_path, "TEST-1", "pre-pr",
+        runner_name="code", correlation_id="abc12345",
+        approval_code=code, **kw,
+    )
+
+
 class TestApproveViaComment:
     def test_approve_via_card_comment(self, tmp_path):
         cfg = _config(tmp_path)
-        write_request(
-            tmp_path, "TEST-1", "pre-pr",
-            runner_name="code", correlation_id="abc12345",
-        )
-        adapter = _adapter(comments="Sorta.Fit-Approve: abc12345")
+        _pending(tmp_path)
+        adapter = _adapter(comments="Sorta.Fit-Approve: s3cr3t-code")
         result = check_gate(
             cfg, adapter,
             runner_name="code", card_key="TEST-1",
@@ -161,12 +317,9 @@ class TestApproveViaComment:
 
     def test_reject_via_card_comment_records_reason(self, tmp_path):
         cfg = _config(tmp_path)
-        write_request(
-            tmp_path, "TEST-1", "pre-pr",
-            runner_name="code", correlation_id="abc12345",
-        )
+        _pending(tmp_path)
         adapter = _adapter(
-            comments="Sorta.Fit-Reject: abc12345 not ready for review",
+            comments="Sorta.Fit-Reject: s3cr3t-code not ready for review",
         )
         result = check_gate(
             cfg, adapter,
@@ -178,12 +331,9 @@ class TestApproveViaComment:
         assert record.status == REJECTED
         assert "not ready" in record.reason
 
-    def test_unrelated_correlation_id_stays_pending(self, tmp_path):
+    def test_unrelated_code_stays_pending(self, tmp_path):
         cfg = _config(tmp_path)
-        write_request(
-            tmp_path, "TEST-1", "pre-pr",
-            runner_name="code", correlation_id="abc12345",
-        )
+        _pending(tmp_path)
         adapter = _adapter(comments="Sorta.Fit-Approve: someone-else")
         result = check_gate(
             cfg, adapter,
@@ -195,13 +345,10 @@ class TestApproveViaComment:
     def test_later_approve_overrides_earlier_reject(self, tmp_path):
         """Approver changes their mind: textually-last decision wins."""
         cfg = _config(tmp_path)
-        write_request(
-            tmp_path, "TEST-1", "pre-pr",
-            runner_name="code", correlation_id="abc12345",
-        )
+        _pending(tmp_path)
         comments = (
-            "Sorta.Fit-Reject: abc12345 wrong call\n"
-            "Sorta.Fit-Approve: abc12345"
+            "Sorta.Fit-Reject: s3cr3t-code wrong call\n"
+            "Sorta.Fit-Approve: s3cr3t-code"
         )
         adapter = _adapter(comments=comments)
         result = check_gate(
@@ -214,13 +361,10 @@ class TestApproveViaComment:
     def test_later_reject_overrides_earlier_approve(self, tmp_path):
         """Mirror case: a later reject overrides an earlier approve."""
         cfg = _config(tmp_path)
-        write_request(
-            tmp_path, "TEST-1", "pre-pr",
-            runner_name="code", correlation_id="abc12345",
-        )
+        _pending(tmp_path)
         comments = (
-            "Sorta.Fit-Approve: abc12345\n"
-            "Sorta.Fit-Reject: abc12345 actually no"
+            "Sorta.Fit-Approve: s3cr3t-code\n"
+            "Sorta.Fit-Reject: s3cr3t-code actually no"
         )
         adapter = _adapter(comments=comments)
         result = check_gate(
