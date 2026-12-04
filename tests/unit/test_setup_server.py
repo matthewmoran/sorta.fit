@@ -378,7 +378,7 @@ class TestTestAnthropicKeyEndpoint:
         assert status == 200
         assert payload["success"] is True
         assert payload["message"] == "ok"
-        mock_validate.assert_called_once_with("sk-ant-test-do-not-use")
+        mock_validate.assert_called_once_with("sk-ant-test-do-not-use", model=None)
 
     def test_returns_validator_failure(self, tmp_path, mocker):
         from sortafit.setup.server import _handle_test_anthropic_key
@@ -407,7 +407,7 @@ class TestTestAnthropicKeyEndpoint:
         )
         assert status == 200
         assert payload["success"] is True
-        mock_validate.assert_called_once_with("sk-ant-test-do-not-use")
+        mock_validate.assert_called_once_with("sk-ant-test-do-not-use", model=None)
 
 
 class TestLoadConfigPayload:
@@ -483,21 +483,31 @@ def _write_minimal_env(sorta_root: Path, extras: str = "") -> None:
 
 
 class TestValidateRepoLabel:
-    """Label validation rules: [a-z0-9_-]+."""
+    """Label validation matches the runtime: ``[A-Za-z0-9._-]+``."""
 
     @pytest.mark.parametrize(
         "label",
-        ["frontend", "back-end", "web_api", "v2", "a", "abc-123_xyz"],
+        ["frontend", "back-end", "web_api", "v2", "a", "abc-123_xyz",
+         "Frontend", "Web", "web.app", "x.y", "ABC"],
     )
     def test_accepts_valid_labels(self, label):
         assert _validate_repo_label(label) is True
 
     @pytest.mark.parametrize(
         "label",
-        ["", "Frontend", "back end", "web/api", "x.y", "back$end", "ABC"],
+        ["", "back end", "web/api", "back$end", "a=b", "a,b", "web\n"],
     )
     def test_rejects_invalid_labels(self, label):
         assert _validate_repo_label(label) is False
+
+    @pytest.mark.parametrize(
+        "label",
+        ["frontend", "Web", "web.app", "a-b_c", "", "back end", "web/api", "a=b"],
+    )
+    def test_same_rule_as_load_config(self, label):
+        """One shared pattern: a label the runner accepts never fails a save."""
+        from sortafit.config import TARGET_REPOS_LABEL_RE
+        assert _validate_repo_label(label) is bool(TARGET_REPOS_LABEL_RE.fullmatch(label))
 
 
 class TestValidateRepoPath:
@@ -751,6 +761,31 @@ class TestSaveConfigMultiRepo:
         status, resp = _handle_save_config(body, tmp_path)
         assert status == 400
         assert resp["success"] is False
+
+    def test_accepts_labels_the_runtime_accepts(self, tmp_path, test_git_repo):
+        """A hand-written ``Web`` / ``web.app`` label must not make every save 400."""
+        from sortafit.config import load_config
+
+        self._adapter_dir(tmp_path)
+        (tmp_path / "adapters" / "jira.config.sh").write_text("", encoding="utf-8")
+        registry = f"Web={test_git_repo},web.app={test_git_repo}"
+        env = {
+            "BOARD_ADAPTER": "jira",
+            "BOARD_DOMAIN": "test.atlassian.net",
+            "BOARD_API_TOKEN": "test-token-do-not-use",
+            "BOARD_PROJECT_KEY": "TEST",
+            "BOARD_EMAIL": "test@example.com",
+            "TARGET_REPO": str(test_git_repo),
+            "TARGET_REPOS": registry,
+            "DEFAULT_REPO": "Web",
+        }
+        status, resp = _handle_save_config(
+            {"adapter": "jira", "env": env, "adapterConfig": {}}, tmp_path,
+        )
+        assert status == 200, resp
+        config = load_config(tmp_path / ".env", tmp_path)
+        assert list(config.target_repos) == ["Web", "web.app"]
+        assert config.default_repo == "Web"
 
     def test_rejects_duplicate_labels(self, tmp_path):
         self._adapter_dir(tmp_path)
@@ -1249,7 +1284,25 @@ class TestSecretMasking:
             {"apiKey": server_mod.SECRET_MASK}, tmp_path,
         )
         assert payload["success"] is True
-        mock_validate.assert_called_once_with("sk-ant-test-do-not-use")
+        mock_validate.assert_called_once_with("sk-ant-test-do-not-use", model=None)
+
+    def test_test_anthropic_key_uses_validation_model_from_env(self, tmp_path, mocker):
+        """The wizard checks the key with the same model the runner would use."""
+        _write_env(tmp_path, _base_env(ANTHROPIC_VALIDATION_MODEL="claude-test-model-do-not-use"))
+        mock_validate = mocker.patch(
+            "sortafit.byok.validate_anthropic_key", return_value=(True, "ok"),
+        )
+        server_mod._handle_test_anthropic_key({"apiKey": "sk-ant-test-do-not-use"}, tmp_path)
+        mock_validate.assert_called_once_with(
+            "sk-ant-test-do-not-use", model="claude-test-model-do-not-use",
+        )
+
+    def test_test_anthropic_key_without_env_file_uses_default_model(self, tmp_path, mocker):
+        mock_validate = mocker.patch(
+            "sortafit.byok.validate_anthropic_key", return_value=(True, "ok"),
+        )
+        server_mod._handle_test_anthropic_key({"apiKey": "sk-ant-test-do-not-use"}, tmp_path)
+        mock_validate.assert_called_once_with("sk-ant-test-do-not-use", model=None)
 
 
 class TestSaveConfigRejectsInjection:
@@ -1424,6 +1477,71 @@ class TestSaveConfigKeepsWizardSettings:
         assert saved["MERGE_STRATEGY"] == "squash"
         assert saved["MAX_BOUNCES"] == "5"
         assert saved["GIT_RELEASE_BRANCH"] == "release"
+
+
+class TestSaveConfigDoesNotPinDefaults:
+    """Settings the wizard has no field for are written only once they are set.
+
+    Writing ``MERGE_STRATEGY=merge`` / ``MAX_BOUNCES=3`` into every wizard-made
+    ``.env`` pinned the defaults as local overrides, so team config sync could
+    never change them.
+    """
+
+    NO_UI_KEYS = {"MERGE_STRATEGY": "merge", "MAX_BOUNCES": "3"}
+
+    def _save(self, tmp_path, **env_extra):
+        status, resp = _handle_save_config(
+            {"adapter": "jira", "env": _base_env(**env_extra), "adapterConfig": {}},
+            tmp_path,
+        )
+        assert status == 200, resp
+        return resp, parse_env_file(tmp_path / ".env")
+
+    @pytest.mark.parametrize("key", sorted(NO_UI_KEYS))
+    def test_fresh_save_leaves_the_default_unpinned(self, tmp_path, key):
+        _resp, saved = self._save(tmp_path)
+        assert key not in saved
+        text = (tmp_path / ".env").read_text(encoding="utf-8")
+        # Still documented as a commented placeholder showing the default.
+        assert f"# {key}={self.NO_UI_KEYS[key]}" in text
+
+    @pytest.mark.parametrize("key", sorted(NO_UI_KEYS))
+    def test_value_already_in_env_is_kept_even_if_default(self, tmp_path, key):
+        _write_env(tmp_path, _base_env(**{key: self.NO_UI_KEYS[key]}))
+        _resp, saved = self._save(tmp_path)
+        assert saved[key] == self.NO_UI_KEYS[key]
+
+    def test_value_in_payload_is_written(self, tmp_path):
+        resp, saved = self._save(tmp_path, MERGE_STRATEGY="rebase", MAX_BOUNCES="4")
+        assert saved["MERGE_STRATEGY"] == "rebase"
+        assert saved["MAX_BOUNCES"] == "4"
+        assert "warning" not in resp
+
+    def test_blank_existing_value_is_not_pinned(self, tmp_path):
+        _write_env(tmp_path, _base_env(MERGE_STRATEGY=""))
+        _resp, saved = self._save(tmp_path)
+        assert "MERGE_STRATEGY" not in saved
+
+    def test_unmanaged_keys_are_still_preserved(self, tmp_path):
+        _write_env(tmp_path, _base_env(
+            TEAM_CONFIG_ENABLED="true", DOCS_DIR="documentation",
+        ))
+        _resp, saved = self._save(tmp_path)
+        assert saved["TEAM_CONFIG_ENABLED"] == "true"
+        assert saved["DOCS_DIR"] == "documentation"
+        assert "MERGE_STRATEGY" not in saved
+
+    def test_fresh_wizard_env_loads_with_runtime_defaults(self, tmp_path, test_git_repo):
+        from sortafit.config import Config, load_config
+
+        (tmp_path / "adapters").mkdir()
+        (tmp_path / "adapters" / "jira.config.sh").write_text("", encoding="utf-8")
+        self._save(tmp_path, TARGET_REPO=str(test_git_repo))
+        config = load_config(tmp_path / ".env", tmp_path)
+        assert config.merge_strategy == Config().merge_strategy
+        assert config.max_bounces == Config().max_bounces
+        assert "MERGE_STRATEGY" not in config.explicit_env_keys
+        assert "MAX_BOUNCES" not in config.explicit_env_keys
 
 
 # ── Wizard JavaScript (exercised with node when available) ──────────────
@@ -1614,6 +1732,45 @@ class TestLanePresetMatching:
         assert self._match(tmp_path, statuses) == ["", "", "", "", ""]
 
 
+_REPO_LABEL_CASES = [
+    "frontend", "Web", "web.app", "a-b_c", "V2", "", "back end", "web/api",
+    "a=b", "a,b", "back$end",
+]
+
+
+@needs_node
+class TestWizardRepoLabelRule:
+    """The wizard's label check is the runtime rule, so it never blocks a
+    label ``load_config`` accepts (or lets through one it rejects)."""
+
+    def test_js_rule_matches_load_config(self, tmp_path):
+        from sortafit.config import TARGET_REPOS_LABEL_RE
+
+        verdicts = _run_wizard_js(
+            tmp_path, ["isValidRepoLabel"],
+            "return " + json.dumps(_REPO_LABEL_CASES) + ".map(isValidRepoLabel);",
+        )
+        expected = [bool(TARGET_REPOS_LABEL_RE.fullmatch(l)) for l in _REPO_LABEL_CASES]
+        assert verdicts == expected
+
+
+class TestWizardRepoLabelSource:
+    def test_js_pattern_is_the_python_pattern(self):
+        from sortafit.config import TARGET_REPOS_LABEL_RE
+
+        match = re.search(r"var REPO_LABEL_RE = /(.+?)/;", _wizard_script())
+        assert match, "REPO_LABEL_RE not found in setup/index.html"
+        assert match.group(1) == TARGET_REPOS_LABEL_RE.pattern
+
+    def test_labels_are_not_lowercased(self):
+        """Labels name branches and worktrees verbatim; the wizard keeps case."""
+        match = re.search(
+            r"^  window\._wizRepoSet = function\(.*?^  \};$", _wizard_script(), re.M | re.S,
+        )
+        assert match, "window._wizRepoSet not found in setup/index.html"
+        assert "toLowerCase" not in match.group(0)
+
+
 class TestWizardMarkup:
     """Static checks on the wizard and dashboard pages."""
 
@@ -1753,6 +1910,19 @@ class TestMainEntryPoint:
         with pytest.raises(_Stop):
             server_mod.main()
         assert calls == ["utf8"]
+
+
+class TestDashboardEnabledFlag:
+    """``sortafit --dashboard`` reads DASHBOARD_ENABLED like Config does."""
+
+    @pytest.mark.parametrize("env,expected", [
+        ({}, True),
+        ({"DASHBOARD_ENABLED": ""}, True),
+        ({"DASHBOARD_ENABLED": "TRUE"}, True),
+        ({"DASHBOARD_ENABLED": "false"}, False),
+    ])
+    def test_blank_means_default_on(self, env, expected):
+        assert server_mod._dashboard_enabled(env) is expected
 
 
 class TestThreadedServer:

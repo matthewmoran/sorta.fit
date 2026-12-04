@@ -30,6 +30,13 @@ from urllib.parse import quote, unquote, urlparse, urlencode
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
+from sortafit.config import (
+    DEFAULT_RUNNERS_ENABLED,
+    TARGET_REPOS_LABEL_RE,
+    env_bool,
+    env_value,
+    runners_enabled_from_env,
+)
 from sortafit.dashboard_view import (
     derive_dashboard_state as _derive_dashboard_state,
     tail_jsonl as _tail_jsonl,
@@ -378,11 +385,10 @@ def _stop_runner_process(timeout: float = 10.0) -> bool:
 
 # ── Multi-repo helpers (SF-40) ─────────────────────────────────────────
 
-# Labels are restricted to lowercase ASCII alphanumerics, hyphen, and
-# underscore. Matches the convention documented in .env.example for
-# TARGET_REPOS keys; the wizard normalizes user input to lowercase before
-# it gets here.
-_REPO_LABEL_RE = re.compile(r"^[a-z0-9_-]+$")
+# Labels use the runtime rule (``sortafit.config.TARGET_REPOS_LABEL_RE``:
+# letters, digits, dot, underscore, hyphen) so a label the runner accepts --
+# e.g. a hand-written ``Web`` or ``web.app`` -- never makes a save fail.
+_REPO_LABEL_RE = TARGET_REPOS_LABEL_RE
 
 # Shell metacharacters that are unsafe to embed in a path even though the
 # server uses ``subprocess.run([...])`` (no shell). We reject them so the
@@ -394,10 +400,10 @@ _REPO_PATH_FORBIDDEN_CHARS = (
 
 
 def _validate_repo_label(label: str) -> bool:
-    """True iff ``label`` matches ``[a-z0-9_-]+``."""
+    """True iff ``label`` is a valid TARGET_REPOS label (``[A-Za-z0-9._-]+``)."""
     if not label:
         return False
-    return bool(_REPO_LABEL_RE.match(label))
+    return bool(_REPO_LABEL_RE.fullmatch(label))
 
 
 def _is_absolute_repo_path(path: str) -> bool:
@@ -809,7 +815,8 @@ def _handle_test_anthropic_key(body: dict, sorta_root: Path) -> tuple[int, dict]
     """POST /api/test-anthropic-key — validate an Anthropic API key.
 
     Delegates to sortafit.byok.validate_anthropic_key so the wizard and the
-    polling loop share identical validation logic.  The key is never echoed
+    polling loop share identical validation logic, including the
+    ``ANTHROPIC_VALIDATION_MODEL`` saved in .env.  The key is never echoed
     back in the response or logged. :data:`SECRET_MASK` means "the key saved
     in .env".
     """
@@ -819,10 +826,13 @@ def _handle_test_anthropic_key(body: dict, sorta_root: Path) -> tuple[int, dict]
     if not isinstance(api_key, str) or not api_key.strip():
         return 200, {"success": False, "message": "API key is empty"}
 
+    env = _parse_env_file(sorta_root / ".env")
+    model = env_value(env, "ANTHROPIC_VALIDATION_MODEL") or None
+
     try:
         from sortafit.byok import validate_anthropic_key
 
-        ok, message = validate_anthropic_key(api_key.strip())
+        ok, message = validate_anthropic_key(api_key.strip(), model=model)
         return 200, {"success": bool(ok), "message": message}
     except Exception as exc:
         # Log only the exception type to avoid any chance of leaking key
@@ -1251,7 +1261,7 @@ def _handle_save_config(body: dict, sorta_root: Path) -> tuple[int, dict]:
                     "success": False,
                     "message": (
                         f"Invalid repo label '{label}' "
-                        "(allowed: lowercase letters, digits, hyphen, underscore)"
+                        "(allowed: letters, digits, dot, hyphen, underscore)"
                     ),
                 }
             if label in seen_labels:
@@ -1284,6 +1294,16 @@ def _handle_save_config(body: dict, sorta_root: Path) -> tuple[int, dict]:
         if key in env:
             return env[key]
         return existing.get(key, default)
+
+    def only_if_set(key: str, default: str) -> str:
+        """``KEY=value`` for a setting the wizard has no field for, written
+        only once it has a value (payload or .env). Otherwise a commented
+        ``# KEY=default`` placeholder, so the wizard never pins the default
+        as a local override that team config sync could not change."""
+        value = v(key).strip()
+        if value:
+            return f"{key}={_quote_env_value(value)}"
+        return f"# {key}={default}"
 
     try:
         q = _quote_env_value
@@ -1348,11 +1368,11 @@ MAX_CARDS_DOCUMENTER={q(v('MAX_CARDS_DOCUMENTER', '5'))}
 # Parallel card processing (cards processed concurrently by worktree runners)
 MAX_CONCURRENT_CARDS={q(v('MAX_CONCURRENT_CARDS', '1'))}
 
-# Merge strategy: merge, squash, or rebase
-MERGE_STRATEGY={q(v('MERGE_STRATEGY', 'merge'))}
+# Merge strategy: merge, squash, or rebase (default: merge)
+{only_if_set('MERGE_STRATEGY', 'merge')}
 
 # Comma-separated list of runners to run
-RUNNERS_ENABLED={q(v('RUNNERS_ENABLED', 'refine,code'))}
+RUNNERS_ENABLED={q(v('RUNNERS_ENABLED', DEFAULT_RUNNERS_ENABLED))}
 
 # =============================================================================
 # Claude Agent Configuration
@@ -1407,7 +1427,8 @@ RUNNER_DOCUMENTER_FROM={q(v('RUNNER_DOCUMENTER_FROM'))}
 RUNNER_DOCUMENTER_TO={q(v('RUNNER_DOCUMENTER_TO'))}
 RUNNER_DOCUMENTER_AGENT={q(v('RUNNER_DOCUMENTER_AGENT'))}
 
-MAX_BOUNCES={q(v('MAX_BOUNCES', '3'))}
+# Bounces before a card is escalated to a human (default: 3)
+{only_if_set('MAX_BOUNCES', '3')}
 
 RUNNER_REVIEW_TO_REJECTED={q(v('RUNNER_REVIEW_TO_REJECTED'))}
 
@@ -1617,8 +1638,9 @@ def _handle_dashboard(body: dict, sorta_root: Path) -> tuple[int, dict]:
     statuses_list, _ = _load_board_statuses(sorta_root, env)
     status_names: dict[str, str] = {s["id"]: s["name"] for s in statuses_list}
 
-    runners_enabled_str = env.get("RUNNERS_ENABLED", "")
-    runner_names = [r.strip() for r in runners_enabled_str.split(",") if r.strip()]
+    # Same default as the runner (Config.runners_enabled); nothing is
+    # enabled before Sorta.Fit has been configured at all.
+    runner_names = runners_enabled_from_env(env) if env_path.exists() else []
 
     enabled_runners: list[dict] = []
     for name in runner_names:
@@ -2170,13 +2192,12 @@ def _handle_analytics(body: dict, sorta_root: Path) -> tuple[int, dict]:
 
     analytics = _compute_analytics(events, card_key=card_key, cycle_limit=cycle_limit)
 
-    # Include runner order from .env so the frontend can sort by it
+    # Include runner order from .env so the frontend can sort by it (same
+    # default as the runner when RUNNERS_ENABLED is missing or blank).
     env_path = sorta_root / ".env"
     runner_order: list[str] = []
     if env_path.exists():
-        from sortafit.config import parse_env_file
-        env = parse_env_file(env_path)
-        runner_order = [r.strip() for r in env.get("RUNNERS_ENABLED", "").split(",") if r.strip()]
+        runner_order = runners_enabled_from_env(_parse_env_file(env_path))
     analytics["runner_order"] = runner_order
 
     return 200, {"success": True, "analytics": analytics}
@@ -3194,6 +3215,12 @@ def create_server(address: tuple[str, int]) -> http.server.ThreadingHTTPServer:
 
 # ── Server entry point ─────────────────────────────────────────────────
 
+def _dashboard_enabled(env: dict[str, str]) -> bool:
+    """``DASHBOARD_ENABLED`` parsed exactly like ``Config.dashboard_enabled``
+    (default on; a blank value means the default)."""
+    return env_bool(env, "DASHBOARD_ENABLED", True)
+
+
 def main(dashboard_only: bool = False) -> None:
     """Start the setup wizard HTTP server.
 
@@ -3215,8 +3242,7 @@ def main(dashboard_only: bool = False) -> None:
     # default and parsing as Config.dashboard_enabled) so an incomplete
     # config does not block the dashboard from starting.
     if dashboard_only:
-        dashboard_env = _parse_env_file(sorta_root / ".env")
-        if dashboard_env.get("DASHBOARD_ENABLED", "true").lower() != "true":
+        if not _dashboard_enabled(_parse_env_file(sorta_root / ".env")):
             print(
                 "The local dashboard is disabled (DASHBOARD_ENABLED=false in .env).",
                 file=sys.stderr,

@@ -24,10 +24,12 @@ Key design points:
   team server / companion tokens, `target_repo`, the multi-repo registry, and
   the cloud companion settings themselves are **never** overridable from the
   cloud.
-- **Local `.env` always wins** — Every key the operator wrote in their own
-  `.env` file is recorded in `Config.explicit_env_keys`. Cloud values for
-  those keys are skipped and reported as `skipped_locally` in the sync
-  result. Operators never lose a deliberate local override.
+- **Local `.env` always wins** — Every key the operator gave a non-blank
+  value in their own `.env` file is recorded in `Config.explicit_env_keys`.
+  Cloud values for those keys are skipped and reported as `skipped_locally`
+  in the sync result. Operators never lose a deliberate local override. A
+  blank `KEY=` means "use the default", so it is *not* an override and the
+  team value applies.
 - **Single opt-in switch** — the sync module checks one boolean,
   `team_config_enabled` (from `TEAM_CONFIG_ENABLED`), plus the presence of the
   companion URL and token. Nothing else needs to be enabled.
@@ -105,15 +107,26 @@ try:
 
 ### Local override semantics
 
-Sorta.Fit records the set of keys actually present in your local `.env` on
-`Config.explicit_env_keys` (a `frozenset[str]`). When the cloud payload
+Sorta.Fit records the set of keys your local `.env` gives a non-blank value
+on `Config.explicit_env_keys` (a `frozenset[str]`). When the cloud payload
 contains a key whose `.env` form (uppercase attribute name, e.g.
 `runner_refine_from` → `RUNNER_REFINE_FROM`) is in that set, the cloud value
 is skipped. This makes the precedence rule explicit:
 
-1. Local `.env` value (if the key is present in the file at all)
+1. Local `.env` value (if the key has a non-blank value in the file)
 2. Cloud companion value (allowlisted attributes only)
 3. `Config` dataclass default
+
+A blank line such as `RUNNER_CODE_AGENT=` or `DEPS_DONE_STATUSES=` means "use
+the default" everywhere in `.env`, so it does not block the team value. This
+matters for `.env` files written by the setup wizard, which writes every lane,
+agent and dependency setting on each save (many of them blank). The wizard
+also leaves the settings it has no field for — `MERGE_STRATEGY` and
+`MAX_BOUNCES` — as commented `# KEY=default` lines until they are given a
+value, so a wizard save never pins those defaults locally. Values the wizard
+does write from its own fields (lanes, `MAX_CARDS_*`, poll intervals, and so
+on) are local overrides; to let the team config set one of them, blank or
+remove that line in `.env` (a later wizard save writes it again).
 
 ### Reverting removed keys
 

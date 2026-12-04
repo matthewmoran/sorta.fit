@@ -228,6 +228,111 @@ class TestDepsDoneStatusesFallback:
         assert "DEPS_DONE_STATUSES" not in capsys.readouterr().err
 
 
+class TestBlankValueUsesDefault:
+    """``KEY=`` (blank) means "use the default", as ``.env.example`` promises.
+
+    Covers every setting whose default is not empty: a blank line written by
+    the wizard or left in a hand-edited ``.env`` must not silently switch a
+    feature off (``PERMISSION_PRECHECK=``) or empty a required value
+    (``GIT_BASE_BRANCH=``).
+    """
+
+    def _load_with(self, test_env, test_git_repo, extra):
+        env = _write_valid_env(test_env, str(test_git_repo))
+        env.write_text(env.read_text().rstrip() + "\n" + extra)
+        return load_config(env, test_env)
+
+    BOOLEAN_KEYS = [
+        # default true
+        "PERMISSION_PRECHECK", "BYOK_USAGE_TRACKING_ENABLED",
+        "TEAM_ANALYTICS_ENABLED", "DASHBOARD_ENABLED", "PROMPT_VERSIONING",
+        "SMART_RETRY", "CONFLICT_PREVENTION", "TEAM_DASHBOARD_ENABLED",
+        # default false
+        "DEPS_CHECK_ENABLED", "DEPS_CHAIN_ENABLED", "DEPS_CHECK_PARENTS",
+        "DRY_RUN", "TEAM_CONFIG_ENABLED", "PARALLEL_QUEUE_ENABLED",
+        "QUEUE_VERBOSE_LOGGING",
+    ]
+
+    @pytest.mark.parametrize("key", BOOLEAN_KEYS)
+    @pytest.mark.parametrize("blank", ["", '"  "'])
+    def test_blank_boolean_uses_default(self, test_env, test_git_repo, key, blank):
+        config = self._load_with(test_env, test_git_repo, f"{key}={blank}\n")
+        attr = key.lower()
+        assert getattr(config, attr) is getattr(Config(), attr)
+
+    @pytest.mark.parametrize("key", BOOLEAN_KEYS)
+    def test_explicit_boolean_still_wins(self, test_env, test_git_repo, key):
+        attr = key.lower()
+        flipped = "false" if getattr(Config(), attr) else "true"
+        config = self._load_with(test_env, test_git_repo, f"{key}={flipped}\n")
+        assert getattr(config, attr) is (flipped == "true")
+
+    @pytest.mark.parametrize("key,default", [
+        ("GIT_BASE_BRANCH", "main"),
+        ("MERGE_STRATEGY", "merge"),
+        ("DOCS_DIR", "docs"),
+        ("DOCS_ORGANIZE_BY", "feature"),
+        ("EVENT_LOGGING", "on"),
+        ("DEPS_COMMENT_MODE", "first"),
+    ])
+    def test_blank_string_uses_default(self, test_env, test_git_repo, key, default):
+        config = self._load_with(test_env, test_git_repo, f"{key}=\n")
+        attr = key.lower()
+        assert getattr(Config(), attr) == default
+        assert getattr(config, attr) == default
+
+    def test_blank_triage_filter_means_all_types(self, test_env, test_git_repo):
+        """An empty type filter has always meant "triage every card type"
+        (``matches_type_filter`` matches everything for ""), so a blank
+        RUNNER_TRIAGE_FILTER_TYPE keeps that meaning; only an absent key uses
+        the ``Bug`` default."""
+        assert self._load_with(test_env, test_git_repo, "").runner_triage_filter_type == "Bug"
+        config = self._load_with(test_env, test_git_repo, "RUNNER_TRIAGE_FILTER_TYPE=\n")
+        assert config.runner_triage_filter_type == ""
+
+    def test_blank_event_logging_keeps_events_on(self, test_env, test_git_repo):
+        config = self._load_with(test_env, test_git_repo, "EVENT_LOGGING=\n")
+        assert config.event_logging == "on"
+        config = self._load_with(test_env, test_git_repo, "EVENT_LOGGING=off\n")
+        assert config.event_logging == "off"
+
+    def test_explicit_string_still_wins(self, test_env, test_git_repo):
+        config = self._load_with(
+            test_env, test_git_repo,
+            "MERGE_STRATEGY=squash\nDOCS_DIR=documentation\nDEPS_COMMENT_MODE=never\n",
+        )
+        assert config.merge_strategy == "squash"
+        assert config.docs_dir == "documentation"
+        assert config.deps_comment_mode == "never"
+
+    def test_blank_runners_enabled_uses_default(self, test_env, test_git_repo):
+        config = self._load_with(test_env, test_git_repo, "RUNNERS_ENABLED=\n")
+        assert config.runners_enabled == ["refine", "code"]
+        assert config.runners_enabled == Config().runners_enabled
+
+    def test_runners_enabled_default_is_shared(self):
+        """The dashboard reads the same default the runner uses."""
+        from sortafit.config import DEFAULT_RUNNERS_ENABLED, runners_enabled_from_env
+        assert runners_enabled_from_env({}) == Config().runners_enabled
+        assert runners_enabled_from_env({"RUNNERS_ENABLED": ""}) == Config().runners_enabled
+        assert DEFAULT_RUNNERS_ENABLED.split(",") == Config().runners_enabled
+        assert runners_enabled_from_env({"RUNNERS_ENABLED": " merge , review "}) == [
+            "merge", "review",
+        ]
+
+    # QUEUE_PRIORITY_LABELS= is the documented exception (an empty list turns
+    # label scoring off): see TestQueueConfig.
+
+    def test_env_bool_helper(self):
+        from sortafit.config import env_bool
+        assert env_bool({}, "X", True) is True
+        assert env_bool({"X": ""}, "X", True) is True
+        assert env_bool({"X": "  "}, "X", False) is False
+        assert env_bool({"X": "TRUE"}, "X", False) is True
+        assert env_bool({"X": "false"}, "X", True) is False
+        assert env_bool({"X": "nonsense"}, "X", True) is False
+
+
 class TestGitBashPathConversion:
     def test_converted_on_windows(self):
         from sortafit.config import _git_bash_to_windows
@@ -305,6 +410,55 @@ class TestEnvExample:
         for key in ("MAX_CARDS_REFINE", "MAX_CARDS_CODE", "MAX_SKIP_RETRIES",
                     "MAX_BOUNCES", "MAX_CONFLICT_BOUNCES", "MAX_CARDS_DOCUMENTER"):
             assert _parse_int(env, key, -1, minimum=0) >= 0, key
+
+    def test_every_key_load_config_reads_is_documented(self, test_env, test_git_repo):
+        """Each setting ``load_config`` reads has a ``KEY=`` or ``# KEY=`` line."""
+        import re
+        from pathlib import Path
+
+        from sortafit import config as config_mod
+
+        read: set[str] = set()
+
+        class RecordingEnv(dict):
+            def get(self, key, default=None):
+                read.add(key)
+                return super().get(key, default)
+
+            def __getitem__(self, key):
+                read.add(key)
+                return super().__getitem__(key)
+
+        env_path = _write_valid_env(test_env, str(test_git_repo))
+        parsed = parse_env_file(env_path)
+        with patch.object(config_mod, "parse_env_file", lambda _path: RecordingEnv(parsed)):
+            load_config(env_path, test_env)
+
+        assert "RUNNER_REVIEW_TO_REJECTED" in read
+        text = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        undocumented = sorted(
+            key for key in read
+            if not re.search(rf"^#?\s*{re.escape(key)}=", text, re.M)
+        )
+        assert undocumented == []
+
+    @pytest.mark.parametrize("key,default", [
+        ("DASHBOARD_ENABLED", "true"),
+        ("PROMPT_VERSIONING", "true"),
+        ("SMART_RETRY", "true"),
+        ("RUNNER_TRIAGE_FILTER_TYPE", "Bug"),
+    ])
+    def test_newly_documented_defaults_match_code(self, key, default):
+        """The example line for these settings shows the code default."""
+        import re
+        from pathlib import Path
+
+        text = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        match = re.search(rf"^#?\s*{key}=(.*)$", text, re.M)
+        assert match, key
+        assert match.group(1).strip() == default
+        attr_default = getattr(Config(), key.lower())
+        assert str(attr_default).lower() == default.lower()
 
 
 class TestUnusedConfigRemoved:

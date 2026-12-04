@@ -168,6 +168,71 @@ class TestLocalOverridesWin:
         assert "merge_strategy" in result.overridden
 
 
+class TestWizardWrittenEnv:
+    """A wizard-made ``.env`` must leave room for team defaults.
+
+    The wizard writes ~50 keys on every save, many of them blank
+    (``RUNNER_*_AGENT=``, ``DEPS_DONE_STATUSES=``, ``CLAUDE_AGENT=``). Blank
+    means "use the default", so those must not count as local overrides, and
+    settings the wizard has no field for (``MERGE_STRATEGY``, ``MAX_BOUNCES``)
+    must not be pinned to their defaults.
+    """
+
+    @responses.activate
+    def test_team_values_fill_blank_and_unset_wizard_keys(self, test_env, test_git_repo):
+        from sortafit.config import load_config
+        from sortafit.setup.server import _handle_save_config
+
+        (test_env / ".env").write_text(
+            "TEAM_CONFIG_ENABLED=true\n"
+            f"CLOUD_COMPANION_URL={COMPANION_HOST}\n"
+            f"CLOUD_COMPANION_TOKEN={TOKEN}\n",
+            encoding="utf-8",
+        )
+        (test_env / "adapters" / "jira.config.sh").write_text("", encoding="utf-8")
+        wizard_env = {
+            "BOARD_ADAPTER": "jira",
+            "BOARD_DOMAIN": "test.atlassian.net",
+            "BOARD_API_TOKEN": "test-token-do-not-use",
+            "BOARD_PROJECT_KEY": "TEST",
+            "BOARD_EMAIL": "test@example.com",
+            "TARGET_REPO": str(test_git_repo),
+            "RUNNERS_ENABLED": "refine,code",
+            "RUNNER_CODE_FROM": "10001",
+            "RUNNER_CODE_AGENT": "",
+            "CLAUDE_AGENT": "",
+            "DEPS_DONE_STATUSES": "",
+        }
+        status, resp = _handle_save_config(
+            {"adapter": "jira", "env": wizard_env, "adapterConfig": {}}, test_env,
+        )
+        assert status == 200, resp
+
+        cfg = load_config(test_env / ".env", test_env)
+        assert cfg.team_config_enabled is True
+
+        responses.add(responses.GET, ENDPOINT, json={
+            "merge_strategy": "squash",
+            "max_bounces": 5,
+            "runner_code_agent": "team-coder",
+            "claude_agent": "team-agent",
+            "deps_done_statuses": "10002",
+            "runner_code_from": "99999",
+        }, status=200)
+        result = sync_team_config(cfg)
+
+        assert result.ok is True
+        assert set(result.overridden) == {
+            "merge_strategy", "max_bounces", "runner_code_agent",
+            "claude_agent", "deps_done_statuses",
+        }
+        assert result.skipped_locally == ["runner_code_from"]
+        assert cfg.merge_strategy == "squash"
+        assert cfg.max_bounces == 5
+        assert cfg.runner_code_agent == "team-coder"
+        assert cfg.runner_code_from == "10001"
+
+
 class TestProtectedKeys:
     @responses.activate
     def test_board_credentials_never_synced(self, tmp_path):

@@ -79,7 +79,7 @@ cp .env.example .env
 
 Open `.env` in your editor and configure the following variables.
 
-Each line is `KEY=value`. Values may be wrapped in `"double"` or `'single'` quotes, and anything after ` #` (a space, then a hash) on an unquoted value is treated as a comment — so `POLL_INTERVAL_ACTIVE=300  # 5 minutes` works, and a value that itself contains ` #` must be quoted. A blank value (`KEY=`) means "use the default". Numeric settings must be whole numbers; anything else stops startup with a one-line error naming the setting. Files saved by Windows PowerShell (UTF-8 with BOM, CRLF line endings) are fine.
+Each line is `KEY=value`. Values may be wrapped in `"double"` or `'single'` quotes, and anything after ` #` (a space, then a hash) on an unquoted value is treated as a comment — so `POLL_INTERVAL_ACTIVE=300  # 5 minutes` works, and a value that itself contains ` #` must be quoted. A blank value (`KEY=`) means "use the default" — for example `GIT_BASE_BRANCH=` is `main` and `PERMISSION_PRECHECK=` stays on (the one exception is `QUEUE_PRIORITY_LABELS=`, which turns priority-label scoring off). Numeric settings must be whole numbers; anything else stops startup with a one-line error naming the setting. Files saved by Windows PowerShell (UTF-8 with BOM, CRLF line endings) are fine.
 
 ### Required Variables
 
@@ -103,7 +103,7 @@ Each line is `KEY=value`. Values may be wrapped in `"double"` or `'single'` quot
 | `MAX_CARDS_CODE` | `2` | Maximum cards to implement per cycle |
 | `RUNNERS_ENABLED` | `refine,code` | Comma-separated list of runners to run |
 | `TARGET_REPO` | (current git root) | Absolute path to the repository sorta.fit operates on. Always required. Used as the single-repo fallback when `TARGET_REPOS` is empty |
-| `TARGET_REPOS` | (empty) | Multi-repo registry: comma-separated `label=path` pairs (e.g. `frontend=/abs/path,backend=/abs/path`). See [Multi-Repo Routing](features/multi-repo-routing.md) |
+| `TARGET_REPOS` | (empty) | Multi-repo registry: comma-separated `label=path` pairs (e.g. `frontend=/abs/path,backend=/abs/path`). Labels use letters, digits, `.`, `_` and `-`. See [Multi-Repo Routing](features/multi-repo-routing.md) |
 | `DEFAULT_REPO` | (empty) | Registry key used when a card has no `repo:` label. Must match a key in `TARGET_REPOS` |
 | `MERGE_STRATEGY` | `merge` | How to merge PRs: `merge`, `squash`, or `rebase` |
 | `GIT_RELEASE_BRANCH` | (empty) | Release branch for promotion PRs after merge |
@@ -119,6 +119,9 @@ Each line is `KEY=value`. Values may be wrapped in `"double"` or `'single'` quot
 | `DEPS_DONE_STATUSES` | (falls back to `RUNNER_MERGE_TO` when missing or blank) | Comma-separated status IDs considered "done" for dependency resolution |
 | `DEPS_COMMENT_MODE` | `first` | Board comment behavior for blocked cards: `first`, `always`, or `never` |
 | `DEPS_CHECK_PARENTS` | `false` | Whether parent links are treated as blocking dependencies |
+| `DASHBOARD_ENABLED` | `true` | Set to `false` to stop the [local dashboard](features/local-dashboard.md) (`sortafit --dashboard`) from starting |
+| `PROMPT_VERSIONING` | `true` | Snapshot each runner's prompt when it changes so it can be [rolled back](features/prompt-versioning.md) |
+| `SMART_RETRY` | `true` | After a bounce, rework the card with the per-category retry prompt |
 
 ### Jira-Specific Notes
 

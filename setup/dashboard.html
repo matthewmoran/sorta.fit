@@ -788,6 +788,7 @@ h1 {
     document.getElementById('view-team-analytics').classList.toggle('hidden', tab !== 'team-analytics');
     document.getElementById('view-rawlogs').classList.toggle('hidden', tab !== 'rawlogs');
     document.getElementById('view-byok').classList.toggle('hidden', tab !== 'byok');
+    if (tab === 'events') resetAndFetch();
     if (tab === 'rawlogs') fetchRawLogs();
     if (tab === 'analytics') fetchAnalytics();
     if (tab === 'team-analytics') fetchTeamAnalytics();

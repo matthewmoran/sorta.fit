@@ -1,5 +1,8 @@
 """Unit tests for dashboard API endpoints and helpers (SF-21, SF-22)."""
 import json
+import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -289,6 +292,19 @@ class TestHandleDashboard:
         status, data = _handle_dashboard({}, tmp_path)
         assert status == 200
         assert len(data["recent_events"]) <= 50
+
+    @pytest.mark.parametrize("line", ["", "RUNNERS_ENABLED=\n"])
+    def test_enabled_runners_default_matches_the_runner(self, tmp_path, line):
+        """No (or a blank) RUNNERS_ENABLED shows what the runner will run."""
+        from sortafit.config import Config
+
+        (tmp_path / ".env").write_text("BOARD_ADAPTER=jira\n" + line, encoding="utf-8")
+        _status, data = _handle_dashboard({}, tmp_path)
+        assert [r["name"] for r in data["enabled_runners"]] == Config().runners_enabled
+
+    def test_no_env_file_lists_no_runners(self, tmp_path):
+        _status, data = _handle_dashboard({}, tmp_path)
+        assert data["enabled_runners"] == []
 
 
 # ── _handle_events ────────────────────────────────────────────────────
@@ -798,6 +814,23 @@ class TestHandleAnalytics:
         assert status == 200
         assert data["analytics"]["card_journey"]["card_key"] == ""
 
+    @pytest.mark.parametrize("line", ["", "RUNNERS_ENABLED=\n"])
+    def test_runner_order_default_matches_the_runner(self, tmp_path, line):
+        from sortafit.config import Config
+
+        (tmp_path / ".env").write_text("BOARD_ADAPTER=jira\n" + line, encoding="utf-8")
+        _status, data = _handle_analytics({}, tmp_path)
+        assert data["analytics"]["runner_order"] == Config().runners_enabled
+
+    def test_runner_order_from_env(self, tmp_path):
+        (tmp_path / ".env").write_text("RUNNERS_ENABLED=merge, review\n", encoding="utf-8")
+        _status, data = _handle_analytics({}, tmp_path)
+        assert data["analytics"]["runner_order"] == ["merge", "review"]
+
+    def test_runner_order_empty_without_env_file(self, tmp_path):
+        _status, data = _handle_analytics({}, tmp_path)
+        assert data["analytics"]["runner_order"] == []
+
 
 # ── _derive_byok_usage_state (SF-45) ───────────────────────────────────
 
@@ -1021,6 +1054,99 @@ class TestHandleByokUsage:
             Path(__file__).resolve().parents[2] / "setup" / "dashboard.html"
         ).read_text(encoding="utf-8")
         assert "configured === false" in html
+
+
+# ── Dashboard page script (run under node with a stub DOM) ─────────────
+
+
+_NODE = shutil.which("node")
+_DASHBOARD_PAGE = Path(__file__).resolve().parents[2] / "setup" / "dashboard.html"
+
+# Just enough DOM for the page script to load and switch tabs. ``fetch``
+# records the URL and never resolves, so nothing renders.
+_DOM_STUB = r"""
+var fetched = [];
+function makeEl(id, attrs) {
+  return {
+    id: id, attrs: attrs || {}, style: {}, dataset: {}, listeners: {},
+    innerHTML: '', textContent: '', value: '', checked: false,
+    content: 'test-session-token-do-not-use',
+    classList: {
+      toggle: function() {}, add: function() {}, remove: function() {},
+      contains: function() { return false; }
+    },
+    addEventListener: function(type, fn) {
+      (this.listeners[type] = this.listeners[type] || []).push(fn);
+    },
+    getAttribute: function(name) {
+      return this.attrs[name] === undefined ? null : this.attrs[name];
+    },
+    setAttribute: function(name, value) { this.attrs[name] = value; },
+    appendChild: function() {}, replaceChildren: function() {},
+    querySelector: function() { return null; },
+    querySelectorAll: function() { return []; }
+  };
+}
+var elements = {};
+var tabs = ['analytics', 'team-analytics', 'events', 'rawlogs', 'byok'].map(function(t) {
+  var el = makeEl('tab-' + t, { 'data-tab': t });
+  elements[el.id] = el;
+  return el;
+});
+var document = {
+  getElementById: function(id) { return elements[id] || (elements[id] = makeEl(id)); },
+  querySelector: function() { return makeEl('meta'); },
+  querySelectorAll: function(sel) { return sel === '.tab-btn' ? tabs : []; },
+  createElement: function(tag) { return makeEl(tag); },
+  addEventListener: function() {}
+};
+var window = { location: { pathname: '/dashboard' } };
+function fetch(url) { fetched.push(url); return new Promise(function() {}); }
+"""
+
+
+def _click_dashboard_tab(tmp_path, tab: str) -> dict:
+    """Load the dashboard script, click ``tab``; return the URLs fetched."""
+    html = _DASHBOARD_PAGE.read_text(encoding="utf-8")
+    page_script = "\n".join(re.findall(r"<script>(.*?)</script>", html, re.S))
+    harness = (
+        _DOM_STUB
+        + page_script
+        + "\nvar onLoad = fetched.slice();\n"
+        + "var tab = tabs.filter(function(t) { return t.attrs['data-tab'] === "
+        + json.dumps(tab) + "; })[0];\n"
+        + "(tab.listeners.click || []).forEach(function(fn) { fn.call(tab); });\n"
+        + "console.log(JSON.stringify({onLoad: onLoad, onClick: fetched.slice(onLoad.length)}));\n"
+    )
+    path = tmp_path / "dashboard_under_test.js"
+    path.write_text(harness, encoding="utf-8")
+    result = subprocess.run(
+        [_NODE, str(path)], capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.skipif(_NODE is None, reason="node is not installed")
+class TestDashboardTabs:
+    """Each tab loads its own data when it is opened."""
+
+    def test_events_tab_fetches_events(self, tmp_path):
+        """The page opens on Analytics; clicking Events must load events,
+        not leave "Loading events..." up forever."""
+        fetched = _click_dashboard_tab(tmp_path, "events")
+        assert "/api/events" not in fetched["onLoad"]
+        assert "/api/events" in fetched["onClick"]
+
+    @pytest.mark.parametrize("tab,endpoint", [
+        ("analytics", "/api/analytics"),
+        ("team-analytics", "/api/team-analytics"),
+        ("rawlogs", "/api/logs"),
+        ("byok", "/api/byok-usage"),
+    ])
+    def test_other_tabs_fetch_their_data(self, tmp_path, tab, endpoint):
+        fetched = _click_dashboard_tab(tmp_path, tab)
+        assert endpoint in fetched["onClick"]
 
 
 # ── _compute_team_analytics (SF-50) ────────────────────────────────────

@@ -30,6 +30,37 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return read_assignments_file(path)
 
 
+# Runners the polling loop runs when RUNNERS_ENABLED is missing or blank.
+# Shared with the local dashboard so it shows what the runner will run.
+DEFAULT_RUNNERS_ENABLED = "refine,code"
+
+
+def env_value(env: dict[str, str], key: str, default: str = "") -> str:
+    """Read a setting, treating a missing or blank value as ``default``.
+
+    ``.env.example`` promises that ``KEY=`` means "use the default", so a
+    blank line written by the wizard or left in a hand-edited file must not
+    empty a setting (``GIT_BASE_BRANCH=``) or switch a feature off
+    (``PERMISSION_PRECHECK=``). The value is returned stripped.
+    """
+    value = (env.get(key) or "").strip()
+    return value if value else default
+
+
+def env_bool(env: dict[str, str], key: str, default: bool) -> bool:
+    """Read a boolean setting: ``true`` (any case) is True, blank is ``default``.
+
+    Any other non-blank value reads as False, as it always has.
+    """
+    return env_value(env, key, "true" if default else "false").lower() == "true"
+
+
+def runners_enabled_from_env(env: dict[str, str]) -> list[str]:
+    """The ``RUNNERS_ENABLED`` list, defaulting to :data:`DEFAULT_RUNNERS_ENABLED`."""
+    raw = env_value(env, "RUNNERS_ENABLED", DEFAULT_RUNNERS_ENABLED)
+    return [r.strip() for r in raw.split(",") if r.strip()]
+
+
 def _parse_int(
     env: dict[str, str],
     key: str,
@@ -98,7 +129,9 @@ class Config:
     poll_interval: int = 3600
     poll_interval_active: int = 300   # seconds between cycles when work was found
     poll_interval_idle: int = 900     # seconds between cycles when no work was found
-    runners_enabled: list[str] = field(default_factory=lambda: ["refine", "code"])
+    runners_enabled: list[str] = field(
+        default_factory=lambda: DEFAULT_RUNNERS_ENABLED.split(",")
+    )
     max_skip_retries: int = 3
     max_concurrent_cards: int = 1
 
@@ -284,11 +317,12 @@ class Config:
     # without threading it through every helper signature.
     current_cycle_id: str = ""
 
-    # Set of keys present in the loaded ``.env`` file. Used by
+    # Set of keys the loaded ``.env`` file gives a non-blank value. Used by
     # ``cloud_config_sync`` so explicit local overrides win over team
-    # defaults pulled from the cloud companion. Populated by
-    # ``load_config()``; defaults to an empty frozenset for in-test
-    # ``Config(...)`` constructions.
+    # defaults pulled from the cloud companion. A blank ``KEY=`` means "use
+    # the default", so it is not an override (the wizard writes many blank
+    # keys). Populated by ``load_config()``; defaults to an empty frozenset
+    # for in-test ``Config(...)`` constructions.
     explicit_env_keys: frozenset[str] = field(default_factory=frozenset)
 
 
@@ -337,7 +371,10 @@ def _resolve_target_repo(raw: str, sorta_root: Path) -> str:
     )
 
 
-_TARGET_REPOS_LABEL_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+# Allowed TARGET_REPOS labels. Shared with the setup wizard (server-side
+# check, and copied verbatim into setup/index.html -- a test keeps the two in
+# step) so the wizard never refuses a label the runner accepts.
+TARGET_REPOS_LABEL_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 
 
 # Hard-coded set of supported approval-gate checkpoints. Any entry in
@@ -440,7 +477,7 @@ def _parse_target_repos(
             raise ConfigError(
                 f"TARGET_REPOS entry has empty label (got: {entry!r})"
             )
-        if not _TARGET_REPOS_LABEL_RE.match(label):
+        if not TARGET_REPOS_LABEL_RE.fullmatch(label):
             raise ConfigError(
                 f"TARGET_REPOS label '{label}' is invalid "
                 f"(allowed characters: A-Z a-z 0-9 . _ -)"
@@ -592,20 +629,20 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         env.get("DEFAULT_REPO", ""),
     )
 
-    # Parse runners_enabled
-    runners_raw = env.get("RUNNERS_ENABLED", "refine,code")
-    runners_enabled = [r.strip() for r in runners_raw.split(",") if r.strip()]
+    # Settings with a non-empty default go through env_value / env_bool, so a
+    # blank ``KEY=`` falls back to the default instead of becoming "" / False.
+    runners_enabled = runners_enabled_from_env(env)
 
     # Parse deps booleans
-    deps_enabled = env.get("DEPS_CHECK_ENABLED", "false").lower() == "true"
-    deps_chain_enabled = env.get("DEPS_CHAIN_ENABLED", "false").lower() == "true"
-    deps_parents = env.get("DEPS_CHECK_PARENTS", "false").lower() == "true"
+    deps_enabled = env_bool(env, "DEPS_CHECK_ENABLED", False)
+    deps_chain_enabled = env_bool(env, "DEPS_CHAIN_ENABLED", False)
+    deps_parents = env_bool(env, "DEPS_CHECK_PARENTS", False)
 
     # Parse dry-run flag
-    dry_run = env.get("DRY_RUN", "false").lower() == "true"
+    dry_run = env_bool(env, "DRY_RUN", False)
 
     # BYOK usage tracking.
-    byok_usage_tracking = env.get("BYOK_USAGE_TRACKING_ENABLED", "true").lower() == "true"
+    byok_usage_tracking = env_bool(env, "BYOK_USAGE_TRACKING_ENABLED", True)
     try:
         byok_budget_usd_monthly = float(env.get("BYOK_BUDGET_USD_MONTHLY", "0") or "0")
     except (TypeError, ValueError):
@@ -653,7 +690,7 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         _parse_int(env, "POLL_INTERVAL_IDLE", 0, minimum=0) or legacy_interval or 900
     )
 
-    team_config_enabled = env.get("TEAM_CONFIG_ENABLED", "false").lower() == "true"
+    team_config_enabled = env_bool(env, "TEAM_CONFIG_ENABLED", False)
     cloud_companion_url = env.get("CLOUD_COMPANION_URL", "").strip()
     cloud_companion_token = env.get("CLOUD_COMPANION_TOKEN", "").strip()
     try:
@@ -663,14 +700,16 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
     if team_config_sync_timeout <= 0:
         team_config_sync_timeout = 10
 
-    parallel_queue_enabled = env.get("PARALLEL_QUEUE_ENABLED", "false").lower() == "true"
+    parallel_queue_enabled = env_bool(env, "PARALLEL_QUEUE_ENABLED", False)
 
-    team_analytics_enabled = env.get("TEAM_ANALYTICS_ENABLED", "true").lower() == "true"
+    team_analytics_enabled = env_bool(env, "TEAM_ANALYTICS_ENABLED", True)
     try:
         sprint_length_days = max(1, int(env.get("SPRINT_LENGTH_DAYS", "14") or "14"))
     except (TypeError, ValueError):
         sprint_length_days = 14
 
+    # The one deliberate exception to "blank means default": an explicitly
+    # empty QUEUE_PRIORITY_LABELS= turns label scoring off.
     queue_priority_labels_raw = env.get(
         "QUEUE_PRIORITY_LABELS", "priority,urgent,p0,priority:high",
     )
@@ -695,7 +734,7 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
     queue_priority_field_weight = _parse_float("QUEUE_PRIORITY_FIELD_WEIGHT", 100.0)
     queue_age_weight = _parse_float("QUEUE_AGE_WEIGHT", 1.0)
     queue_bounce_penalty = _parse_float("QUEUE_BOUNCE_PENALTY", 50.0)
-    queue_verbose_logging = env.get("QUEUE_VERBOSE_LOGGING", "false").lower() == "true"
+    queue_verbose_logging = env_bool(env, "QUEUE_VERBOSE_LOGGING", False)
 
     raw_concurrency = env.get("MAX_CONCURRENT_CARDS", "1") or "1"
     try:
@@ -724,10 +763,10 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         target_repo=target_repo,
         target_repos=target_repos,
         default_repo=default_repo,
-        git_base_branch=env.get("GIT_BASE_BRANCH", "main"),
+        git_base_branch=env_value(env, "GIT_BASE_BRANCH", "main"),
         git_release_branch=env.get("GIT_RELEASE_BRANCH", ""),
         setup_cmd=env.get("SETUP_CMD", "").strip(),
-        permission_precheck=env.get("PERMISSION_PRECHECK", "true").lower() == "true",
+        permission_precheck=env_bool(env, "PERMISSION_PRECHECK", True),
         poll_interval=poll_interval,
         poll_interval_active=poll_interval_active,
         poll_interval_idle=poll_interval_idle,
@@ -758,7 +797,9 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         runner_review_agent=env.get("RUNNER_REVIEW_AGENT", ""),
         runner_triage_from=env.get("RUNNER_TRIAGE_FROM", ""),
         runner_triage_to=env.get("RUNNER_TRIAGE_TO", ""),
-        runner_triage_filter_type=env.get("RUNNER_TRIAGE_FILTER_TYPE", "Bug"),
+        # Blank deliberately means "all types" (an empty type filter matches
+        # every card); only an absent key falls back to the Bug default.
+        runner_triage_filter_type=env.get("RUNNER_TRIAGE_FILTER_TYPE", "Bug").strip(),
         runner_triage_agent=env.get("RUNNER_TRIAGE_AGENT", ""),
         runner_bounce_from=env.get("RUNNER_BOUNCE_FROM", ""),
         runner_bounce_to=env.get("RUNNER_BOUNCE_TO", ""),
@@ -768,24 +809,24 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         runner_bounce_to_architect=env.get("RUNNER_BOUNCE_TO_ARCHITECT", ""),
         runner_merge_from=env.get("RUNNER_MERGE_FROM", ""),
         runner_merge_to=env.get("RUNNER_MERGE_TO", ""),
-        merge_strategy=env.get("MERGE_STRATEGY", "merge"),
+        merge_strategy=env_value(env, "MERGE_STRATEGY", "merge"),
         runner_documenter_from=env.get("RUNNER_DOCUMENTER_FROM", ""),
         runner_documenter_to=env.get("RUNNER_DOCUMENTER_TO", ""),
-        docs_dir=env.get("DOCS_DIR", "docs"),
-        docs_organize_by=env.get("DOCS_ORGANIZE_BY", "feature"),
+        docs_dir=env_value(env, "DOCS_DIR", "docs"),
+        docs_organize_by=env_value(env, "DOCS_ORGANIZE_BY", "feature"),
         runner_documenter_agent=env.get("RUNNER_DOCUMENTER_AGENT", ""),
         runner_release_notes_agent=env.get("RUNNER_RELEASE_NOTES_AGENT", ""),
         max_diff_files=_parse_int(env, "MAX_DIFF_FILES", 0, minimum=0),
         max_diff_lines=_parse_int(env, "MAX_DIFF_LINES", 0, minimum=0),
         review_max_diff_chars=_parse_int(env, "REVIEW_MAX_DIFF_CHARS", 100000, minimum=1),
         git_protected_paths=[p.strip() for p in env.get("GIT_PROTECTED_PATHS", "").split(",") if p.strip()],
-        dashboard_enabled=env.get("DASHBOARD_ENABLED", "true").lower() == "true",
-        prompt_versioning=env.get("PROMPT_VERSIONING", "true").lower() == "true",
-        smart_retry=env.get("SMART_RETRY", "true").lower() == "true",
-        conflict_prevention=env.get("CONFLICT_PREVENTION", "true").lower() == "true",
+        dashboard_enabled=env_bool(env, "DASHBOARD_ENABLED", True),
+        prompt_versioning=env_bool(env, "PROMPT_VERSIONING", True),
+        smart_retry=env_bool(env, "SMART_RETRY", True),
+        conflict_prevention=env_bool(env, "CONFLICT_PREVENTION", True),
         team_analytics_enabled=team_analytics_enabled,
         sprint_length_days=sprint_length_days,
-        team_dashboard_enabled=env.get("TEAM_DASHBOARD_ENABLED", "true").lower() == "true",
+        team_dashboard_enabled=env_bool(env, "TEAM_DASHBOARD_ENABLED", True),
         user_display_name=env.get("USER_DISPLAY_NAME", "").strip(),
         user_email=env.get("USER_EMAIL", "").strip(),
         team_config_enabled=team_config_enabled,
@@ -809,7 +850,7 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         gh_app_id=env.get("GH_APP_ID", ""),
         gh_app_installation_id=env.get("GH_APP_INSTALLATION_ID", ""),
         gh_app_private_key_path=env.get("GH_APP_PRIVATE_KEY_PATH", ""),
-        event_logging=env.get("EVENT_LOGGING", "on"),
+        event_logging=env_value(env, "EVENT_LOGGING", "on"),
         slack_webhook_url=env.get("SLACK_WEBHOOK_URL", "").strip(),
         teams_webhook_url=env.get("TEAMS_WEBHOOK_URL", "").strip(),
         approval_gates=_parse_approval_gates(env.get("APPROVAL_GATES", "")),
@@ -819,13 +860,15 @@ def load_config(env_path: Path | None = None, sorta_root: Path | None = None) ->
         deps_check_enabled=deps_enabled,
         deps_chain_enabled=deps_chain_enabled,
         deps_done_statuses=deps_done_statuses,
-        deps_comment_mode=env.get("DEPS_COMMENT_MODE", "first"),
+        deps_comment_mode=env_value(env, "DEPS_COMMENT_MODE", "first"),
         deps_check_parents=deps_parents,
         dry_run=dry_run,
         adapter_statuses=statuses,
         adapter_transitions=transitions,
         sorta_root=str(sorta_root),
-        explicit_env_keys=frozenset(env.keys()),
+        explicit_env_keys=frozenset(
+            key for key, value in env.items() if value.strip()
+        ),
     )
 
     config.machine_id = get_machine_id()

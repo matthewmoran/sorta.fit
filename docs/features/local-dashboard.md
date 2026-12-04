@@ -82,7 +82,7 @@ Because the pages carry the token, the server also defends the token and the `.e
 - **Loopback `Host` only** -- the server binds to `127.0.0.1`, and every request whose `Host` header is not `localhost`, `127.0.0.1` or `[::1]` (with no port or the server's own port) gets `403`. This blocks DNS rebinding, where an attacker's domain resolves to `127.0.0.1` so their page can read yours.
 - **No framing, sniffing or caching** -- the wizard and dashboard pages are sent with `Content-Security-Policy` (`frame-ancestors 'none'`, same-origin `connect-src`; inline scripts and styles stay allowed), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
 - **Secrets never leave the server** -- `/api/load-config` replaces every saved secret (`BOARD_API_TOKEN`, `ANTHROPIC_API_KEY`, Slack/Teams webhook URLs, `SORTA_TEAM_SERVER_TOKEN`, `CLOUD_COMPANION_TOKEN`, and any other `*TOKEN*`/`*SECRET*`/`*API_KEY*`/`*WEBHOOK*` key) with a placeholder (`secretMask` in the response; the masked keys are listed in `maskedKeys`). The wizard shows those fields as "Saved" and sends the placeholder back to mean "keep the saved value"; `save-config`, `test-connection`, `discover-board` and `test-anthropic-key` substitute the saved value. Leaving a saved field blank keeps it; the BYOK key has a **Remove saved key** button.
-- **No `.env` injection** -- `save-config` rejects (`400`) any setting name that isn't `UPPERCASE_WITH_UNDERSCORES`, any adapter-config key that isn't `STATUS_<id>` / `TRANSITION_TO_<id>`, any value containing a line break or NUL, and non-numeric values for numeric settings (`POLL_INTERVAL_*`, `MAX_CARDS_*`, `MAX_CONCURRENT_CARDS`, `MAX_BOUNCES`, `BYOK_BUDGET_*`). Values are quoted so they read back exactly. Template settings the wizard doesn't send (for example `MERGE_STRATEGY`) keep their current value instead of resetting to the default.
+- **No `.env` injection** -- `save-config` rejects (`400`) any setting name that isn't `UPPERCASE_WITH_UNDERSCORES`, any adapter-config key that isn't `STATUS_<id>` / `TRANSITION_TO_<id>`, any value containing a line break or NUL, and non-numeric values for numeric settings (`POLL_INTERVAL_*`, `MAX_CARDS_*`, `MAX_CONCURRENT_CARDS`, `MAX_BOUNCES`, `BYOK_BUDGET_*`). Values are quoted so they read back exactly. Template settings the wizard doesn't send keep their current value instead of resetting to the default. The two it has no field for, `MERGE_STRATEGY` and `MAX_BOUNCES`, are written only once they have a value (in the payload or the current `.env`); otherwise the file gets a commented `# MERGE_STRATEGY=merge` / `# MAX_BOUNCES=3` line, so a wizard save never pins a default that [team config sync](team-config-sync.md) should be able to change. Repo labels follow the runner's rule (letters, digits, `.`, `_`, `-`; case is kept), so a hand-written label such as `Web` or `web.app` saves fine.
 - **Bounded request bodies** -- the body is always read before replying (so `401`/`404` replies are never lost to a connection reset), bodies over 1 MB get `413`, and a body that isn't a JSON object gets `400`.
 - **Dashboard-only mode** -- `python dashboard.py` / `python -m sortafit --dashboard` registers only the read-only endpoints the dashboard page calls (`/api/dashboard`, `/api/events`, `/api/logs`, `/api/analytics`, `/api/team-analytics`, `/api/byok-usage`, `/api/prompt-history`, `/api/prompt-version`). Config reads and writes, runner start/stop and the wizard's validation endpoints return `404`.
 
@@ -131,7 +131,7 @@ Returns the full dashboard state in a single response, combining runner process 
 | `active_runner` | string or null | Name of the currently executing runner, or null if idle |
 | `cards_in_progress` | array | Cards processed in the current cycle, each with `card_key`, `runner`, and `outcome` |
 | `last_cycle` | object or null | Most recent completed cycle: `outcome`, `cycle_id`, and per-runner `runners` array |
-| `enabled_runners` | array | Configured runners with `name`, `from_status`, and `to_status` (resolved to display names) |
+| `enabled_runners` | array | Runners from `RUNNERS_ENABLED` with `name`, `from_status`, and `to_status` (resolved to display names). A missing or blank `RUNNERS_ENABLED` shows the runner's own default (`refine,code`); before `.env` exists the list is empty. `/api/analytics` returns the same list as `runner_order` |
 | `recent_events` | array | Last 50 raw events from the event log |
 
 **How state is derived:**
@@ -480,7 +480,7 @@ Access the log viewer at `/dashboard/logs` or by clicking the **Raw Logs** tab o
 
 ### Events tab
 
-The Events tab displays structured events from `.sorta/events.jsonl` in reverse-chronological order (newest first). Events are grouped by cycle and can be filtered along multiple dimensions.
+The Events tab displays structured events from `.sorta/events.jsonl` in reverse-chronological order (newest first). Events are grouped by cycle and can be filtered along multiple dimensions. The dashboard opens on the Analytics tab; the events are fetched (from the first page, with the current filters) each time the Events tab is opened.
 
 **Filter controls:**
 

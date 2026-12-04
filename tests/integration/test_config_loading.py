@@ -116,6 +116,23 @@ class TestConfigDefaults:
         # A var that wasn't in the .env should not be present.
         assert "RUNNER_DOCUMENTER_AGENT" not in config.explicit_env_keys
 
+    def test_blank_values_are_not_explicit(self, test_env, test_git_repo):
+        """``KEY=`` means "use the default", so it is not a local override:
+        the wizard writes many blank keys and team config sync must still be
+        able to fill them in."""
+        _write_env(
+            test_env, str(test_git_repo),
+            "MERGE_STRATEGY=squash\n"
+            "DEPS_DONE_STATUSES=\n"
+            "RUNNER_CODE_AGENT=\n"
+            'CLAUDE_AGENT="   "\n'
+            "MAX_CARDS_CODE=\n",
+        )
+        config = load_config(test_env / ".env", test_env)
+        assert "MERGE_STRATEGY" in config.explicit_env_keys
+        for key in ("DEPS_DONE_STATUSES", "RUNNER_CODE_AGENT", "CLAUDE_AGENT", "MAX_CARDS_CODE"):
+            assert key not in config.explicit_env_keys, key
+
     def test_slack_webhook_url_round_trips(self, test_env, test_git_repo):
         _write_env(
             test_env, str(test_git_repo),

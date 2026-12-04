@@ -1092,6 +1092,14 @@ select option:disabled {
     return "";
   }
 
+  // Multi-repo label rule: identical to TARGET_REPOS_LABEL_RE in
+  // sortafit/config.py (a test keeps the two in step), so the wizard accepts
+  // exactly the labels the runner accepts.
+  function isValidRepoLabel(label) {
+    var REPO_LABEL_RE = /^[A-Za-z0-9._\-]+$/;
+    return REPO_LABEL_RE.test(String(label || ""));
+  }
+
   // Value to send for a secret field: what the user typed, else the mask if
   // a value is already saved (server keeps it), else "" (clears it).
   function secretValue(value, saved, mask) {
@@ -2114,11 +2122,9 @@ select option:disabled {
 
   window._wizRepoSet = function(idx, field, val) {
     if (!state.config.repos || !state.config.repos[idx]) return;
-    if (field === 'label') {
-      val = String(val || '').trim().toLowerCase();
-    } else {
-      val = String(val || '').trim();
-    }
+    // Labels keep their case: the runner uses them verbatim in branch names
+    // and worktree paths (card routing ignores case).
+    val = String(val || '').trim();
     state.config.repos[idx][field] = val;
     state.config.repos[idx].lastTest = null;
   };
@@ -2161,11 +2167,10 @@ select option:disabled {
 
     var seen = {};
     var defaultCount = 0;
-    var labelRe = /^[a-z0-9_-]+$/;
     for (var i = 0; i < repos.length; i++) {
       var r = repos[i];
-      if (!r.label || !labelRe.test(r.label)) {
-        showMsg("multiRepoMsg", "error", "Invalid label '" + (r.label || "(empty)") + "'. Allowed: lowercase letters, digits, hyphen, underscore.");
+      if (!isValidRepoLabel(r.label)) {
+        showMsg("multiRepoMsg", "error", "Invalid label '" + (r.label || "(empty)") + "'. Allowed: letters, digits, dot, hyphen, underscore.");
         return;
       }
       if (seen[r.label]) {
