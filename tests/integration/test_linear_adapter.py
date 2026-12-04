@@ -58,6 +58,22 @@ def _bodies():
     return [json.loads(c.request.body) for c in responses.calls]
 
 
+class TestLinearAuthHeader:
+    """Linear takes a personal API key as-is and an OAuth token as Bearer."""
+
+    @responses.activate
+    def test_personal_api_key_is_sent_without_bearer(self, linear_config):
+        linear_config.board_api_token = "lin_api_test-key-do-not-use"
+        responses.add(responses.POST, URL, json={"data": {"issue": None}})
+        LinearAdapter(linear_config).get_card_title("TEAM-1")
+        assert responses.calls[0].request.headers["Authorization"] == "lin_api_test-key-do-not-use"
+
+    def test_oauth_token_is_sent_as_bearer(self, linear_config):
+        linear_config.board_api_token = "lin_oauth_test-token-do-not-use"
+        adapter = LinearAdapter(linear_config)
+        assert adapter.session.headers["Authorization"] == "Bearer lin_oauth_test-token-do-not-use"
+
+
 class TestLinearErrorHandling:
     @responses.activate
     def test_200_success(self, linear):

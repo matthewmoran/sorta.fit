@@ -106,7 +106,7 @@ BOARD_API_TOKEN=your-linear-api-key
 BOARD_PROJECT_KEY=ENG
 ```
 
-Create an API key in Linear under Settings > API. `BOARD_PROJECT_KEY` is the team key, the prefix of your issue identifiers.
+Create an API key in Linear under Settings > API and paste it as shown (it starts with `lin_api_`). `BOARD_PROJECT_KEY` is the team key, the prefix of your issue identifiers.
 
 ### Statuses and transitions
 

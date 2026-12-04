@@ -241,7 +241,7 @@ All three apply a timeout to every request and retry throttled requests as descr
 
 ### Linear (`linear`)
 
-- **Auth:** `Authorization: Bearer <BOARD_API_TOKEN>` against `https://<BOARD_DOMAIN>/graphql`, with `BOARD_DOMAIN=api.linear.app`. `BOARD_PROJECT_KEY` is the team key.
+- **Auth:** `Authorization: <BOARD_API_TOKEN>` for a personal API key (`lin_api_...`, sent without `Bearer`, as Linear requires) or `Authorization: Bearer <token>` for an OAuth token (`linear_auth_header()` in `sortafit/adapters/linear_auth.py`), against `https://<BOARD_DOMAIN>/graphql`, with `BOARD_DOMAIN=api.linear.app`. `BOARD_PROJECT_KEY` is the team key.
 - **Cards in a lane:** issues filtered by team key and workflow state ID, with Linear's `orderBy: createdAt`.
 - **Keys:** Linear identifiers (`ENG-123`). Lookups query the configured team by issue number, so keys from another team do not resolve.
 - **Card data:** one cached issue query per card; comments and labels are paged to the end and comments are sorted by `createdAt`. Descriptions and comments are markdown already.

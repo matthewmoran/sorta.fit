@@ -70,6 +70,7 @@ Test file mapping:
 | `sortafit/setup/server.py` | `tests/unit/test_setup_server.py`, `tests/unit/test_dashboard_api.py` |
 | `sortafit/adapters/jira.py` | `tests/integration/test_adapter_validation.py` |
 | `sortafit/adapters/linear.py` | `tests/integration/test_linear_adapter.py` |
+| `sortafit/adapters/linear_auth.py` | `tests/unit/test_linear_auth.py` |
 | `sortafit/adapters/github_issues.py` | `tests/integration/test_github_issues_adapter.py` |
 | `sortafit/runners/base.py` | `tests/unit/test_runner_base.py` |
 | `sortafit/runners/<name>.py` | `tests/unit/test_<name>_runner.py` (`review.py` is tested in `tests/unit/test_review.py`, `release_notes.py` in `tests/unit/test_release_notes.py`) |

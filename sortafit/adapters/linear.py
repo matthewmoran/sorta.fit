@@ -3,6 +3,7 @@ import re
 
 import requests
 
+from sortafit.adapters.linear_auth import linear_auth_header
 from sortafit.adapters.base import (
     BoardAdapter,
     canonical_issue_type,
@@ -68,7 +69,7 @@ class LinearAdapter(BoardAdapter):
         self.api_url = f"https://{domain}/graphql"
         self.session = requests.Session()
         self.session.headers.update({
-            "Authorization": f"Bearer {config.board_api_token}",
+            "Authorization": linear_auth_header(config.board_api_token),
             "Content-Type": "application/json",
         })
         # Per-card caches keyed by issue identifier (e.g. TEAM-42). The node

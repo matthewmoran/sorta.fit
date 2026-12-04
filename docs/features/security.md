@@ -19,7 +19,7 @@ Sorta.Fit runs Claude Code unattended against your repository and holds credenti
 
 ### How the code handles them
 
-- **Board adapters** send credentials in HTTP headers, never in URLs: HTTP Basic `Authorization` for Jira (`sortafit/adapters/jira.py`), `Authorization: Bearer` for Linear (`sortafit/adapters/linear.py`) and `Authorization: token` for GitHub Issues (`sortafit/adapters/github_issues.py`).
+- **Board adapters** send credentials in HTTP headers, never in URLs: HTTP Basic `Authorization` for Jira (`sortafit/adapters/jira.py`), the bare personal API key (or `Bearer` for an OAuth token) for Linear (`sortafit/adapters/linear.py`) and `Authorization: token` for GitHub Issues (`sortafit/adapters/github_issues.py`).
 - **The Anthropic key** reaches the Claude CLI only through the child process environment. `run_claude()` in `sortafit/claude.py` never puts it in argv or a log line. When BYOK is not configured, `run_claude()` removes any `ANTHROPIC_API_KEY` inherited from your shell, so a stray exported key cannot switch you from your subscription to pay-per-token billing. The startup banner and `--validate` report only the auth mode.
 - **Team server tokens** are never logged or echoed in error messages (`sortafit/team_server/auth.py`).
 - **The approval-gate code** never appears on the card or in the event log (see [Approval gates](#approval-gates)).

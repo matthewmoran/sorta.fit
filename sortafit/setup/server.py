@@ -30,6 +30,7 @@ from urllib.parse import quote, unquote, urlparse, urlencode
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
+from sortafit.adapters.linear_auth import linear_auth_header
 from sortafit.config import (
     DEFAULT_RUNNERS_ENABLED,
     TARGET_REPOS_LABEL_RE,
@@ -750,7 +751,7 @@ def _handle_test_connection(body: dict, sorta_root: Path) -> tuple[int, dict]:
             status, data = _https_request(
                 "POST", linear_host, "/graphql",
                 headers={
-                    "Authorization": f"Bearer {token}",
+                    "Authorization": linear_auth_header(token),
                     "Content-Type": "application/json",
                 },
                 body=payload,
@@ -986,7 +987,7 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
             status_code, data = _https_request(
                 "POST", linear_host, "/graphql",
                 headers={
-                    "Authorization": f"Bearer {token}",
+                    "Authorization": linear_auth_header(token),
                     "Content-Type": "application/json",
                 },
                 body=payload,

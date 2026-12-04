@@ -179,6 +179,7 @@ All changes to core modules must follow TDD:
    - `sortafit/setup/server.py` -> `tests/unit/test_setup_server.py` + `tests/unit/test_dashboard_api.py`
    - `sortafit/adapters/jira.py` -> `tests/integration/test_adapter_validation.py`
    - `sortafit/adapters/linear.py` -> `tests/integration/test_linear_adapter.py`
+   - `sortafit/adapters/linear_auth.py` -> `tests/unit/test_linear_auth.py`
    - `sortafit/adapters/github_issues.py` -> `tests/integration/test_github_issues_adapter.py`
    - `sortafit/config.py` (loading pipeline) -> `tests/integration/test_config_loading.py`
    - `sortafit/events.py` (integration) -> `tests/integration/test_event_logging.py`

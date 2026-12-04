@@ -1275,6 +1275,35 @@ class TestSecretMasking:
         assert data["success"] is True
         assert seen and all(h == "token test-token-do-not-use" for h in seen)
 
+    def test_linear_test_connection_sends_personal_key_without_bearer(self, tmp_path, monkeypatch):
+        seen = {}
+
+        def fake_request(method, hostname, path, headers=None, body=None, timeout=15):
+            seen["auth"] = (headers or {}).get("Authorization", "")
+            return 200, {"data": {"viewer": {"id": "u1", "name": "Test User", "email": ""}}}
+
+        monkeypatch.setattr(server_mod, "_https_request", fake_request)
+        _status, data = server_mod._handle_test_connection({
+            "adapter": "linear", "domain": "api.linear.app",
+            "token": "lin_api_test-key-do-not-use", "projectKey": "TEAM",
+        }, tmp_path)
+        assert data["success"] is True
+        assert seen["auth"] == "lin_api_test-key-do-not-use"
+
+    def test_linear_discover_board_sends_personal_key_without_bearer(self, tmp_path, monkeypatch):
+        seen = []
+
+        def fake_request(method, hostname, path, headers=None, body=None, timeout=15):
+            seen.append((headers or {}).get("Authorization", ""))
+            return 200, {"data": {"teams": {"nodes": []}}}
+
+        monkeypatch.setattr(server_mod, "_https_request", fake_request)
+        server_mod._handle_discover_board({
+            "adapter": "linear", "domain": "api.linear.app",
+            "token": "lin_api_test-key-do-not-use", "projectKey": "TEAM",
+        }, tmp_path)
+        assert seen and all(h == "lin_api_test-key-do-not-use" for h in seen)
+
     def test_test_anthropic_key_resolves_mask_to_saved_key(self, tmp_path, mocker):
         _write_env(tmp_path, _base_env(ANTHROPIC_API_KEY="sk-ant-test-do-not-use"))
         mock_validate = mocker.patch(
