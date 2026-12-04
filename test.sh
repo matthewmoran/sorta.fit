@@ -9,8 +9,10 @@ if command -v python3 &>/dev/null && python3 --version &>/dev/null; then
 fi
 
 if [[ "${1:-}" == "--unit" ]]; then
+  shift
   "$PYTHON_CMD" -m pytest "$SCRIPT_DIR/tests/unit/" -v "$@"
 elif [[ "${1:-}" == "--integration" ]]; then
+  shift
   "$PYTHON_CMD" -m pytest "$SCRIPT_DIR/tests/integration/" -v "$@"
 else
   "$PYTHON_CMD" -m pytest "$SCRIPT_DIR/tests/" -v "$@"
