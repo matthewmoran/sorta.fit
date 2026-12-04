@@ -17,9 +17,17 @@ timeout, oversized payload) all log a warning, emit a
 ``team_config_sync_failed`` event, and return ``SyncResult(ok=False)``
 so the loop continues running with the previously-known config. The
 loop is never blocked by an unreachable companion.
+
+Config is loaded once at startup, so the sync remembers each key's
+pre-sync (baseline) value the first time it overrides it. When a later
+successful sync no longer carries that key (removed on the server, or now
+rejected), the baseline value is restored. When the sync is inactive
+(disabled / not configured) the cached team prompts are removed so they
+stop overriding the bundled prompts.
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass, field, fields
@@ -93,7 +101,39 @@ _ALLOWED_KEYS: frozenset[str] = frozenset({
     "queue_priority_labels", "queue_label_weight",
     "queue_priority_field_weight", "queue_age_weight",
     "queue_bounce_penalty", "queue_verbose_logging",
+    # Claude CLI wall-clock limit per run (CLAUDE_TIMEOUT_MINUTES; 0 = none)
+    "claude_timeout_minutes",
 })
+
+# Lower bounds for synced int keys, mirroring the ``minimum=`` that
+# ``load_config`` applies to the same keys in ``.env`` -- a team config must
+# not push a value the local ``.env`` would be refused for.
+_INT_MINIMUMS: dict[str, int] = {
+    "poll_interval": 0, "poll_interval_active": 0, "poll_interval_idle": 0,
+    "max_skip_retries": 0,
+    "max_cards_refine": 0, "max_cards_architect": 0, "max_cards_code": 0,
+    "max_cards_review": 0, "max_cards_triage": 0, "max_cards_bounce": 0,
+    "max_cards_merge": 0, "max_cards_documenter": 0,
+    "max_bounces": 0, "max_conflict_bounces": 0,
+    "max_diff_files": 0, "max_diff_lines": 0, "review_max_diff_chars": 1,
+    "claude_timeout_minutes": 0,
+}
+
+
+# Private attribute stashed on the ``Config`` instance holding the
+# pre-sync value of every key the team config currently overrides.
+# Kept on the instance (not module state) so separate configs -- e.g. in
+# tests -- never share baselines.
+_BASELINE_ATTR = "_team_config_baseline"
+
+
+def _baseline(config: "Config") -> dict[str, Any]:
+    """Return (creating on first use) the per-config baseline store."""
+    store = getattr(config, _BASELINE_ATTR, None)
+    if not isinstance(store, dict):
+        store = {}
+        setattr(config, _BASELINE_ATTR, store)
+    return store
 
 
 def _attr_to_env_key(attr: str) -> str:
@@ -123,6 +163,9 @@ class SyncResult:
         occurred. ``reason`` carries a short human-readable explanation
         for failure cases (otherwise empty).
     ``prompts_written``: number of prompt files written to the cache.
+    ``reverted``: attributes a previous sync had overridden that this
+        payload no longer (validly) carries, restored to their pre-sync
+        value.
     """
 
     ok: bool = True
@@ -131,6 +174,7 @@ class SyncResult:
     rejected_keys: list[str] = field(default_factory=list)
     prompts_written: int = 0
     reason: str = ""
+    reverted: list[str] = field(default_factory=list)
 
 
 def _normalize_url(raw: str) -> str:
@@ -172,7 +216,16 @@ def _coerce_value(attr: str, value: Any, annotated_type: Any) -> Any:
     if type_str == "int" or annotated_type is int:
         if isinstance(value, bool):
             raise ValueError(f"refusing to coerce bool to int for {attr}")
-        return int(value)
+        if isinstance(value, float):
+            # JSON numbers like 7.0 are fine; 1.5 would be silently truncated.
+            if not value.is_integer():
+                raise ValueError(f"expected a whole number for {attr}, got {value!r}")
+            value = int(value)
+        result = int(value)
+        minimum = _INT_MINIMUMS.get(attr)
+        if minimum is not None and result < minimum:
+            raise ValueError(f"{attr} must be at least {minimum} (got {result})")
+        return result
 
     if type_str == "float" or annotated_type is float:
         if isinstance(value, bool):
@@ -240,6 +293,35 @@ def _write_prompt_cache(sorta_root: str, prompts: dict[str, str]) -> int:
     return written
 
 
+def _clear_prompt_cache(sorta_root: str) -> None:
+    """Remove cached team prompts when the sync is not active.
+
+    Runners prefer ``.sorta/team-prompts/<name>`` over the bundled prompt
+    whenever the file exists, so leftovers from an earlier sync-enabled
+    run would keep overriding the bundled prompts after the operator
+    turned sync off. Best-effort: errors are logged, never raised.
+    """
+    cache_dir = Path(sorta_root) / _PROMPT_CACHE_DIR
+    try:
+        entries = list(cache_dir.iterdir()) if cache_dir.is_dir() else []
+    except OSError as exc:
+        log_warn(f"Team config sync: could not list prompt cache: {exc}")
+        return
+    removed = 0
+    for existing in entries:
+        if existing.is_file() and existing.suffix == ".md":
+            try:
+                existing.unlink()
+                removed += 1
+            except OSError as exc:
+                log_warn(f"Team config sync: could not remove cached prompt {existing.name}: {exc}")
+    if removed:
+        log_info(
+            f"Team config sync inactive: removed {removed} cached team prompt(s); "
+            f"bundled prompts are in effect."
+        )
+
+
 def _fetch_payload(config: "Config") -> dict:
     """Fetch and validate the team config payload from the cloud companion.
 
@@ -287,8 +369,10 @@ def sync_team_config(config: "Config") -> SyncResult:
     the existing config is left untouched.
     """
     if not config.team_config_enabled:
+        _clear_prompt_cache(config.sorta_root)
         return SyncResult(ok=True, reason="disabled")
     if not config.cloud_companion_url or not config.cloud_companion_token:
+        _clear_prompt_cache(config.sorta_root)
         return SyncResult(ok=True, reason="not_configured")
 
     log_event("team_config_sync_started", config, runner_name="loop")
@@ -326,6 +410,7 @@ def sync_team_config(config: "Config") -> SyncResult:
     overridden: list[str] = []
     skipped_locally: list[str] = []
     rejected_keys: list[str] = []
+    baseline = _baseline(config)
 
     for key, value in payload.items():
         if key not in _ALLOWED_KEYS:
@@ -350,8 +435,26 @@ def sync_team_config(config: "Config") -> SyncResult:
             rejected_keys.append(key)
             continue
 
+        if key not in baseline:
+            baseline[key] = copy.deepcopy(getattr(config, key))
         setattr(config, key, coerced)
         overridden.append(key)
+
+    # Restore keys a previous sync overrode that this payload no longer
+    # (validly) sets -- otherwise a setting deleted on the server would
+    # keep its synced value for the life of the process.
+    applied = set(overridden)
+    reverted: list[str] = []
+    for key in list(baseline):
+        if key in applied:
+            continue
+        setattr(config, key, baseline.pop(key))
+        reverted.append(key)
+    if reverted:
+        log_info(
+            f"Team config sync: reverted {len(reverted)} key(s) no longer set "
+            f"by the team config: {', '.join(sorted(reverted))}"
+        )
 
     try:
         prompts_written = _write_prompt_cache(config.sorta_root, prompts)
@@ -366,6 +469,7 @@ def sync_team_config(config: "Config") -> SyncResult:
         skipped_local_count=len(skipped_locally),
         rejected_keys_count=len(rejected_keys),
         prompts_count=prompts_written,
+        reverted_count=len(reverted),
     )
     if overridden:
         log_info(
@@ -379,4 +483,5 @@ def sync_team_config(config: "Config") -> SyncResult:
         skipped_locally=skipped_locally,
         rejected_keys=rejected_keys,
         prompts_written=prompts_written,
+        reverted=reverted,
     )

@@ -113,15 +113,59 @@ class TestLabelMatch:
     def test_no_priority_labels(self):
         assert _label_match(["bug"], []) is False
 
-    def test_substring_match_case_insensitive(self):
-        assert _label_match(["priority:high"], ["priority"]) is True
-        assert _label_match(["URGENT-fix"], ["urgent"]) is True
+    def test_exact_match_case_insensitive(self):
+        assert _label_match(["Priority:High"], ["priority:high"]) is True
+        assert _label_match(["URGENT"], ["urgent"]) is True
+        assert _label_match([" p0 "], ["P0"]) is True
+
+    def test_substring_does_not_match(self):
+        # Labels are matched exactly, not by substring: "urgent" must
+        # not light up "not-urgent" or "URGENT-fix".
+        assert _label_match(["not-urgent"], ["urgent"]) is False
+        assert _label_match(["URGENT-fix"], ["urgent"]) is False
+        assert _label_match(["p0-followup"], ["p0"]) is False
+
+    def test_bare_priority_does_not_match_low_priority_labels(self):
+        # The default list contains a bare "priority" entry. It must not
+        # score low-priority labels as high-priority work.
+        defaults = ["priority", "urgent", "p0", "priority:high"]
+        for label in (
+            "priority:low", "Priority: Low", "low-priority", "Low Priority",
+            "priority:lowest", "priority:medium", "priority:p3",
+            "priority:trivial", "priority:normal", "medium-priority",
+        ):
+            assert _label_match([label], defaults) is False, label
+
+    def test_bare_priority_matches_high_level_priority_labels(self):
+        for label in (
+            "priority", "PRIORITY", "priority:high", "priority:urgent",
+            "Priority: Highest", "high-priority", "priority:p0", "priority:p1",
+        ):
+            assert _label_match([label], ["priority"]) is True, label
+
+    def test_priority_level_labels_compared_by_level(self):
+        # "priority:high" configured matches equivalent spellings of the
+        # same level, but not a different level.
+        assert _label_match(["priority: High"], ["priority:high"]) is True
+        assert _label_match(["high-priority"], ["priority:high"]) is True
+        assert _label_match(["priority:low"], ["priority:high"]) is False
+        # A bare level entry matches a priority:<level> label of that level.
+        assert _label_match(["priority:urgent"], ["urgent"]) is True
+        assert _label_match(["priority:p0"], ["p0"]) is True
+        assert _label_match(["priority:p1"], ["p0"]) is False
+
+    def test_explicit_low_priority_entry_still_matches(self):
+        # Operators who deliberately list a low level get what they asked for.
+        assert _label_match(["priority:low"], ["priority:low"]) is True
 
     def test_no_match(self):
         assert _label_match(["bug", "frontend"], ["priority", "p0"]) is False
 
     def test_skips_blank_priority_entries(self):
         assert _label_match(["bug"], [" ", ""]) is False
+
+    def test_non_string_labels_ignored(self):
+        assert _label_match([None, "", 5], ["priority"]) is False
 
 
 class TestBounceCount:
@@ -197,6 +241,22 @@ class TestCardQueueScoring:
         queue = CardQueue(cfg, _StubAdapter(cards))
         ordered = queue.build(["1", "2"])
         assert ordered == ["2", "1"]
+
+    def test_low_priority_label_does_not_get_label_weight(self):
+        # Regression: with the default QUEUE_PRIORITY_LABELS (which
+        # contains a bare "priority"), a "priority:low" card used to
+        # score +1000 and jump ahead of a High-priority card.
+        cards = {
+            "1": {"key": "T-1", "labels": [], "priority": "High"},
+            "2": {"key": "T-2", "labels": ["priority:low"], "priority": "Low"},
+            "3": {"key": "T-3", "labels": ["low-priority"], "priority": ""},
+        }
+        cfg = _config(queue_priority_labels=["priority", "urgent", "p0", "priority:high"])
+        queue = CardQueue(cfg, _StubAdapter(cards))
+        signals = queue._signals("2")
+        queue.score(signals)
+        assert signals["_label_hit"] == 0
+        assert queue.build(["2", "3", "1"]) == ["1", "2", "3"]
 
     def test_priority_field_outranks_age(self):
         # Card 1 is older but has no priority field. Card 2 is newer but High.

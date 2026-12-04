@@ -518,3 +518,82 @@ class TestVersioningAlwaysAvailable:
             for v in list_versions(str(tmp_path), "refine")
         ]
         assert "v2-unsaved" in contents
+
+
+class TestRollbackWithTeamOverride:
+    """A ``.sorta/team-prompts/<runner>.md`` override wins at runtime
+    (``BaseRunner._resolve_prompt_path``), so rolling back the bundled
+    ``prompts/<runner>.md`` would silently change nothing."""
+
+    def _team_override(self, tmp_path, runner_name="refine", content="# Team"):
+        cache = tmp_path / ".sorta" / "team-prompts"
+        cache.mkdir(parents=True, exist_ok=True)
+        path = cache / f"{runner_name}.md"
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_refuses_while_team_override_active(self, tmp_path):
+        config = _make_config(tmp_path)
+        template = _setup_prompt(tmp_path, content="# Local V1")
+        override = self._team_override(tmp_path, content="# Team V1")
+
+        # Snapshot exactly as the runner does: from the resolved (team) path.
+        snapshot_prompt(str(tmp_path), "refine", override, config)
+        v1_ts = list_versions(str(tmp_path), "refine")[0]["timestamp"]
+        override.write_text("# Team V2", encoding="utf-8")
+
+        with pytest.raises(ValueError, match="team prompt override"):
+            rollback_prompt(str(tmp_path), "refine", v1_ts, config)
+
+        # Nothing was written: neither the bundled prompt nor the override.
+        assert template.read_text(encoding="utf-8") == "# Local V1"
+        assert override.read_text(encoding="utf-8") == "# Team V2"
+        # No backup snapshot and no rollback event were produced.
+        assert len(list_versions(str(tmp_path), "refine")) == 1
+        events_file = tmp_path / ".sorta" / "events.jsonl"
+        if events_file.exists():
+            assert "prompt_rollback" not in events_file.read_text(encoding="utf-8")
+
+    def test_refusal_names_override_path(self, tmp_path):
+        config = _make_config(tmp_path)
+        template = _setup_prompt(tmp_path, content="# Local V1")
+        snapshot_prompt(str(tmp_path), "refine", template, config)
+        v1_ts = list_versions(str(tmp_path), "refine")[0]["timestamp"]
+        self._team_override(tmp_path)
+
+        with pytest.raises(ValueError) as excinfo:
+            rollback_prompt(str(tmp_path), "refine", v1_ts, config)
+        msg = str(excinfo.value)
+        assert "team-prompts" in msg
+        assert "refine.md" in msg
+
+    def test_override_for_other_runner_does_not_block(self, tmp_path):
+        config = _make_config(tmp_path)
+        template = _setup_prompt(tmp_path, content="# V1")
+        snapshot_prompt(str(tmp_path), "refine", template, config)
+        v1_ts = list_versions(str(tmp_path), "refine")[0]["timestamp"]
+        template.write_text("# V2", encoding="utf-8")
+        self._team_override(tmp_path, runner_name="code")
+
+        rollback_prompt(str(tmp_path), "refine", v1_ts, config)
+
+        assert template.read_text(encoding="utf-8") == "# V1"
+
+    def test_team_sourced_snapshot_restores_to_bundled_prompt_once_override_removed(
+        self, tmp_path,
+    ):
+        """A snapshot taken while an override was active restores into the
+        path the runtime resolves *now* (prompts/<runner>.md), quietly."""
+        config = _make_config(tmp_path)
+        template = _setup_prompt(tmp_path, content="# Local")
+        override = self._team_override(tmp_path, content="# Team V1")
+        snapshot_prompt(str(tmp_path), "refine", override, config)
+        team_ts = list_versions(str(tmp_path), "refine")[0]["timestamp"]
+        override.unlink()
+
+        with patch("sortafit.prompt_versioning.log_warn") as mock_warn:
+            rollback_prompt(str(tmp_path), "refine", team_ts, config)
+            mock_warn.assert_not_called()
+
+        assert template.read_text(encoding="utf-8") == "# Team V1"
+        assert not override.exists()

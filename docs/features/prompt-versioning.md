@@ -23,7 +23,7 @@ No configuration is required: with `PROMPT_VERSIONING` on (the default), snapsho
 
 The system:
 
-1. Reads the runner's prompt template (e.g., `prompts/refine.md`)
+1. Reads the runner's prompt template as resolved at runtime -- the [team prompt override](team-config-sync.md) at `.sorta/team-prompts/{runner}.md` when one is cached, otherwise `prompts/{runner}.md`. The manifest's `source_path` records which one was snapshotted.
 2. Computes the SHA-256 hash of the file content
 3. Compares against the last stored version in the runner's manifest
 4. If the content has changed (or no prior version exists), saves a timestamped copy to `.sorta/prompt-versions/{runner_name}/{timestamp}.md`
@@ -136,6 +136,14 @@ Restored prompt for 'refine' to version 20260410-143000
 
 Before overwriting the current prompt, the system automatically creates a backup snapshot of the existing content (even when `PROMPT_VERSIONING=false`). This ensures the version being replaced is never lost -- you can always roll forward again.
 
+**Team prompt overrides.** When [team config sync](team-config-sync.md) has cached an override at `.sorta/team-prompts/{runner}.md`, that file is what the runner loads, so restoring `prompts/{runner}.md` would have no effect -- and the override itself is rewritten by every sync. Rollback therefore refuses while an override for that runner exists, exits with code 1, and names the override path:
+
+```
+Cannot roll back 'refine': a team prompt override is active at .../.sorta/team-prompts/refine.md and takes precedence over prompts/refine.md at runtime. ...
+```
+
+Change the prompt on the team server instead, or remove the override (drop it from the team config so the next sync deletes it, or delete the file if team config sync is off -- a cycle with `TEAM_CONFIG_ENABLED=false` also clears the cache) and retry. A version that was snapshotted from a team override can still be restored once the override is gone -- it is written to `prompts/{runner}.md`, which is what the runner then resolves.
+
 The command validates that both the runner and version exist before making any changes. If either is invalid, it prints an error and exits with code 1:
 
 ```
@@ -246,13 +254,14 @@ result = rollback_prompt(
 
 **Returns:** Metadata dict of the restored version.
 
-**Raises:** `ValueError` if the runner name or version timestamp is invalid, the runner has no versions, the target version doesn't exist in the manifest, or the snapshot file is missing on disk.
+**Raises:** `ValueError` if the runner name or version timestamp is invalid, the runner has no versions, the target version doesn't exist in the manifest, the snapshot file is missing on disk, or a team prompt override (`.sorta/team-prompts/{runner_name}.md`) is active.
 
 **Behavior:**
 
 - Validates runner name and version timestamp against an allowlist pattern (`[a-zA-Z0-9_-]+`)
+- Refuses (before writing anything) while a team prompt override for the runner exists
 - Snapshots the current prompt before overwriting (backup)
-- Writes the restored content to `prompts/{runner_name}.md`
+- Writes the restored content to `prompts/{runner_name}.md` (or the manifest's `source_path` when it lies inside `prompts/`; a `source_path` inside `.sorta/team-prompts/` restores to `prompts/{runner_name}.md`)
 - Validates that the target path is within the `prompts/` directory (path traversal protection)
 - Logs a `prompt_rollback` event on success
 

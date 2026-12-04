@@ -44,12 +44,28 @@ score = (label_match  * QUEUE_LABEL_WEIGHT)
 
 | Signal | How it's computed | Default weight |
 |---|---|---|
-| `label_match` | `1` if any label on the card contains (case-insensitively, as a substring) any entry in `QUEUE_PRIORITY_LABELS`; otherwise `0`. | `1000` |
+| `label_match` | `1` if any label on the card matches an entry in `QUEUE_PRIORITY_LABELS` (exact, case-insensitive — see [Label Matching](#label-matching)); otherwise `0`. | `1000` |
 | `priority_rank` | The card's board priority field mapped to an integer: `highest`/`urgent`/`p0` → `4`, `high`/`p1` → `3`, `medium`/`normal`/`p2` → `2`, `low`/`p3` → `1`, `lowest`/`p4`/`trivial` → `0`, unknown values → `0`. Comparison is case-insensitive. | `100` |
 | `age_days` | `(now − created_at).total_seconds() / 86400`. Days, with fractional precision. Empty or unparseable timestamps contribute `0`. Negative deltas (clock skew) are clamped to `0`. | `1` |
 | `bounce_count` | `len(re.findall("Bounced by Sorta", comments))` — identical to the regex used by [the bounce runner](merge-runner.md), so the queue's count of bounces matches the runner's. | `50` (penalty) |
 
 Defaults are tuned so a single priority-label match (1000) beats any priority-field rank (max ~400), which beats any plausible age contribution (~30–60), which is reduced by bounce penalty (~50 per bounce). Tune the weights via `.env` — see [Configuration](#configuration) below.
+
+### Label Matching
+
+Labels are matched **exactly** (case-insensitive, surrounding whitespace ignored) — `urgent` does not match `not-urgent` or `urgent-fix`. Labels that carry a priority level (`priority:<level>`, `Priority: <level>`, `priority/<level>`, `<level>-priority`, `<level> priority`) are compared by level:
+
+| Configured entry | Card label | Match? |
+|---|---|---|
+| `priority:high` | `priority:high`, `Priority: High`, `high-priority` | yes (same level) |
+| `priority:high` | `priority:low` | no |
+| `urgent` / `p0` | `priority:urgent` / `priority:p0` | yes (bare level entry) |
+| `priority` (bare) | `priority` | yes |
+| `priority` (bare) | `priority:high`, `priority:highest`, `priority:urgent`, `priority:critical`, `priority:blocker`, `priority:p0`, `priority:p1`, `high-priority` | yes (high levels only) |
+| `priority` (bare) | `priority:low`, `low-priority`, `priority:medium`, `priority:normal`, `priority:p3`, ... | **no** |
+| `priority:low` | `priority:low` | yes (explicitly configured) |
+
+So the default list's bare `priority` entry can never boost a low- or medium-priority card.
 
 ### Tie Breaking
 
@@ -76,9 +92,9 @@ The queue is off by default and must be explicitly enabled in `.env`:
 # Enable the priority queue. Reorders each per-runner batch by score.
 PARALLEL_QUEUE_ENABLED=true
 
-# Comma-separated list of label substrings that mark a card as
-# high-priority. Match is case-insensitive substring against any label
-# on the card.
+# Comma-separated list of labels that mark a card as high-priority.
+# Match is exact and case-insensitive; priority:<level> labels are
+# compared by level (a bare "priority" only matches high levels).
 QUEUE_PRIORITY_LABELS=priority,urgent,p0,priority:high
 
 # Per-signal weights. Defaults are tuned so a single priority-label
@@ -100,7 +116,7 @@ QUEUE_VERBOSE_LOGGING=false
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PARALLEL_QUEUE_ENABLED` | bool | `false` | Master switch. |
-| `QUEUE_PRIORITY_LABELS` | comma list | `priority,urgent,p0,priority:high` | Substrings matched (case-insensitive) against card labels. Any match scores `label_match=1`. |
+| `QUEUE_PRIORITY_LABELS` | comma list | `priority,urgent,p0,priority:high` | Labels matched exactly (case-insensitive) against card labels, with level-aware handling of `priority:<level>` labels. Any match scores `label_match=1`. |
 | `QUEUE_LABEL_WEIGHT` | float | `1000.0` | Multiplier applied to `label_match`. |
 | `QUEUE_PRIORITY_FIELD_WEIGHT` | float | `100.0` | Multiplier applied to `priority_rank`. |
 | `QUEUE_AGE_WEIGHT` | float | `1.0` | Multiplier applied to `age_days`. |

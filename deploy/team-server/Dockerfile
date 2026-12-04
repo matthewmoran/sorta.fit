@@ -28,19 +28,33 @@ RUN if [ -n "$INSTALL_EXTRAS" ]; then \
         pip install .; \
     fi
 
-# Defense-in-depth: drop privileges before running the long-lived server.
-# The .sorta volume mount needs to be writable by this user — the
-# docker-compose / fly.toml configs already mount with matching permissions,
-# and `chown` here covers the fresh-build case where the volume hasn't been
-# materialized yet.
-RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app \
+# Defense-in-depth: the long-lived server runs as the unprivileged `app` user
+# (uid/gid 10001), never as root.
+#
+# There is deliberately no `USER app` line. Fly volumes and host bind mounts
+# are mounted owned by root, so a container that started as `app` could not
+# create the SQLite database. Instead the container starts as root only long
+# enough for entrypoint.py to chown the data directory (TEAM_SERVER_DATA_DIR)
+# to APP_UID:APP_GID; it then drops to that uid/gid and execs CMD, and exits
+# rather than run the server as root if the drop fails. A Docker named volume
+# (docker-compose) is seeded from the image directory below and already has
+# the right owner, so there the chown is a no-op. To skip the root step
+# entirely, run with `--user 10001:10001` on a volume that is already
+# writable by that uid.
+ENV APP_UID=10001 \
+    APP_GID=10001 \
+    TEAM_SERVER_DATA_DIR=/srv/sortafit/.sorta
+
+RUN groupadd --gid 10001 app \
+ && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app \
  && mkdir -p /srv/sortafit/.sorta \
  && chown -R app:app /srv/sortafit
 
-USER app
+COPY deploy/team-server/entrypoint.py /usr/local/bin/sortafit-team-server-entrypoint
 
 EXPOSE 8787
 
 VOLUME ["/srv/sortafit/.sorta"]
 
+ENTRYPOINT ["python", "/usr/local/bin/sortafit-team-server-entrypoint"]
 CMD ["python", "-m", "sortafit.team_server"]

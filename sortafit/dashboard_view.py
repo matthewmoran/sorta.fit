@@ -41,6 +41,36 @@ def tail_jsonl(file_path: Path, max_lines: int = 200) -> list[dict]:
     return result
 
 
+def _cycle_keys(events: list[dict]) -> list[Any]:
+    """Return the cycle each event belongs to, index-aligned with ``events``.
+
+    An event's own ``cycle_id`` wins. Events without one (every
+    ``runner_*`` / ``card_processed`` event written before ``log_event``
+    defaulted ``cycle_id`` to ``config.current_cycle_id``) are assigned by
+    position: they belong to the cycle whose ``cycle_started`` marker most
+    recently opened and whose ``cycle_completed`` hasn't closed it yet.
+    Events outside any open cycle get ``None``. Cycle markers that lack a
+    ``cycle_id`` themselves get a synthetic positional key so even the
+    oldest logs group correctly.
+    """
+    keys: list[Any] = []
+    open_key: Any = None
+    for idx, ev in enumerate(events):
+        name = ev.get("event")
+        own = ev.get("cycle_id") or None
+        if name == "cycle_started":
+            open_key = own if own is not None else ("__position__", idx)
+            keys.append(open_key)
+        elif name == "cycle_completed":
+            keys.append(own if own is not None else open_key)
+            # A completed marker ends whatever cycle was open -- including a
+            # crashed one that never logged its own completion.
+            open_key = None
+        else:
+            keys.append(own if own is not None else open_key)
+    return keys
+
+
 def derive_dashboard_state(
     events: list[dict], sorta_root: Path | None
 ) -> dict[str, Any]:
@@ -51,6 +81,10 @@ def derive_dashboard_state(
     callers that don't track rate-limit state (e.g. the team server) may
     pass ``None`` to skip the file lookup entirely. Missing files are
     tolerated when a path is supplied.
+
+    Runner and card events are grouped into cycles by ``cycle_id`` when they
+    carry one, otherwise by their position between the ``cycle_started`` /
+    ``cycle_completed`` markers (see ``_cycle_keys``).
     """
     state: dict = {
         "active_runner": None,
@@ -65,35 +99,29 @@ def derive_dashboard_state(
             _apply_rate_limit(state, sorta_root)
         return state
 
-    current_cycle_id = None
-    for ev in reversed(events):
+    keys = _cycle_keys(events)
+
+    current_key: Any = None
+    for idx in range(len(events) - 1, -1, -1):
+        ev = events[idx]
         if ev.get("event") == "cycle_started":
-            current_cycle_id = ev.get("cycle_id")
+            current_key = keys[idx]
             state["last_poll_time"] = ev.get("timestamp")
             break
 
-    if current_cycle_id:
+    if current_key is not None:
         started_runners: list[str] = []
         completed_runners: set[str] = set()
-        for ev in events:
-            if ev.get("cycle_id") != current_cycle_id:
+        for ev, key in zip(events, keys):
+            if key != current_key:
                 continue
-            if ev.get("event") == "runner_started":
+            name = ev.get("event")
+            if name == "runner_started":
                 started_runners.append(ev.get("runner", ""))
-            elif ev.get("event") == "runner_completed":
+            elif name == "runner_completed":
                 completed_runners.add(ev.get("runner", ""))
-
-        for runner in reversed(started_runners):
-            if runner and runner not in completed_runners:
-                state["active_runner"] = runner
-                break
-
-    if current_cycle_id:
-        for ev in events:
-            if ev.get("cycle_id") != current_cycle_id:
-                continue
-            if ev.get("event") == "card_processed":
-                data = ev.get("data", {})
+            elif name == "card_processed":
+                data = ev.get("data") or {}
                 card_key = data.get("card_key", "")
                 if card_key:
                     state["cards_in_progress"].append({
@@ -102,31 +130,37 @@ def derive_dashboard_state(
                         "outcome": data.get("outcome", ""),
                     })
 
-    last_completed_cycle_id = None
-    last_completed_outcome = "completed"
-    for ev in reversed(events):
-        if ev.get("event") == "cycle_completed":
-            last_completed_cycle_id = ev.get("cycle_id")
-            data = ev.get("data", {})
-            last_completed_outcome = data.get("outcome", "completed")
+        for runner in reversed(started_runners):
+            if runner and runner not in completed_runners:
+                state["active_runner"] = runner
+                break
+
+    last_completed_idx = None
+    for idx in range(len(events) - 1, -1, -1):
+        if events[idx].get("event") == "cycle_completed":
+            last_completed_idx = idx
             break
 
-    if last_completed_cycle_id:
+    if last_completed_idx is not None and keys[last_completed_idx] is not None:
+        completed_ev = events[last_completed_idx]
+        completed_key = keys[last_completed_idx]
+        data = completed_ev.get("data") or {}
+        last_completed_outcome = data.get("outcome", "completed")
         runner_counts: dict[str, int] = {}
-        for ev in events:
-            if ev.get("cycle_id") != last_completed_cycle_id:
+        for ev, key in zip(events, keys):
+            if key != completed_key:
                 continue
             if ev.get("event") == "runner_completed":
                 name = ev.get("runner", "unknown")
-                data = ev.get("data", {})
+                ev_data = ev.get("data") or {}
                 try:
-                    count = int(data.get("cards_processed", "0"))
+                    count = int(ev_data.get("cards_processed", "0"))
                 except (ValueError, TypeError):
                     count = 0
                 runner_counts[name] = runner_counts.get(name, 0) + count
         state["last_cycle"] = {
             "outcome": last_completed_outcome,
-            "cycle_id": last_completed_cycle_id,
+            "cycle_id": completed_ev.get("cycle_id"),
             "runners": [
                 {"name": name, "cards_processed": count}
                 for name, count in runner_counts.items()

@@ -123,3 +123,51 @@ class TestFullVersioningCycle:
         assert len(rollback_events) == 1
         assert rollback_events[0]["runner"] == "refine"
         assert rollback_events[0]["data"]["version"] == v1_ts
+
+
+class TestRollbackWithTeamPromptOverride:
+    """End-to-end: the runner snapshots whatever prompt it resolves (the
+    team override when one is cached); rollback must not pretend to
+    succeed by writing prompts/<runner>.md, which the runner ignores."""
+
+    def _runner(self, config):
+        from unittest.mock import MagicMock
+
+        from sortafit.runners.base import BaseRunner
+
+        class _RefineRunner(BaseRunner):
+            name = "refine"
+
+            def process_card(self, issue_key):  # pragma: no cover - unused
+                return "success"
+
+        return _RefineRunner(config, MagicMock())
+
+    def test_rollback_refused_while_override_active_then_allowed(self, tmp_path):
+        config = _make_config(tmp_path)
+        bundled = _setup_prompt(tmp_path, content="# Bundled")
+        cache = tmp_path / ".sorta" / "team-prompts"
+        cache.mkdir(parents=True)
+        override = cache / "refine.md"
+        override.write_text("# Team V1", encoding="utf-8")
+
+        runner = self._runner(config)
+        assert runner._resolve_prompt_path("refine.md") == override
+        runner._snapshot_prompts()
+        team_v1 = list_versions(str(tmp_path), "refine")[0]["timestamp"]
+
+        override.write_text("# Team V2", encoding="utf-8")
+        runner._snapshot_prompts()
+
+        with pytest.raises(ValueError, match="team prompt override"):
+            rollback_prompt(str(tmp_path), "refine", team_v1, config)
+        assert bundled.read_text(encoding="utf-8") == "# Bundled"
+        assert override.read_text(encoding="utf-8") == "# Team V2"
+
+        # Once the override is gone, the runtime resolves prompts/refine.md
+        # and rollback restores there -- where the runner will read it.
+        override.unlink()
+        rollback_prompt(str(tmp_path), "refine", team_v1, config)
+        resolved = runner._resolve_prompt_path("refine.md")
+        assert resolved == tmp_path / "prompts" / "refine.md"
+        assert resolved.read_text(encoding="utf-8") == "# Team V1"

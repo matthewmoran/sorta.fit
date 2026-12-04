@@ -1,5 +1,6 @@
 """Unit tests for sortafit.team_server.db — SQLite default driver."""
 import os
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -140,53 +141,216 @@ class TestPostgresConcurrencySerialization:
         assert store.lock.locked() is False
 
 
-class TestSqliteConcurrencyPragmas:
-    """SQLite must be opened with WAL + busy_timeout for the threading server.
-
-    Without WAL, a writer blocks all readers and concurrent ingest from
-    multiple runner instances surfaces as 500-storms. ``busy_timeout`` makes
-    the engine retry internally for a few seconds before raising, so brief
-    write contention doesn't bubble up to the HTTP layer.
+class TestSqlitePragmas:
+    """SQLite is opened with WAL + busy_timeout so dashboard reads don't
+    block ingest writes and brief lock contention is retried inside SQLite.
+    (These PRAGMAs are *not* what makes the store thread-safe — see
+    ``TestSqliteConcurrency`` for that.)
     """
 
     def test_wal_mode_enabled(self, tmp_path):
         s = open_store("", sorta_root=tmp_path)
         try:
-            mode = s.conn.execute("PRAGMA journal_mode").fetchone()[0]
-            timeout = s.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            with s.lock:
+                mode = s.conn.execute("PRAGMA journal_mode").fetchone()[0]
+                timeout = s.conn.execute("PRAGMA busy_timeout").fetchone()[0]
         finally:
             s.close()
         assert str(mode).lower() == "wal"
         assert int(timeout) >= 1000
 
-    def test_insert_events_is_one_transaction(self, tmp_path):
-        """A 50-event batch should be one fsync, not 50.
 
-        Detection: the SQLite connection is in ``isolation_level=None``
-        (autocommit) by design, so ``insert_events`` opens an explicit
-        transaction. We assert that the autocommit flag is False mid-batch
-        by hooking into the insert helper.
-        """
+class TestSqliteBatchAtomicity:
+    def test_failed_batch_writes_nothing(self, store):
+        """A batch is one transaction: an error mid-batch rolls back the rows
+        already inserted, so a retried batch never leaves half a copy behind."""
+        batch = [_event(event="a"), _event(event="b"),
+                 _event(event="c", data=object()),  # not JSON-serializable
+                 _event(event="d")]
+        with pytest.raises(TypeError):
+            insert_events(store, "team-1", batch)
+        assert query_events(store, "team-1") == []
+        # The connection is usable afterwards (no transaction left open).
+        assert insert_events(store, "team-1", [_event(event="ok")]) == 1
+        assert [r["event"] for r in query_events(store, "team-1")] == ["ok"]
+
+
+class TestSqliteConcurrency:
+    """The HTTP server is a ``ThreadingMixIn`` server, so ingest and dashboard
+    calls arrive on many threads at once and share one ``EventStore``.
+
+    Regression: the store used to share a single ``check_same_thread=False``
+    connection with no serialization, so concurrent ``insert_events`` calls
+    interleaved ``BEGIN``/``COMMIT`` on the same connection — "cannot start a
+    transaction within a transaction", ``InterfaceError``, and batches that
+    were partially committed or lost (4 threads x 200 batches wrote only
+    410-592 of 4000 rows).
+    """
+
+    def test_concurrent_batches_all_committed(self, store):
+        threads_n, batches_n, per_batch = 4, 150, 5
+        errors: list[BaseException] = []
+        start = threading.Barrier(threads_n + 1)
+
+        def writer(tid: int) -> None:
+            start.wait()
+            for b in range(batches_n):
+                batch = [
+                    _event(machine_id=f"mach-{tid}", event=f"e{b}-{i}")
+                    for i in range(per_batch)
+                ]
+                try:
+                    insert_events(store, "team-1", batch)
+                except BaseException as exc:  # noqa: BLE001 — collected
+                    errors.append(exc)
+
+        def reader() -> None:
+            start.wait()
+            for _ in range(100):
+                try:
+                    query_events(store, "team-1", limit=50)
+                    list_machines(store, "team-1")
+                except BaseException as exc:  # noqa: BLE001 — collected
+                    errors.append(exc)
+
+        workers = [threading.Thread(target=writer, args=(t,))
+                   for t in range(threads_n - 1)]
+        workers.append(threading.Thread(target=reader))
+        for t in workers:
+            t.start()
+        start.wait()
+        for t in workers:
+            t.join(timeout=60)
+
+        assert not errors, f"concurrent store use raised: {errors[:3]!r}"
+        expected = (threads_n - 1) * batches_n * per_batch
+        with store.lock:
+            count = store.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        assert count == expected
+
+    def test_sqlite_calls_hold_store_lock(self, tmp_path):
+        """Every SQLite operation runs under ``store.lock`` (like Postgres)."""
+        s = open_store("", sorta_root=tmp_path)
+        observed: list[bool] = []
+        real_conn = s.conn
+
+        class _Spy:
+            def __getattr__(self, name):
+                attr = getattr(real_conn, name)
+                if name in ("execute", "executemany", "executescript"):
+                    def wrapped(*a, **kw):
+                        observed.append(s.lock.locked())
+                        return attr(*a, **kw)
+                    return wrapped
+                return attr
+
+        s.conn = _Spy()
+        try:
+            insert_event(s, "team-1", _event())
+            insert_events(s, "team-1", [_event(), _event()])
+            query_events(s, "team-1")
+            list_machines(s, "team-1")
+        finally:
+            s.conn = real_conn
+            s.close()
+        assert observed and all(observed), observed
+        assert s.lock.locked() is False
+
+
+class TestEventUuidDedupe:
+    """Uploader retries re-send events; ``event_uuid`` makes ingest idempotent."""
+
+    def test_same_uuid_inserted_once(self, store):
+        ev = _event(event_uuid="u-1")
+        assert insert_events(store, "team-1", [ev]) == 1
+        assert insert_events(store, "team-1", [ev, _event(event_uuid="u-2")]) == 1
+        rows = query_events(store, "team-1")
+        assert len(rows) == 2
+
+    def test_duplicate_inside_one_batch(self, store):
+        ev = _event(event_uuid="u-1")
+        assert insert_events(store, "team-1", [ev, dict(ev)]) == 1
+        assert len(query_events(store, "team-1")) == 1
+
+    def test_uuid_scoped_per_team(self, store):
+        ev = _event(event_uuid="u-1")
+        insert_events(store, "team-1", [ev])
+        assert insert_events(store, "team-2", [ev]) == 1
+        assert len(query_events(store, "team-2")) == 1
+
+    def test_events_without_uuid_are_not_deduped(self, store):
+        assert insert_events(store, "team-1", [_event(), _event()]) == 2
+        assert len(query_events(store, "team-1")) == 2
+
+    def test_non_string_or_oversized_uuid_ignored(self, store):
+        assert insert_events(store, "team-1", [
+            _event(event_uuid=123), _event(event_uuid=123),
+            _event(event_uuid="x" * 500), _event(event_uuid="x" * 500),
+        ]) == 4
+
+    def test_existing_db_without_uuid_column_is_migrated(self, tmp_path):
+        import sqlite3
+
+        db_path = tmp_path / ".sorta" / "team-server.db"
+        db_path.parent.mkdir(parents=True)
+        legacy = sqlite3.connect(str(db_path))
+        legacy.executescript(
+            """
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id TEXT NOT NULL,
+                machine_id TEXT NOT NULL,
+                runner TEXT,
+                event TEXT NOT NULL,
+                cycle_id TEXT,
+                timestamp TEXT NOT NULL,
+                data TEXT,
+                received_at TEXT NOT NULL
+            );
+            INSERT INTO events (customer_id, machine_id, runner, event,
+                timestamp, received_at)
+            VALUES ('team-1', 'mach-1', 'loop', 'legacy',
+                '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+            """
+        )
+        legacy.commit()
+        legacy.close()
+
         s = open_store("", sorta_root=tmp_path)
         try:
-            in_tx = []
-            real_insert = db_module.insert_event
-
-            def trace(store, team_id, event):
-                in_tx.append(store.conn.in_transaction)
-                return real_insert(store, team_id, event)
-
-            from unittest.mock import patch as _patch
-            with _patch.object(db_module, "insert_event", side_effect=trace):
-                batch = [_event(event=f"e{i}") for i in range(5)]
-                insert_events(s, "team-x", batch)
-            # Inside the explicit BEGIN, in_transaction must be True for
-            # every per-row insert.
-            assert all(in_tx), (
-                f"expected all inserts inside one transaction, saw {in_tx!r}"
-            )
+            ev = _event(event_uuid="u-1")
+            assert insert_events(s, "team-1", [ev]) == 1
+            assert insert_events(s, "team-1", [ev]) == 0
+            events = [r["event"] for r in query_events(s, "team-1")]
+            assert events == ["legacy", "cycle_started"]
         finally:
             s.close()
+        # Re-opening an already-migrated DB is a no-op.
+        s2 = open_store("", sorta_root=tmp_path)
+        s2.close()
+
+
+class TestQueryOrdering:
+    """Events are ordered by their own ``timestamp``, not by ``received_at``.
+
+    After an outage the uploader replays a backlog of *old* events; ordering
+    by arrival time made that backlog look like the latest activity.
+    """
+
+    def test_late_arriving_backlog_is_not_latest(self, store):
+        insert_event(store, "team-1", _event(event="new",
+                                             timestamp="2026-01-02T00:00:00Z"))
+        # Backlog uploaded afterwards, but it happened earlier.
+        insert_event(store, "team-1", _event(event="old",
+                                             timestamp="2026-01-01T00:00:00Z"))
+        rows = query_events(store, "team-1")
+        assert [r["event"] for r in rows] == ["old", "new"]
+        latest = query_events(store, "team-1", limit=1)
+        assert [r["event"] for r in latest] == ["new"]
+
+    def test_equal_timestamps_keep_insert_order(self, store):
+        insert_events(store, "team-1", [_event(event=e) for e in "abc"])
+        assert [r["event"] for r in query_events(store, "team-1")] == ["a", "b", "c"]
 
 
 class TestSqliteUrlPathHandling:
@@ -233,20 +397,96 @@ class TestPostgresInitSchema:
         store = EventStore(conn=conn, driver="postgres")
         init_schema(store)
 
-        # Three statements: CREATE TABLE + 2 CREATE INDEX. They must be
-        # individual execute() calls.
-        assert len(executed) == 3, (
-            f"expected 3 separate execute() calls, got {len(executed)}: "
+        # CREATE TABLE, the event_uuid migration, and four indexes — each
+        # an individual execute() call.
+        assert len(executed) == 6, (
+            f"expected 6 separate execute() calls, got {len(executed)}: "
             f"{executed!r}"
         )
         assert any("CREATE TABLE" in s for s in executed)
-        assert sum("CREATE INDEX" in s for s in executed) == 2
+        assert sum("CREATE INDEX" in s or "CREATE UNIQUE INDEX" in s
+                   for s in executed) == 4
+        # Existing deployments are migrated in place, idempotently.
+        assert any("ADD COLUMN IF NOT EXISTS event_uuid" in s for s in executed)
+        assert any("CREATE UNIQUE INDEX IF NOT EXISTS" in s
+                   and "event_uuid" in s for s in executed)
+        # The migration must run before the unique index that needs it.
+        alter_idx = next(i for i, s in enumerate(executed) if "ALTER TABLE" in s)
+        uniq_idx = next(i for i, s in enumerate(executed) if "UNIQUE" in s)
+        assert alter_idx < uniq_idx
         # No statement should bundle multiple DDL blocks via ';' separation.
         for stmt in executed:
             inner = stmt.strip().rstrip(";")
             assert ";" not in inner, (
                 f"multi-statement bundle leaked through: {stmt!r}"
             )
+
+
+class TestPostgresInsertEvents:
+    def test_batch_is_one_locked_transaction_and_dedupes(self):
+        """Postgres batches run inside ``conn.transaction()`` under the store
+        lock and use ``ON CONFLICT DO NOTHING`` so uuid duplicates are skipped
+        (rowcount 0) instead of failing the batch."""
+        lock_held: list[bool] = []
+        executed: list[tuple[str, tuple]] = []
+        rowcounts = iter([1, 0, 1])
+
+        cursor = MagicMock()
+        cursor.__enter__ = MagicMock(return_value=cursor)
+        cursor.__exit__ = MagicMock(return_value=False)
+
+        def execute(sql, params=None):
+            lock_held.append(store.lock.locked())
+            executed.append((sql, params))
+            cursor.rowcount = next(rowcounts)
+
+        cursor.execute = MagicMock(side_effect=execute)
+        conn = MagicMock()
+        conn.cursor = MagicMock(return_value=cursor)
+        store = EventStore(conn=conn, driver="postgres")
+
+        written = insert_events(store, "team-1", [
+            _event(event_uuid="u-1"), _event(event_uuid="u-1"),
+            _event(event_uuid="u-2"),
+        ])
+        assert written == 2
+        assert conn.transaction.call_count == 1
+        assert all(lock_held)
+        assert all("ON CONFLICT DO NOTHING" in sql for sql, _ in executed)
+        assert executed[0][1][-1] == "u-1"
+
+
+class TestSqliteRollback:
+    def test_db_error_mid_batch_rolls_back(self, tmp_path):
+        import sqlite3
+
+        s = open_store("", sorta_root=tmp_path)
+        real_conn = s.conn
+        inserts = {"n": 0}
+
+        class _FailThirdInsert:
+            def __getattr__(self, name):
+                return getattr(real_conn, name)
+
+            def execute(self, sql, *args):
+                if sql.startswith("INSERT"):
+                    inserts["n"] += 1
+                    if inserts["n"] == 3:
+                        raise sqlite3.OperationalError("disk I/O error")
+                return real_conn.execute(sql, *args)
+
+        s.conn = _FailThirdInsert()
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                insert_events(s, "team-1",
+                              [_event(event=f"e{i}") for i in range(5)])
+        finally:
+            s.conn = real_conn
+        try:
+            assert query_events(s, "team-1") == []
+            assert real_conn.in_transaction is False
+        finally:
+            s.close()
 
 
 @pytest.mark.skipif(

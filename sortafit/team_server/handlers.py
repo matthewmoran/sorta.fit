@@ -22,8 +22,10 @@ from sortafit.team_server.db import (
 
 
 REQUIRED_EVENT_FIELDS = ("event", "timestamp", "machine_id")
-DEFAULT_DASHBOARD_LIMIT = 1000
+# Events loaded per machine for the dashboard view (``limit`` in the request
+# body overrides it, clamped to ``MAX_PER_MACHINE_EVENT_LIMIT``).
 DEFAULT_PER_MACHINE_EVENT_LIMIT = 500
+MAX_PER_MACHINE_EVENT_LIMIT = 5000
 
 
 def _err(status: int, message: str) -> tuple[int, dict]:
@@ -61,7 +63,14 @@ def handle_ingest(
         cleaned.append(entry)
 
     written = insert_events(store, team_id, cleaned)
-    return 200, {"success": True, "written": written}
+    # ``duplicates`` counts events skipped because their ``event_uuid`` was
+    # already stored (an uploader retry), so clients can tell them apart
+    # from a short write.
+    return 200, {
+        "success": True,
+        "written": written,
+        "duplicates": len(cleaned) - written,
+    }
 
 
 def handle_dashboard(
@@ -71,41 +80,30 @@ def handle_dashboard(
 ) -> tuple[int, dict]:
     """``POST /api/v1/dashboard`` — aggregated view-model across machines.
 
-    Fetches recent events for the authenticated team in one query and groups
-    them per machine in Python. The previous implementation issued one
-    ``query_events`` per machine on top of ``list_machines``; with N machines
-    that produced N+1 queries per dashboard poll (every 5s per connected
-    client). The single-query approach scales linearly with row count rather
-    than machine count.
+    Loads the most recent ``limit`` events *per machine* (by the event's own
+    timestamp) with one indexed query per machine. A single team-wide query
+    split per machine afterwards let a busy machine push a quiet machine's
+    events out of the window, and ordering by arrival time made a backlog
+    replayed after an outage look like the latest activity.
     """
     if not team_id:
         return _err(401, "Unauthorized")
 
     try:
-        limit = int(body.get("limit", DEFAULT_DASHBOARD_LIMIT))
+        limit = int(body.get("limit", DEFAULT_PER_MACHINE_EVENT_LIMIT))
     except (TypeError, ValueError):
-        limit = DEFAULT_DASHBOARD_LIMIT
-    limit = max(1, min(limit, 10000))
-
-    all_events = query_events(store, team_id, limit=limit)
-    by_machine: dict[str, list[dict]] = {}
-    for ev in all_events:
-        mid = ev.get("machine_id") or ""
-        if not mid:
-            continue
-        by_machine.setdefault(mid, []).append(ev)
-
-    machine_ids = list_machines(store, team_id)
-    for mid in machine_ids:
-        by_machine.setdefault(mid, [])
+        limit = DEFAULT_PER_MACHINE_EVENT_LIMIT
+    limit = max(1, min(limit, MAX_PER_MACHINE_EVENT_LIMIT))
 
     machine_views: list[dict] = []
     rate_limited_machines = 0
     active_runners: set[str] = set()
     cards_in_progress_total = 0
 
-    for machine_id in sorted(by_machine.keys()):
-        machine_events = by_machine[machine_id][-DEFAULT_PER_MACHINE_EVENT_LIMIT:]
+    for machine_id in list_machines(store, team_id):
+        machine_events = query_events(
+            store, team_id, limit=limit, machine_id=machine_id,
+        )
         view = derive_dashboard_state(machine_events, None)
         view["machine_id"] = machine_id
         view["events_seen"] = len(machine_events)

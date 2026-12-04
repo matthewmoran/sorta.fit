@@ -20,6 +20,12 @@ from sortafit.utils import log_info, log_warn
 
 _SAFE_NAME = re.compile(r"^[a-zA-Z0-9_-]+$")
 
+# Team prompt overrides written by ``cloud_config_sync`` (relative to
+# ``sorta_root``). When ``<dir>/<runner>.md`` exists it wins over the
+# bundled ``prompts/<runner>.md`` at runtime (see
+# ``BaseRunner._resolve_prompt_path``).
+_TEAM_PROMPTS_DIR = Path(".sorta") / "team-prompts"
+
 
 def _validate_name(value: str, label: str) -> None:
     """Validate that a name contains only safe filesystem characters."""
@@ -70,6 +76,21 @@ def _save_manifest(versions_dir: Path, entries: list[dict]) -> None:
         except OSError:
             pass
         raise
+
+
+def _team_override_path(sorta_root: str, runner_name: str) -> Path:
+    """Return the team prompt override path for a runner (may not exist)."""
+    _validate_name(runner_name, "runner name")
+    return Path(sorta_root) / _TEAM_PROMPTS_DIR / f"{runner_name}.md"
+
+
+def _is_within(path: Path, directory: Path) -> bool:
+    """True when ``path`` resolves inside ``directory``."""
+    try:
+        path.resolve().relative_to(directory.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
 
 
 def _content_hash(content: str) -> str:
@@ -175,7 +196,11 @@ def rollback_prompt(
     """Restore a previous prompt version.
 
     Creates a backup snapshot of the current prompt before overwriting, so
-    the overwritten version is never lost.
+    the overwritten version is never lost. The version is restored into
+    ``prompts/<runner>.md`` (or the stored ``source_path`` when it lies
+    inside ``prompts/``). Refuses while a team prompt override
+    (``.sorta/team-prompts/<runner>.md``) is active, because the override
+    wins at runtime and is owned by team config sync.
 
     Args:
         sorta_root: Path to the sorta.fit root directory.
@@ -188,7 +213,8 @@ def rollback_prompt(
 
     Raises:
         ValueError: If the runner name or version timestamp is invalid,
-            the runner has no versions, or the version doesn't exist.
+            the runner has no versions, the version doesn't exist, or a
+            team prompt override is active for the runner.
     """
     _validate_name(version_timestamp, "version timestamp")
     vdir = _versions_dir(sorta_root, runner_name)
@@ -214,18 +240,38 @@ def rollback_prompt(
             f"Snapshot file missing for version '{version_timestamp}' of runner '{runner_name}'"
         )
 
+    # Rollback restores into the bundled prompts/ directory. While a team
+    # override exists it is what the runners actually load, so writing
+    # prompts/<runner>.md would change nothing; and the override itself is
+    # owned by team config sync (rewritten on every sync), so writing there
+    # would be silently reverted. Refuse rather than report a no-op success.
+    override_path = _team_override_path(sorta_root, runner_name)
+    if override_path.is_file():
+        raise ValueError(
+            f"Cannot roll back '{runner_name}': a team prompt override is active at "
+            f"{override_path} and takes precedence over prompts/{runner_name}.md at "
+            f"runtime. It is managed by team config sync (TEAM_CONFIG_ENABLED) and is "
+            f"rewritten on every sync. Change the prompt on the team server instead, "
+            f"or remove the override (drop it from the team config so the next sync "
+            f"deletes it, or delete the file if team config sync is off) and retry."
+        )
+
     target_content = snapshot_path.read_text(encoding="utf-8")
 
     stored_source = target_entry.get("source_path", "")
     default_path = Path(sorta_root) / "prompts" / f"{runner_name}.md"
     prompts_dir = Path(sorta_root).resolve() / "prompts"
+    team_dir = Path(sorta_root) / _TEAM_PROMPTS_DIR
     if stored_source and Path(stored_source).is_absolute():
         candidate = Path(stored_source)
-        try:
-            resolved = candidate.resolve()
-            resolved.relative_to(prompts_dir)
-            template_path = resolved
-        except ValueError:
+        if _is_within(candidate, prompts_dir):
+            template_path = candidate.resolve()
+        elif _is_within(candidate, team_dir):
+            # Snapshot was taken while a team override was active; the
+            # override is gone now, so the runtime resolves the bundled
+            # prompt -- restore there.
+            template_path = default_path
+        else:
             log_warn(
                 f"Stored source_path {stored_source!r} is outside prompts dir; using default"
             )

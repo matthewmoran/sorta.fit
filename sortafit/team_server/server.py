@@ -38,10 +38,17 @@ from sortafit.team_server.handlers import (
     handle_ingest,
     parse_body_json,
 )
-from sortafit.utils import log_error, log_info
+from sortafit.utils import configure_utf8_stdio, log_error, log_info
 
 
 MAX_PAYLOAD_BYTES = 1_048_576  # 1 MB — protects against runaway clients
+# Upper bound on how much of a rejected request body (413, 401, 404, ...) the
+# server reads and discards before replying. Replying without reading the
+# body makes the kernel reset the connection while the client is still
+# sending, so the client sees ConnectionReset/Aborted instead of the status
+# code. Bodies beyond this cap are not drained: the reply is still sent and
+# the connection closed, and the client may observe a reset.
+MAX_DRAIN_BYTES = 8 * MAX_PAYLOAD_BYTES
 
 DASHBOARD_HTML_FILENAME = "team-dashboard.html"
 
@@ -148,40 +155,55 @@ class TeamServerHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_body_raw(self) -> tuple[bool, bytes, str]:
-        """Read up to MAX_PAYLOAD_BYTES of body. Returns (ok, raw, error)."""
+        """Read up to MAX_PAYLOAD_BYTES of body. Returns (ok, raw, error).
+
+        An oversized body is drained (up to ``MAX_DRAIN_BYTES``) before the
+        error is returned so the caller's 413 actually reaches the client.
+        """
         length_str = self.headers.get("Content-Length", "")
         try:
             length = int(length_str) if length_str else 0
         except ValueError:
+            self.close_connection = True
             return False, b"", "Invalid Content-Length"
         if length < 0:
+            self.close_connection = True
             return False, b"", "Invalid Content-Length"
         if length > MAX_PAYLOAD_BYTES:
+            self._drain_request_body()
             return False, b"", "Payload too large"
         raw = self.rfile.read(length) if length > 0 else b""
         return True, raw, ""
 
     def _drain_request_body(self) -> None:
-        """Discard the request body. Used before sending early-rejection responses
-        so the client doesn't observe a connection reset on Windows."""
+        """Discard the request body before sending an early-rejection response.
+
+        Without this the client observes a connection reset (on Windows in
+        particular) instead of the response. Reads at most
+        ``MAX_DRAIN_BYTES`` so a misbehaving client can't make us read an
+        unbounded body; if the body is larger (or unreadable) the connection
+        is marked for closing after the response.
+        """
         length_str = self.headers.get("Content-Length", "")
         try:
             length = int(length_str) if length_str else 0
         except ValueError:
+            self.close_connection = True
             return
         if length <= 0:
             return
-        # Cap at MAX_PAYLOAD_BYTES so a misbehaving client can't make us read
-        # an unbounded body before we reject the request.
-        remaining = min(length, MAX_PAYLOAD_BYTES)
+        if length > MAX_DRAIN_BYTES:
+            self.close_connection = True
+        remaining = min(length, MAX_DRAIN_BYTES)
         try:
             while remaining > 0:
                 chunk = self.rfile.read(min(remaining, 65536))
                 if not chunk:
+                    self.close_connection = True
                     break
                 remaining -= len(chunk)
         except OSError:
-            pass
+            self.close_connection = True
 
     # ── routing ────────────────────────────────────────────────────────
 
@@ -398,6 +420,10 @@ def main(argv: list[str] | None = None) -> None:
     configured or the token configuration is malformed — the server never
     starts without authentication.
     """
+    # The ``sortafit-team-server`` console script lands here directly, so
+    # force UTF-8 stdio before anything is printed (redirected output on
+    # Windows otherwise defaults to cp1252).
+    configure_utf8_stdio()
     args = _parse_args(argv)
 
     try:

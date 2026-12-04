@@ -60,7 +60,7 @@ A dry-run report entry for a Teams notification looks like:
 
 ## Notification Events
 
-Teams Adaptive Cards are emitted for six runner lifecycle events. Each fires alongside the equivalent `log_event(...)` call so the event log remains the authoritative record. The dispatch sites are identical to the Slack backend's — both backends share the same `notify(...)` call.
+Teams Adaptive Cards are emitted for six runner lifecycle events plus the monthly BYOK budget alert. Each fires alongside the equivalent `log_event(...)` call so the event log remains the authoritative record. The dispatch sites are identical to the Slack backend's — both backends share the same `notify(...)` call.
 
 | Event | Emitted by | Source location | Fields included |
 |-------|-----------|-----------------|-----------------|
@@ -70,6 +70,7 @@ Teams Adaptive Cards are emitted for six runner lifecycle events. Each fires alo
 | `card_bounced` | bounce | `sortafit/runners/bounce.py` (rework + escalation) | `card_key`, `card_title`, `runner_name`, `pr_url`, `bounce_count`, `escalated` |
 | `card_completed` | merge | `sortafit/runners/merge.py` (after `pr_merged`) | `card_key`, `card_title`, `runner_name`, `pr_url`, `merge_strategy` |
 | `runner_error` | All runners (via `BaseRunner.run()`) and `loop.py` | `sortafit/runners/base.py`, `sortafit/loop.py` | `runner_name`, `card_key`, `error` (truncated) |
+| `byok_budget_alert` | loop (end of cycle, at most once per month) | `sortafit/byok_budget.py` (`evaluate_budget`) | `runner_name` (`loop`), `period`, `spent_usd`, `limit_usd`, `pct_used`, `alert_threshold_pct` — see [BYOK Usage Tracking](byok-usage-tracking.md#byok_budget_alert) |
 
 The base-runner per-card error path and the loop-level runner error path are distinct surfaces — both fire when an exception bubbles all the way up.
 
@@ -131,6 +132,7 @@ Beyond the common card / title / runner / event / time facts, each event surface
 | `card_bounced` | `Bounces`, `Escalated` (when `escalated=True`) |
 | `card_completed` | `Strategy` |
 | `runner_error` | `Error` (truncated to 500 chars) |
+| `byok_budget_alert` | `Period`, `Spent`, `Budget`, `Used`, `Threshold` (e.g. `2026-05`, `$85.12`, `$100.00`, `85.12%`, `80%`). Values are re-rendered from parsed numbers / a strict `YYYY-MM` period by `slack.budget_alert_parts()`; any field that does not parse is omitted. |
 
 ### Truncation and Limits
 
@@ -163,7 +165,7 @@ notify(
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `config` | `Config` | Loaded configuration. The dispatcher reads `slack_webhook_url`, `teams_webhook_url`, `dry_run`, `board_adapter`, and `board_domain`. |
-| `event_type` | `str` | Event identifier. One of `card_picked_up`, `pr_opened`, `review_posted`, `card_bounced`, `card_completed`, `runner_error`. Unknown event types render via a generic fallback. |
+| `event_type` | `str` | Event identifier. One of `card_picked_up`, `pr_opened`, `review_posted`, `card_bounced`, `card_completed`, `runner_error`, `byok_budget_alert`. Unknown event types render via a generic fallback. |
 | `**fields` | keyword args | Event-specific fields (see the event table above). Unrecognized fields are silently ignored — this is the chokepoint enforcing the sensitive-data rule. |
 
 **Returns:** `None`. Never raises.
@@ -225,7 +227,7 @@ payload = build_teams_payload(
 | `runner_name` | `str` (kw-only) | Runner name surfaced in the summary and `Runner` fact. |
 | `url` | `str` (kw-only) | Optional URL for an `Action.OpenUrl`. When empty, no action button is rendered. |
 | `config` | `Config \| None` (kw-only) | Optional config; when supplied and the adapter is Jira, a board link fact is appended (only when `url` is empty). |
-| `extra` | `dict \| None` (kw-only) | Allow-listed extras: `verdict`, `merge_strategy`, `bounce_count`, `escalated`, `error`. Other keys are silently dropped. |
+| `extra` | `dict \| None` (kw-only) | Allow-listed extras: `verdict`, `merge_strategy`, `bounce_count`, `escalated`, `error`, `budget` (the normalized dict from `budget_alert_parts()`). Other keys are silently dropped. |
 
 **Returns:** `dict` ready for `requests.post(json=...)`.
 

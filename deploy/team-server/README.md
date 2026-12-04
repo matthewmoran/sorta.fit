@@ -164,6 +164,17 @@ fly secrets set TEAM_SERVER_TOKENS=core:your-team-token-here
 fly deploy
 ```
 
+Fly mounts the `teamdata` volume owned by root, while the server runs as the
+unprivileged `app` user (uid/gid 10001). The image's entrypoint
+(`deploy/team-server/entrypoint.py`) handles this: the container starts as
+root, the entrypoint chowns `/srv/sortafit/.sorta` (override with
+`TEAM_SERVER_DATA_DIR`) to `APP_UID:APP_GID`, then drops to that user before
+starting the server — and exits instead of running as root if it can't. No
+manual `chown` or `fly ssh` step is needed. The same applies to host bind
+mounts with plain `docker run -v /host/dir:/srv/sortafit/.sorta`. If you
+start the container with `--user 10001:10001`, the entrypoint skips the root
+step, so the mounted directory must already be writable by that uid.
+
 The Postgres manifest omits the `[[mounts]]` block on purpose — the server
 never touches the local filesystem when `DATABASE_URL` is set. If you start
 from `fly.sqlite.toml` and switch to Postgres later, remove the `[[mounts]]`
@@ -198,3 +209,8 @@ filesystem.
 * Team scoping is enforced server-side: the team id comes from the matched
   token, never from the request body, and every query filters on it.
 * The `/healthz` endpoint is unauthenticated and intended for liveness checks.
+* The container never runs the server as root: the entrypoint only uses root
+  to fix the data directory's ownership, then switches to uid/gid 10001.
+* Upgrading is migration-free: on startup the server adds any missing column
+  (`event_uuid`, used to ignore re-sent events) and index to an existing
+  SQLite or Postgres database.

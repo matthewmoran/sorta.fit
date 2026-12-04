@@ -14,10 +14,12 @@ Supported event types (any of these may be passed as ``event_type``):
   - card_bounced
   - card_completed
   - runner_error
+  - byok_budget_alert
 
 Sensitive-data rule: payloads only contain card key, card title (truncated),
 runner name, links (PR URL, board card URL), verdict, merge strategy,
-bounce count, escalation flag, and a truncated error message. Card
+bounce count, escalation flag, a truncated error message, and the numeric
+BYOK budget figures (period, spend, limit, percentages). Card
 descriptions, comments, prompts, diffs, and ``.env`` values are never
 shipped through this module.
 """
@@ -30,6 +32,7 @@ from typing import Any
 import requests
 
 from sortafit.config import Config
+from sortafit.notifications.slack import budget_alert_parts
 from sortafit.utils import log_warn
 
 TIMEOUT_SECONDS = 5
@@ -47,7 +50,17 @@ EVENT_LABELS: dict[str, str] = {
     "card_bounced": "Card bounced",
     "card_completed": "Card completed",
     "runner_error": "Runner error",
+    "byok_budget_alert": "BYOK budget alert",
 }
+
+# Fact titles for ``byok_budget_alert`` keyed by ``budget_alert_parts`` keys.
+_BUDGET_FACTS: tuple[tuple[str, str], ...] = (
+    ("period", "Period"),
+    ("spent", "Spent"),
+    ("limit", "Budget"),
+    ("pct_used", "Used"),
+    ("threshold", "Threshold"),
+)
 
 
 def _truncate(text: str, n: int) -> str:
@@ -115,8 +128,9 @@ def build_teams_payload(
     when a ``url`` is provided.
 
     ``extra`` may contain optional fields (``verdict``, ``bounce_count``,
-    ``merge_strategy``, ``escalated``, ``error``) which are surfaced as
-    additional facts. Sensitive fields supplied via ``extra`` that are
+    ``merge_strategy``, ``escalated``, ``error``, ``budget``) which are
+    surfaced as additional facts. ``budget`` is the dict returned by
+    ``budget_alert_parts`` (already normalized to numbers / ``YYYY-MM``). Sensitive fields supplied via ``extra`` that are
     not in the allow-list below are silently dropped — this is the
     chokepoint that enforces the sensitive-data rule.
     """
@@ -153,6 +167,11 @@ def build_teams_payload(
         facts.append(
             {"title": "Error", "value": _truncate(str(error), ERROR_MAX)}
         )
+    budget = extra.get("budget")
+    if isinstance(budget, dict):
+        for key, fact_title in _BUDGET_FACTS:
+            if budget.get(key):
+                facts.append({"title": fact_title, "value": str(budget[key])})
     if config is not None:
         card_link = _card_url(config, card_key)
         if card_link and not url:
@@ -218,6 +237,8 @@ def _format_payload(
         extra["escalated"] = True
     if "error" in fields and fields.get("error"):
         extra["error"] = fields.get("error")
+    if event_type == "byok_budget_alert":
+        extra["budget"] = budget_alert_parts(fields)
 
     return build_teams_payload(
         event_type,

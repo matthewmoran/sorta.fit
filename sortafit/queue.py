@@ -7,7 +7,9 @@ ordering with no behavior change.
 
 Scoring signals (in precedence order):
 
-1. Priority label match -- highest weight, runs first
+1. Priority label match -- highest weight, runs first. Labels are
+   matched exactly (case-insensitive); ``priority:<level>`` labels are
+   compared by level so ``priority:low`` never counts as priority work
 2. Board priority field (``priority.name`` for Jira, ``priorityLabel``
    for Linear, ``priority:`` label prefix for GitHub Issues)
 3. Card age (older cards bubble up)
@@ -63,18 +65,82 @@ def _priority_rank(value: str) -> int:
     return _PRIORITY_RANKS.get(value.strip().lower(), 0)
 
 
+# Labels that encode a priority level, e.g. ``priority:low``,
+# ``Priority: High``, ``priority/p1``, ``low-priority``, ``High Priority``.
+_PRIORITY_PREFIX_LABEL = re.compile(r"^priority\s*[:/=_\-\s]\s*([a-z0-9]+)$")
+_PRIORITY_SUFFIX_LABEL = re.compile(r"^([a-z0-9]+)\s*[:/_\-\s]\s*priority$")
+
+# Levels a bare ``priority`` entry in ``QUEUE_PRIORITY_LABELS`` treats as
+# high-priority work. ``critical``/``blocker`` are common label spellings
+# that the board-field rank table doesn't carry.
+_HIGH_LABEL_LEVELS = {"critical", "blocker"}
+_HIGH_RANK_THRESHOLD = 3
+
+
+def _normalize_label(value: Any) -> str:
+    """Lowercase and strip a label; non-string / empty values become ``""``."""
+    if value is None or isinstance(value, bool):
+        return ""
+    return str(value).strip().lower()
+
+
+def _priority_label_level(label: str) -> str | None:
+    """Return the level of a ``priority:<level>``-style label, else None.
+
+    ``label`` must already be normalized (lowercase, stripped).
+    """
+    m = _PRIORITY_PREFIX_LABEL.match(label) or _PRIORITY_SUFFIX_LABEL.match(label)
+    if not m:
+        return None
+    level = m.group(1)
+    return None if level == "priority" else level
+
+
+def _is_high_level(level: str) -> bool:
+    """True when a label priority level counts as high-priority work."""
+    return level in _HIGH_LABEL_LEVELS or _priority_rank(level) >= _HIGH_RANK_THRESHOLD
+
+
 def _label_match(card_labels: list[str], priority_labels: list[str]) -> bool:
-    """Return True when any priority label is found case-insensitively."""
+    """Return True when a card label matches a configured priority label.
+
+    Matching is exact and case-insensitive -- ``urgent`` does not match
+    ``not-urgent``. Labels that carry a priority level
+    (``priority:<level>``, ``<level>-priority``, ...) are compared by
+    level:
+
+    * a configured ``priority:<level>`` entry matches any spelling of the
+      same level (``Priority: High`` / ``high-priority``);
+    * a configured bare level (``urgent``, ``p0``) matches a
+      ``priority:<level>`` label of that level;
+    * a configured bare ``priority`` matches the label ``priority`` and
+      only *high* levels (high/highest/urgent/critical/blocker/p0/p1),
+      so ``priority:low`` / ``low-priority`` never score as priority work.
+    """
     if not card_labels or not priority_labels:
         return False
-    haystacks = [str(label).lower() for label in card_labels if label]
-    for needle in priority_labels:
-        n = needle.strip().lower()
-        if not n:
+    needles = {_normalize_label(n) for n in priority_labels}
+    needles.discard("")
+    if not needles:
+        return False
+    needle_levels = {
+        level for level in (_priority_label_level(n) for n in needles) if level
+    }
+    bare_priority = "priority" in needles
+
+    for raw in card_labels:
+        label = _normalize_label(raw)
+        if not label:
             continue
-        for hay in haystacks:
-            if n in hay:
-                return True
+        if label in needles:
+            return True
+        level = _priority_label_level(label)
+        if level is None:
+            continue
+        if level in needle_levels or level in needles:
+            return True
+        if bare_priority and _is_high_level(level):
+            return True
     return False
 
 

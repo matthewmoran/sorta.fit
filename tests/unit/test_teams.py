@@ -390,3 +390,48 @@ class TestDispatcherRoutesToTeams:
         # Must not raise — defense-in-depth at the dispatcher level.
         notify(cfg, "card_picked_up", card_key="P-1", card_title="X",
                 runner_name="code")
+
+
+class TestByokBudgetAlert:
+    """``byok_budget_alert`` is routed through notify() by byok_budget."""
+
+    _FIELDS = {
+        "runner_name": "loop",
+        "period": "2026-05",
+        "spent_usd": "85.1234",
+        "limit_usd": "100.0000",
+        "pct_used": "85.12",
+        "alert_threshold_pct": "80",
+    }
+
+    def test_budget_alert_has_label_and_facts(self, tmp_path):
+        cfg = _make_config(tmp_path, webhook_url="https://outlook.office.com/webhook/abc")
+        card = _adaptive_card(_format_payload(cfg, "byok_budget_alert", dict(self._FIELDS)))
+        assert EVENT_LABELS["byok_budget_alert"] == "BYOK budget alert"
+        facts = _facts(card)
+        assert facts["Event"] == "BYOK budget alert"
+        assert facts["Period"] == "2026-05"
+        assert facts["Spent"] == "$85.12"
+        assert facts["Budget"] == "$100.00"
+        assert facts["Used"] == "85.12%"
+        assert facts["Threshold"] == "80%"
+
+    def test_budget_alert_fields_are_sanitized(self, tmp_path):
+        cfg = _make_config(tmp_path, webhook_url="https://outlook.office.com/webhook/abc")
+        fields = dict(self._FIELDS)
+        fields["period"] = "[click](https://evil.example)"
+        fields["spent_usd"] = "**pwned**"
+        payload = _format_payload(cfg, "byok_budget_alert", fields)
+        dumped = json.dumps(payload)
+        assert "evil.example" not in dumped
+        assert "pwned" not in dumped
+        facts = _facts(_adaptive_card(payload))
+        assert "Period" not in facts
+        assert "Spent" not in facts
+        assert facts["Budget"] == "$100.00"
+
+    def test_budget_fields_not_shown_for_other_events(self, tmp_path):
+        cfg = _make_config(tmp_path, webhook_url="https://outlook.office.com/webhook/abc")
+        fields = dict(self._FIELDS, card_key="P-1")
+        facts = _facts(_adaptive_card(_format_payload(cfg, "card_picked_up", fields)))
+        assert "Spent" not in facts and "Budget" not in facts

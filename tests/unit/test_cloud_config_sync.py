@@ -327,6 +327,59 @@ class TestUnknownKeys:
         assert cfg.max_cards_code == original
 
 
+class TestClaudeTimeoutMinutes:
+    """``claude_timeout_minutes`` (CLAUDE_TIMEOUT_MINUTES; 0 = no limit) can
+    be set team-wide, with the same validation as ``.env``."""
+
+    def test_is_allowlisted(self):
+        assert "claude_timeout_minutes" in _ALLOWED_KEYS
+
+    @responses.activate
+    @pytest.mark.parametrize("raw, expected", [(90, 90), ("45", 45), (0, 0)])
+    def test_synced_and_coerced_to_int(self, tmp_path, raw, expected):
+        responses.add(responses.GET, ENDPOINT,
+                      json={"claude_timeout_minutes": raw}, status=200)
+        cfg = _make_config(tmp_path)
+        result = sync_team_config(cfg)
+        assert "claude_timeout_minutes" in result.overridden
+        assert cfg.claude_timeout_minutes == expected
+
+    @responses.activate
+    @pytest.mark.parametrize("raw", [-5, "-1", True, "soon", 1.5])
+    def test_invalid_values_rejected(self, tmp_path, raw):
+        responses.add(responses.GET, ENDPOINT,
+                      json={"claude_timeout_minutes": raw}, status=200)
+        cfg = _make_config(tmp_path)
+        original = cfg.claude_timeout_minutes
+        result = sync_team_config(cfg)
+        assert "claude_timeout_minutes" in result.rejected_keys
+        assert cfg.claude_timeout_minutes == original
+
+
+class TestIntMinimumsMatchEnvValidation:
+    """``load_config`` rejects negative counts/intervals in ``.env``; a team
+    config must not be able to push values ``.env`` would refuse."""
+
+    @responses.activate
+    @pytest.mark.parametrize("key", ["max_cards_code", "poll_interval_idle",
+                                     "max_bounces", "max_skip_retries"])
+    def test_negative_rejected(self, tmp_path, key):
+        responses.add(responses.GET, ENDPOINT, json={key: -1}, status=200)
+        cfg = _make_config(tmp_path)
+        original = getattr(cfg, key)
+        result = sync_team_config(cfg)
+        assert key in result.rejected_keys
+        assert getattr(cfg, key) == original
+
+    @responses.activate
+    def test_review_max_diff_chars_must_be_positive(self, tmp_path):
+        responses.add(responses.GET, ENDPOINT,
+                      json={"review_max_diff_chars": 0}, status=200)
+        cfg = _make_config(tmp_path)
+        result = sync_team_config(cfg)
+        assert "review_max_diff_chars" in result.rejected_keys
+
+
 class TestPromptCache:
     @responses.activate
     def test_prompts_written_to_cache(self, tmp_path):
@@ -473,3 +526,162 @@ class TestNoOpWhenDisabled:
             result = sync_team_config(cfg)
         assert result.ok is True
         mock_get.assert_not_called()
+
+
+class TestRevertsRemovedKeys:
+    """Keys the server stops sending must return to their pre-sync
+    (baseline) value -- config is loaded once at startup, so without a
+    revert a removed team setting would stick for the life of the process."""
+
+    @responses.activate
+    def test_key_removed_from_payload_reverts_to_baseline(self, tmp_path):
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 7}, status=200)
+        responses.add(responses.GET, ENDPOINT, json={}, status=200)
+        cfg = _make_config(tmp_path, max_cards_code=2)
+
+        sync_team_config(cfg)
+        assert cfg.max_cards_code == 7
+
+        result = sync_team_config(cfg)
+        assert result.ok is True
+        assert cfg.max_cards_code == 2
+        assert result.reverted == ["max_cards_code"]
+
+    @responses.activate
+    def test_baseline_is_the_pre_sync_value_not_the_last_synced_one(self, tmp_path):
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 7}, status=200)
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 9}, status=200)
+        responses.add(responses.GET, ENDPOINT, json={"merge_strategy": "squash"}, status=200)
+        cfg = _make_config(tmp_path, max_cards_code=2)
+
+        sync_team_config(cfg)
+        sync_team_config(cfg)
+        assert cfg.max_cards_code == 9
+        result = sync_team_config(cfg)
+        assert cfg.max_cards_code == 2
+        assert cfg.merge_strategy == "squash"
+        assert result.reverted == ["max_cards_code"]
+        assert result.overridden == ["merge_strategy"]
+
+    @responses.activate
+    def test_list_value_restored(self, tmp_path):
+        responses.add(
+            responses.GET, ENDPOINT,
+            json={"runners_enabled": ["refine"]}, status=200,
+        )
+        responses.add(responses.GET, ENDPOINT, json={}, status=200)
+        cfg = _make_config(tmp_path)
+        cfg.runners_enabled = ["refine", "code", "merge"]
+
+        sync_team_config(cfg)
+        assert cfg.runners_enabled == ["refine"]
+        sync_team_config(cfg)
+        assert cfg.runners_enabled == ["refine", "code", "merge"]
+
+    @responses.activate
+    def test_re_added_key_applies_again_after_revert(self, tmp_path):
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 7}, status=200)
+        responses.add(responses.GET, ENDPOINT, json={}, status=200)
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 5}, status=200)
+        responses.add(responses.GET, ENDPOINT, json={}, status=200)
+        cfg = _make_config(tmp_path, max_cards_code=2)
+
+        for expected in (7, 2, 5, 2):
+            sync_team_config(cfg)
+            assert cfg.max_cards_code == expected
+
+    @responses.activate
+    def test_failed_sync_keeps_previously_synced_values(self, tmp_path):
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 7}, status=200)
+        responses.add(responses.GET, ENDPOINT, status=503)
+        cfg = _make_config(tmp_path, max_cards_code=2)
+
+        sync_team_config(cfg)
+        result = sync_team_config(cfg)
+        assert result.ok is False
+        assert cfg.max_cards_code == 7
+
+    @responses.activate
+    def test_key_that_now_fails_coercion_reverts(self, tmp_path):
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 7}, status=200)
+        responses.add(
+            responses.GET, ENDPOINT, json={"max_cards_code": "lots"}, status=200,
+        )
+        cfg = _make_config(tmp_path, max_cards_code=2)
+
+        sync_team_config(cfg)
+        result = sync_team_config(cfg)
+        assert cfg.max_cards_code == 2
+        assert "max_cards_code" in result.rejected_keys
+        assert result.reverted == ["max_cards_code"]
+
+    @responses.activate
+    def test_completed_event_includes_reverted_count(self, tmp_path):
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 7}, status=200)
+        responses.add(responses.GET, ENDPOINT, json={}, status=200)
+        cfg = _make_config(tmp_path, max_cards_code=2)
+        sync_team_config(cfg)
+        sync_team_config(cfg)
+
+        events_path = tmp_path / ".sorta" / "events.jsonl"
+        lines = [json.loads(line) for line in events_path.read_text().splitlines()]
+        completed = [e for e in lines if e["event"] == "team_config_sync_completed"]
+        assert completed[0]["data"]["reverted_count"] == "0"
+        assert completed[-1]["data"]["reverted_count"] == "1"
+
+    @responses.activate
+    def test_baseline_is_per_config_instance(self, tmp_path):
+        responses.add(responses.GET, ENDPOINT, json={"max_cards_code": 7}, status=200)
+        responses.add(responses.GET, ENDPOINT, json={}, status=200)
+        first = _make_config(tmp_path, max_cards_code=2)
+        second = _make_config(tmp_path, max_cards_code=4)
+
+        sync_team_config(first)
+        result = sync_team_config(second)
+        assert result.reverted == []
+        assert second.max_cards_code == 4
+        assert first.max_cards_code == 7
+
+
+class TestInactiveSyncClearsPromptCache:
+    """Config loads once at startup, so turning sync off means restarting
+    with TEAM_CONFIG_ENABLED=false. Cached team prompts would otherwise
+    keep overriding the bundled prompts forever after."""
+
+    def _seed_cache(self, tmp_path):
+        cache_dir = tmp_path / _PROMPT_CACHE_DIR
+        cache_dir.mkdir(parents=True)
+        cached = cache_dir / "refine.md"
+        cached.write_text("old team prompt", encoding="utf-8")
+        return cached
+
+    def test_disabled_removes_cached_team_prompts(self, tmp_path):
+        cached = self._seed_cache(tmp_path)
+        cfg = _make_config(tmp_path, team_config_enabled=False)
+        with patch("sortafit.cloud_config_sync.requests.get") as mock_get:
+            result = sync_team_config(cfg)
+        assert result.reason == "disabled"
+        mock_get.assert_not_called()
+        assert not cached.exists()
+
+    def test_not_configured_removes_cached_team_prompts(self, tmp_path):
+        cached = self._seed_cache(tmp_path)
+        cfg = _make_config(tmp_path, cloud_companion_token="")
+        result = sync_team_config(cfg)
+        assert result.reason == "not_configured"
+        assert not cached.exists()
+
+    def test_disabled_without_cache_dir_is_noop(self, tmp_path):
+        cfg = _make_config(tmp_path, team_config_enabled=False)
+        result = sync_team_config(cfg)
+        assert result.ok is True
+        assert not (tmp_path / _PROMPT_CACHE_DIR).exists()
+
+    @responses.activate
+    def test_failed_sync_keeps_cached_prompts(self, tmp_path):
+        cached = self._seed_cache(tmp_path)
+        responses.add(responses.GET, ENDPOINT, status=503)
+        cfg = _make_config(tmp_path)
+        result = sync_team_config(cfg)
+        assert result.ok is False
+        assert cached.exists()

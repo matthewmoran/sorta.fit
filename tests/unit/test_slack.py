@@ -305,3 +305,52 @@ class TestSensitiveData:
         if isinstance(body, bytes):
             body = body.decode("utf-8")
         assert "SUPER_SECRET_TOKEN" not in (body or "")
+
+
+class TestByokBudgetAlert:
+    """``byok_budget_alert`` is routed through notify() by byok_budget."""
+
+    _FIELDS = {
+        "runner_name": "loop",
+        "period": "2026-05",
+        "spent_usd": "85.1234",
+        "limit_usd": "100.0000",
+        "pct_used": "85.12",
+        "alert_threshold_pct": "80",
+    }
+
+    def test_budget_alert_text(self, tmp_path):
+        cfg = _make_config(tmp_path, webhook_url="https://hooks.slack.com/x")
+        text = _format_payload(cfg, "byok_budget_alert", dict(self._FIELDS))["text"]
+        assert "BYOK budget" in text
+        assert "$85.12" in text
+        assert "$100.00" in text
+        assert "85.12%" in text
+        assert "80%" in text
+        assert "2026-05" in text
+        # Not the generic fallback ("[loop] byok_budget_alert").
+        assert "byok_budget_alert" not in text
+
+    def test_budget_alert_fields_are_sanitized(self, tmp_path):
+        cfg = _make_config(tmp_path, webhook_url="https://hooks.slack.com/x")
+        fields = dict(self._FIELDS)
+        fields["period"] = "<!channel> & <https://evil.example|click>"
+        fields["spent_usd"] = "<!here>"
+        fields["pct_used"] = "<@U123>"
+        text = _format_payload(cfg, "byok_budget_alert", fields)["text"]
+        assert "<" not in text and ">" not in text
+        assert "!channel" not in text
+        assert "!here" not in text
+        assert "evil.example" not in text
+
+    @responses.activate
+    def test_budget_alert_posts_via_dispatcher(self, tmp_path):
+        from sortafit.notifications import notify
+
+        url = "https://hooks.slack.com/services/T/B/X"
+        responses.add(responses.POST, url, json={}, status=200)
+        cfg = _make_config(tmp_path, webhook_url=url)
+        notify(cfg, "byok_budget_alert", **self._FIELDS)
+        assert len(responses.calls) == 1
+        body = json.loads(responses.calls[0].request.body)
+        assert "BYOK budget" in body["text"]

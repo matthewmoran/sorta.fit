@@ -1,8 +1,8 @@
 # BYOK Usage and Cost Tracking
 
-Bring-Your-Own-Key (BYOK) lets an installation authenticate the Claude CLI with an Anthropic API key instead of a Claude Code subscription. When BYOK is active, Sorta.Fit captures token usage and an estimated USD cost for every Claude run, writes them to the [event log](event-logging.md) as `claude_usage` events, and rolls them up in the [local dashboard](local-dashboard.md). An optional soft monthly budget emits a one-shot `byok_budget_alert` event when spend crosses a configurable percentage of the limit.
+Bring-Your-Own-Key (BYOK) lets an installation authenticate the Claude CLI with an Anthropic API key instead of a Claude Code subscription. When BYOK is active, Sorta.Fit captures token usage and an estimated USD cost for every Claude run, writes them to the [event log](event-logging.md) as `claude_usage` events, and rolls them up in the [local dashboard](local-dashboard.md). An optional soft monthly budget emits a one-shot `byok_budget_alert` event when spend crosses a configurable percentage of the limit, and sends the same alert to [Slack](slack-notifications.md) and [Microsoft Teams](teams-notifications.md) when a webhook is configured.
 
-Usage tracking is on by default whenever BYOK is active and can be switched off with `BYOK_USAGE_TRACKING_ENABLED=false`. Subscription mode (no API key) skips usage tracking entirely — per-token rates are meaningless when the user pays a flat-rate subscription.
+Usage tracking is on by default whenever BYOK is active and can be switched off with `BYOK_USAGE_TRACKING_ENABLED=false`. Subscription mode (no API key in `.env`) skips usage tracking entirely — per-token rates are meaningless when the user pays a flat-rate subscription.
 
 > Hard-cap budget enforcement (blocking runs once a limit is hit) is **out of scope** for this feature. It is tracked separately under ENT-10. The budget covered here is observability-only.
 
@@ -15,14 +15,14 @@ The pipeline has five collaborating pieces:
 | **Stream parser** | `sortafit/claude.py` | Reads the final `result` event from the Claude CLI's stream-json output, captures `usage`, `model`, and `total_cost_usd`, exposes them via `get_last_usage()` |
 | **Pricing table** | `sortafit/pricing.py` | Per-million-token USD rates for Claude model families; `estimate_cost()` prefers the CLI's reported cost and falls back to the table |
 | **Event emitter** | `sortafit/runner_lib.py` (`emit_claude_usage`) | Called after every successful Claude run from `run_claude_safe`, `BaseRunner._render_and_run_claude`, and `CodeRunner._render_and_run_claude_retry`; gated on `byok_usage_tracking_enabled` + `is_byok_active()` |
-| **Budget evaluator** | `sortafit/byok_budget.py` | Sums the current month's `claude_usage` events at the end of each cycle and emits a deduplicated `byok_budget_alert` |
+| **Budget evaluator** | `sortafit/byok_budget.py` | Sums the current month's `claude_usage` events at the end of each cycle (incrementally — only lines appended since the last cycle are parsed), emits a deduplicated `byok_budget_alert`, and dispatches it through `notifications.notify()` |
 | **Dashboard rollup** | `sortafit/setup/server.py` (`_derive_byok_usage_state`, `_handle_byok_usage`) | Aggregates `claude_usage` events into the `/api/byok-usage` payload powering the dashboard's "Usage & Cost" tab |
 
 The `.env` toggles are resolved once at startup by `load_config()`. When `BYOK_USAGE_TRACKING_ENABLED=false`, `byok_usage_tracking_enabled` is `False`; when no budget is set, `byok_budget_usd_monthly` is `0.0`. Every downstream check (event emission, budget evaluation, dashboard endpoint) reads those two fields and short-circuits accordingly.
 
 ### Key design points
 
-- **Subscription mode is silent.** `is_byok_active()` returns `False` when there is no API key on the config or in the environment, and the emitter and evaluator both no-op. An install without BYOK produces zero `claude_usage` events.
+- **Subscription mode is silent.** `is_byok_active()` returns `False` when `config.anthropic_api_key` (the `.env` value) is empty, and the emitter no-ops. A key exported only in the parent shell does **not** count: `run_claude` strips it from the Claude subprocess, so the CLI bills the subscription and recording per-token costs would produce phantom spend and budget alerts. An install without BYOK produces zero `claude_usage` events.
 - **Centralised toggles.** Runners, the dashboard endpoint, and the budget evaluator all read `config.byok_usage_tracking_enabled` and `config.byok_budget_usd_monthly`, resolved once at startup.
 - **Stable on-disk representation.** Cost values are rounded to 4 decimal places and stringified before being written to `events.jsonl` (per the [event logging](event-logging.md) string-only convention). Aggregation parses them back to floats.
 - **No new pip dependencies.** Everything uses the standard library (`decimal.Decimal` for cost arithmetic to avoid float drift, `http.server` for the API endpoint).
@@ -63,7 +63,7 @@ Emitted by `emit_claude_usage()` after every successful Claude run (rc == 0) whe
 | `runner_name` | Name of the runner that invoked Claude |
 | `cycle_id` | Polling-cycle id from `config.current_cycle_id` (set by `loop.run_loop()`) |
 | `card_key` | Card key the run was associated with. Omitted when the call has no card scope (e.g. early helper calls). |
-| `model` | Model id reported by the CLI (e.g. `claude-3-5-sonnet-20241022`). `"unknown"` when the CLI did not surface one. |
+| `model` | Model id reported by the CLI (e.g. `claude-sonnet-4-6`). `"unknown"` when the CLI's `result` event did not include a top-level `model` (current CLI builds may omit it; the cost then comes from `total_cost_usd`, or is recorded as `0` if that is missing too). |
 | `input_tokens` | Input token count (integer, stringified) |
 | `output_tokens` | Output token count |
 | `cache_creation_tokens` | Tokens billed at the cache-write rate |
@@ -85,17 +85,41 @@ Emitted at most once per calendar month by `evaluate_budget()` (called at the en
 | `pct_used` | `spent_usd / limit_usd * 100`, rounded to 2 decimals |
 | `alert_threshold_pct` | The threshold percentage that triggered the alert (`BYOK_BUDGET_ALERT_PCT`) |
 
-The alert fires once per period — subsequent cycles in the same month do not re-emit.
+The alert fires once per period — subsequent cycles in the same month do not re-emit. An in-process guard also prevents a repeat when the state file cannot be written.
+
+The same fields are dispatched through `notifications.notify(config, "byok_budget_alert", ...)`, so the alert reaches Slack (`SLACK_WEBHOOK_URL`) and/or Teams (`TEAMS_WEBHOOK_URL`) when configured. Each backend re-renders the values from parsed numbers and a strict `YYYY-MM` period (see `budget_alert_parts()` in `sortafit/notifications/slack.py`), so nothing is echoed verbatim. Example Slack text:
+
+```
+[loop] BYOK budget alert for 2026-05: $85.12 of $100.00 monthly budget spent (85.12% used, alert threshold 80%)
+```
+
+Notification failures are logged and never block the cycle; the period is recorded as alerted before the webhook call so a slow or failing webhook cannot cause a second alert.
 
 ## Pricing Table
 
-`sortafit/pricing.py` ships an in-source per-million-token rate table covering the current Claude families:
+`sortafit/pricing.py` ships an in-source per-million-token rate table (USD) taken from Anthropic's public model pricing table as of 2026-11 (`UPDATED = "2026-12-03"`):
 
-- **Sonnet** (`claude-3-5-sonnet`, `claude-3-7-sonnet`, `claude-sonnet-4`)
-- **Haiku** (`claude-3-5-haiku`, `claude-haiku-4`, `claude-3-haiku`)
-- **Opus** (`claude-3-opus`, `claude-opus-4`)
+| Prefix | Input | Output | Cache read |
+|--------|------:|-------:|-----------:|
+| `claude-fable-5-2` | 8 | 40 | 0.20 |
+| `claude-fable-5-1`, `claude-fable-5` | 10 | 50 | 1.00 |
+| `claude-mythos-5-2` | 8 | 40 | 0.80 |
+| `claude-mythos-5-1`, `claude-mythos-5` | 10 | 50 | 1.00 |
+| `claude-opus-5-5` | 4 | 20 | 0.20 |
+| `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-opus-4-5` | 5 | 25 | 0.50 |
+| `claude-opus-4` (Opus 4.0 / 4.1) | 15 | 75 | 1.50 |
+| `claude-sonnet-5-5` | 2 | 10 | 0.10 |
+| `claude-sonnet-5` | 2 | 10 | 0.20 |
+| `claude-sonnet-4-6`, `claude-sonnet-4-5`, `claude-sonnet-4` | 3 | 15 | 0.30 |
+| `claude-haiku-5-5` | 0.10 | 0.50 | 0.01 |
+| `claude-haiku-4-5`, `claude-haiku-4` | 1 | 5 | 0.10 |
+| Claude 3.x (`claude-3-7-sonnet`, `claude-3-5-sonnet`, `claude-3-5-haiku`, `claude-3-opus`, `claude-3-haiku`) | unchanged | | |
 
-Each entry records four rates: `input`, `output`, `cache_creation`, and `cache_read`. Lookup matches the **longest pricing-table prefix** against the model id, so versioned ids like `claude-3-5-sonnet-20241022` resolve to the family rates without per-version entries. Unknown models log a single `log_warn` per process and `estimate_cost()` returns `0.0` — the cycle continues.
+Each entry records four rates: `input`, `output`, `cache_creation`, and `cache_read`. Cache writes are priced at **1.25× input** (5-minute TTL) and cache reads at **0.1× input** unless a model publishes its own cache-read rate (the explicit values above). The Claude 3.x rows keep their published cache rates verbatim.
+
+Haiku 5.5 bills 0.10 / 0.50 for prompts up to 100K tokens and 0.50 / 2.50 beyond; the table uses the base tier because it only produces estimates — the CLI's `total_cost_usd` wins whenever it is present.
+
+Lookup lowercases the model id and matches the **longest pricing-table prefix**, so version-specific rows override family rows (`claude-opus-4-6` → 5/25, not the 15/75 `claude-opus-4` row) and dated ids like `claude-sonnet-4-5-20250929` resolve without per-date entries. Unknown models — including a missing, `None`, or `"unknown"` model id — log a single `log_warn` per process and `estimate_cost()` returns `0.0`; the cycle continues.
 
 The table is intentionally code-resident: model prices change rarely and ship with releases. The `UPDATED` constant at the top of `pricing.py` records when the rates were last refreshed; bump it when Anthropic revises their public pricing.
 
@@ -134,8 +158,8 @@ cost = estimate_cost("claude-3-5-sonnet-20241022", usage)
 Resolution order:
 
 1. If `usage["total_cost_usd"]` is not `None`, that value is returned (the CLI is the source of truth when it provides one).
-2. Otherwise, look up rates by longest matching family prefix and compute `(input * input_rate + output * output_rate + cache_creation * cache_creation_rate + cache_read * cache_read_rate) / 1_000_000` using `decimal.Decimal` to avoid float drift.
-3. Unknown models return `0.0` and emit a one-time `log_warn` for that model name.
+2. Otherwise, take the model from the `model` argument (falling back to `usage["model"]`), look up rates by longest matching prefix and compute `(input * input_rate + output * output_rate + cache_creation * cache_creation_rate + cache_read * cache_read_rate) / 1_000_000` using `decimal.Decimal` to avoid float drift.
+3. Unknown, missing, `None`, or `"unknown"` models return `0.0` and emit a one-time `log_warn`. Missing or malformed token counts count as `0`, and a non-dict `usage` returns `0.0` — the function never raises.
 
 Returns a `float` rounded to 6 decimal places.
 
@@ -150,7 +174,7 @@ if is_byok_active(config):
     ...
 ```
 
-True when either `config.anthropic_api_key` is non-empty (the .env path) **or** `ANTHROPIC_API_KEY` is set in the parent shell. This is the gate every BYOK consumer (event emitter, budget evaluator) checks.
+True only when `config.anthropic_api_key` (loaded from `.env`) is non-empty; `None` or a config without a key returns `False`. A shell-exported `ANTHROPIC_API_KEY` is deliberately ignored because `run_claude` strips it from the Claude subprocess (the CLI then bills the subscription). This is the gate the `claude_usage` emitter checks.
 
 ### `sortafit.pricing.format_cost(cost)`
 
@@ -182,7 +206,7 @@ When `card_key` is empty it is omitted from the event entirely so unscoped calls
 
 ### `sortafit.byok_budget.evaluate_budget(config, now=None)`
 
-Evaluates the current month's spend against the configured budget and emits a single `byok_budget_alert` event when the threshold is crossed.
+Evaluates the current month's spend against the configured budget and, when the threshold is crossed, emits a single `byok_budget_alert` event and sends it through `notifications.notify()` (Slack / Teams).
 
 ```python
 from sortafit.byok_budget import evaluate_budget
@@ -197,11 +221,13 @@ Returns `True` when an alert was emitted, `False` otherwise. No-ops when:
 - Current spend has not crossed `limit * pct / 100`
 - An alert has already been emitted for the current period
 
+Spend is tracked incrementally: the evaluator keeps a per-file byte offset and per-month totals in memory, parses only complete lines appended since the previous cycle, and rescans from the top if `events.jsonl` shrinks or is replaced. A process therefore reads the whole file once at startup and only the new tail afterwards.
+
 The deduplication state is persisted in `<sorta_root>/.sorta/byok-budget-state.json`. Hard-cap behaviour (blocking new runs) is **not** part of this evaluator — see ENT-10.
 
 ### `sortafit.byok_budget.compute_period_spend(sorta_root, period)`
 
-Pure read of `claude_usage` events for a `YYYY-MM` period.
+Pure full-file read of `claude_usage` events for a `YYYY-MM` period (independent of the evaluator's incremental cache).
 
 ```python
 from sortafit.byok_budget import compute_period_spend
@@ -315,7 +341,7 @@ Note that `claude_usage` is emitted **after** `claude_completed` and only when t
 
 ### Subscription mode
 
-An install with no `ANTHROPIC_API_KEY` set produces no `claude_usage` events at all. `is_byok_active()` returns `False`, the emitter no-ops, and `compute_period_spend()` returns `0.0`. The dashboard's `Usage & Cost` tab still loads (the endpoint returns 200 because usage tracking is enabled by default) but every panel reads zero.
+An install with no `ANTHROPIC_API_KEY` in `.env` produces no `claude_usage` events at all — even if the key is exported in the shell. `is_byok_active()` returns `False`, the emitter no-ops, and `compute_period_spend()` returns `0.0`. The dashboard's `Usage & Cost` tab still loads (the endpoint returns 200 because usage tracking is enabled by default) but every panel reads zero.
 
 ### Usage tracking turned off
 

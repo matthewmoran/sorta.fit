@@ -58,7 +58,7 @@ A dry-run report entry for a Slack notification looks like:
 
 ## Notification Events
 
-Slack messages are emitted for six runner lifecycle events. Each fires alongside the equivalent `log_event(...)` call so the event log remains the authoritative record.
+Slack messages are emitted for six runner lifecycle events plus the monthly BYOK budget alert. Each fires alongside the equivalent `log_event(...)` call so the event log remains the authoritative record.
 
 | Event | Emitted by | Source location | Fields included |
 |-------|-----------|-----------------|-----------------|
@@ -68,6 +68,7 @@ Slack messages are emitted for six runner lifecycle events. Each fires alongside
 | `card_bounced` | bounce | `sortafit/runners/bounce.py` (rework + escalation) | `card_key`, `card_title`, `runner_name`, `pr_url`, `bounce_count`, `escalated` |
 | `card_completed` | merge | `sortafit/runners/merge.py` (after `pr_merged`) | `card_key`, `card_title`, `runner_name`, `pr_url`, `merge_strategy` |
 | `runner_error` | All runners (via `BaseRunner.run()`) and `loop.py` | `sortafit/runners/base.py`, `sortafit/loop.py` | `runner_name`, `card_key`, `error` (truncated) |
+| `byok_budget_alert` | loop (end of cycle, at most once per month) | `sortafit/byok_budget.py` (`evaluate_budget`) | `runner_name` (`loop`), `period`, `spent_usd`, `limit_usd`, `pct_used`, `alert_threshold_pct` — see [BYOK Usage Tracking](byok-usage-tracking.md#byok_budget_alert) |
 
 The base-runner per-card error path and the loop-level runner error path are distinct surfaces — both fire when an exception bubbles all the way up.
 
@@ -84,6 +85,7 @@ Notifications use Slack's simple `{"text": "..."}` payload (not Block Kit). The 
 | `card_bounced` (escalated) | `[bounce] Escalated PROJ-123: Add login button (bounce 3) — https://github.com/owner/repo/pull/42` |
 | `card_completed` | `[merge] Completed PROJ-123: Add login button (squash) — https://github.com/owner/repo/pull/42` |
 | `runner_error` | `[code] Runner error on PROJ-123: TimeoutError: claude exit 124` |
+| `byok_budget_alert` | `[loop] BYOK budget alert for 2026-05: $85.12 of $100.00 monthly budget spent (85.12% used, alert threshold 80%)` |
 
 The board card URL is appended to `card_picked_up` only when the adapter is Jira and `BOARD_DOMAIN` is configured — Linear and GitHub Issues require adapter-specific lookups, so the dispatcher omits the URL rather than guess.
 
@@ -96,6 +98,8 @@ The board card URL is appended to `card_picked_up` only when the adapter is Jira
 | `ERROR_MAX` | `500` | Error messages longer than this are truncated with an ellipsis |
 
 Titles are escaped per Slack's `text` rules: `&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`. Whitespace around `SLACK_WEBHOOK_URL` is stripped during config load.
+
+`byok_budget_alert` fields are never echoed verbatim: `budget_alert_parts()` re-renders each one from a parsed finite number (or a strict `YYYY-MM` period) and omits anything that does not parse, and the final line is Slack-escaped. The Teams backend reuses the same helper.
 
 ## API
 
@@ -117,7 +121,7 @@ notify(
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `config` | `Config` | Loaded configuration. The dispatcher reads `slack_webhook_url`, `dry_run`, `board_adapter`, and `board_domain`. |
-| `event_type` | `str` | Event identifier. One of `card_picked_up`, `pr_opened`, `review_posted`, `card_bounced`, `card_completed`, `runner_error`. Unknown event types render via a generic fallback. |
+| `event_type` | `str` | Event identifier. One of `card_picked_up`, `pr_opened`, `review_posted`, `card_bounced`, `card_completed`, `runner_error`, `byok_budget_alert`. Unknown event types render via a generic fallback. |
 | `**fields` | keyword args | Event-specific fields (see the event table above). Unrecognized fields are silently ignored — this is the chokepoint enforcing the sensitive-data rule. |
 
 **Returns:** `None`. Never raises.

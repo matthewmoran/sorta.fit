@@ -149,3 +149,148 @@ class TestEvaluateBudget:
         period = datetime.now(timezone.utc).strftime("%Y-%m")
         _write_event(events_file, period, 85.0)
         assert evaluate_budget(config) is False
+
+
+def _this_period():
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+class TestBudgetAlertNotifies:
+    """The alert must reach a human, not just the local events log."""
+
+    def test_alert_sent_through_notify(self, tmp_path, mocker):
+        notify = mocker.patch("sortafit.byok_budget.notify")
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        _write_event(tmp_path / ".sorta" / "events.jsonl", _this_period(), 85.0)
+
+        assert evaluate_budget(config) is True
+
+        notify.assert_called_once()
+        args, kwargs = notify.call_args
+        assert args[0] is config
+        assert args[1] == "byok_budget_alert"
+        assert kwargs["period"] == _this_period()
+        assert kwargs["spent_usd"] == "85.0000"
+        assert kwargs["limit_usd"] == "100.0000"
+        assert kwargs["pct_used"] == "85.0"
+        assert kwargs["alert_threshold_pct"] == "80"
+        assert kwargs["runner_name"] == "loop"
+
+    def test_no_notify_below_threshold(self, tmp_path, mocker):
+        notify = mocker.patch("sortafit.byok_budget.notify")
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        _write_event(tmp_path / ".sorta" / "events.jsonl", _this_period(), 10.0)
+        assert evaluate_budget(config) is False
+        notify.assert_not_called()
+
+    def test_notify_once_per_period(self, tmp_path, mocker):
+        notify = mocker.patch("sortafit.byok_budget.notify")
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        _write_event(tmp_path / ".sorta" / "events.jsonl", _this_period(), 85.0)
+        assert evaluate_budget(config) is True
+        assert evaluate_budget(config) is False
+        assert notify.call_count == 1
+
+    def test_notify_failure_does_not_break_evaluation(self, tmp_path, mocker):
+        mocker.patch("sortafit.byok_budget.notify", side_effect=RuntimeError("boom"))
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        _write_event(tmp_path / ".sorta" / "events.jsonl", _this_period(), 85.0)
+        assert evaluate_budget(config) is True
+        state = json.loads((tmp_path / ".sorta" / "byok-budget-state.json").read_text())
+        assert state["last_alert_period"] == _this_period()
+
+    def test_unwritable_state_does_not_re_alert_every_cycle(self, tmp_path, mocker):
+        notify = mocker.patch("sortafit.byok_budget.notify")
+        mocker.patch("sortafit.byok_budget._write_state")  # persist silently fails
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        _write_event(tmp_path / ".sorta" / "events.jsonl", _this_period(), 85.0)
+        assert evaluate_budget(config) is True
+        assert evaluate_budget(config) is False
+        assert notify.call_count == 1
+
+    def test_slack_webhook_receives_alert(self, tmp_path):
+        import responses as responses_lib
+
+        url = "https://hooks.slack.com/services/T/B/X"
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        config.slack_webhook_url = url
+        _write_event(tmp_path / ".sorta" / "events.jsonl", _this_period(), 85.0)
+        with responses_lib.RequestsMock() as rsps:
+            rsps.add(responses_lib.POST, url, json={}, status=200)
+            assert evaluate_budget(config) is True
+            assert len(rsps.calls) == 1
+            body = json.loads(rsps.calls[0].request.body)
+        assert "BYOK budget" in body["text"]
+        assert "$85.00" in body["text"]
+
+
+class TestIncrementalSpendScan:
+    """evaluate_budget must not re-read the whole events.jsonl every cycle."""
+
+    def test_only_new_lines_are_parsed(self, tmp_path, mocker):
+        mocker.patch("sortafit.byok_budget.notify")
+        import sortafit.byok_budget as budget
+
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        events_file = tmp_path / ".sorta" / "events.jsonl"
+        for _ in range(5):
+            _write_event(events_file, _this_period(), 10.0)
+
+        spy = mocker.spy(budget, "_usage_cost")
+        assert evaluate_budget(config) is False  # $50 < $80
+        assert spy.call_count == 5
+
+        _write_event(events_file, _this_period(), 10.0)
+        assert evaluate_budget(config) is False  # $60
+        assert spy.call_count == 6  # only the appended line was parsed
+
+        _write_event(events_file, _this_period(), 25.0)
+        assert evaluate_budget(config) is True  # $85 crosses 80%
+        assert spy.call_count == 7
+
+    def test_partial_trailing_line_is_not_lost(self, tmp_path, mocker):
+        mocker.patch("sortafit.byok_budget.notify")
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        events_file = tmp_path / ".sorta" / "events.jsonl"
+        _write_event(events_file, _this_period(), 50.0)
+        line = json.dumps({
+            "timestamp": f"{_this_period()}-16T12:00:00Z",
+            "event": "claude_usage",
+            "data": {"cost_usd": "40.0000"},
+        }) + "\n"
+        # Simulate a writer caught mid-append: half a line on disk.
+        with open(events_file, "a", encoding="utf-8") as fh:
+            fh.write(line[:20])
+        assert evaluate_budget(config) is False  # only $50 is complete
+        with open(events_file, "a", encoding="utf-8") as fh:
+            fh.write(line[20:])
+        assert evaluate_budget(config) is True  # $90 once the line completes
+
+    def test_truncated_or_replaced_file_is_rescanned(self, tmp_path, mocker):
+        mocker.patch("sortafit.byok_budget.notify")
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        events_file = tmp_path / ".sorta" / "events.jsonl"
+        for _ in range(3):
+            _write_event(events_file, _this_period(), 20.0)
+        assert evaluate_budget(config) is False  # $60
+
+        # File replaced by a shorter one (e.g. manual cleanup / rotation).
+        events_file.write_text("", encoding="utf-8")
+        _write_event(events_file, _this_period(), 10.0)
+        assert evaluate_budget(config) is False  # $10, not $70
+
+        _write_event(events_file, _this_period(), 75.0)
+        assert evaluate_budget(config) is True  # $85
+
+    def test_spend_tracked_per_period(self, tmp_path, mocker):
+        mocker.patch("sortafit.byok_budget.notify")
+        config = _make_config(tmp_path, monthly=100.0, pct=80)
+        events_file = tmp_path / ".sorta" / "events.jsonl"
+        _write_event(events_file, "2026-04", 90.0)
+        _write_event(events_file, "2026-05", 30.0)
+        may = datetime(2026, 5, 20, tzinfo=timezone.utc)
+        june = datetime(2026, 6, 2, tzinfo=timezone.utc)
+        assert evaluate_budget(config, now=may) is False  # $30 in May
+        _write_event(events_file, "2026-06", 85.0)
+        assert evaluate_budget(config, now=may) is False  # still $30 in May
+        assert evaluate_budget(config, now=june) is True  # $85 in June

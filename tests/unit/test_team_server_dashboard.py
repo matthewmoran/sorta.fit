@@ -2,7 +2,11 @@
 import pytest
 
 from sortafit.team_server.db import open_store
-from sortafit.team_server.handlers import handle_dashboard, handle_ingest
+from sortafit.team_server.handlers import (
+    DEFAULT_PER_MACHINE_EVENT_LIMIT,
+    handle_dashboard,
+    handle_ingest,
+)
 
 
 @pytest.fixture
@@ -114,29 +118,93 @@ class TestMultiMachineAggregation:
         assert status == 200
         assert payload["totals"]["cards_in_progress"] == 2
 
-    def test_dashboard_uses_single_query_for_all_machines(self, store, monkeypatch):
-        """Regression: handle_dashboard pulls all events in one call rather
-        than issuing one ``query_events`` per machine. The old N+1 pattern
-        ran 11 queries for 10 machines on every 5s poll; the single-query
-        path runs one regardless of machine count.
-        """
-        for i in range(5):
+    def test_quiet_machine_not_starved_by_busy_machine(self, store):
+        """Regression: the dashboard loaded the newest N events for the whole
+        team and split them per machine afterwards, so one chatty machine
+        pushed a quiet machine's events out of the window entirely."""
+        handle_ingest(
+            [_ev("quiet", "cycle_started", cycle_id="q-1",
+                 timestamp="2026-01-01T00:00:00Z"),
+             _ev("quiet", "runner_started", cycle_id="q-1", runner="code",
+                 timestamp="2026-01-01T00:00:01Z")],
+            store, TEAM_ID,
+        )
+        busy = [
+            _ev("busy", "cycle_started", cycle_id=f"b-{i}",
+                timestamp=f"2026-01-02T00:{i // 60:02d}:{i % 60:02d}Z")
+            for i in range(1200)
+        ]
+        handle_ingest(busy, store, TEAM_ID)
+
+        status, payload = handle_dashboard({}, store, TEAM_ID)
+        assert status == 200
+        machines = {m["machine_id"]: m for m in payload["machines"]}
+        assert machines["quiet"]["events_seen"] == 2
+        assert machines["quiet"]["active_runner"] == "code"
+        # The busy machine is capped by the per-machine limit.
+        assert machines["busy"]["events_seen"] == DEFAULT_PER_MACHINE_EVENT_LIMIT
+
+    def test_each_machine_queried_with_per_machine_limit(self, store, monkeypatch):
+        for i in range(3):
             _seed_machine(store, f"mach-{i}", cycle_id=f"c-{i}")
 
         from sortafit.team_server import handlers as h
 
-        call_count = {"n": 0}
+        calls: list[dict] = []
         original = h.query_events
 
-        def counting_query(*args, **kwargs):
-            call_count["n"] += 1
+        def spy(*args, **kwargs):
+            calls.append(kwargs)
             return original(*args, **kwargs)
 
-        monkeypatch.setattr(h, "query_events", counting_query)
+        monkeypatch.setattr(h, "query_events", spy)
+        status, payload = handle_dashboard({"limit": 50}, store, TEAM_ID)
+        assert status == 200
+        assert sorted(c.get("machine_id") for c in calls) == [
+            "mach-0", "mach-1", "mach-2"]
+        assert all(c.get("limit") == 50 for c in calls)
+
+    def test_backlog_replayed_after_outage_is_not_latest(self, store):
+        """Events are placed by their own timestamp: a backlog uploaded after
+        an outage must not be read as the machine's current state."""
+        # Current state (uploaded live): machine is mid-cycle in `code`.
+        handle_ingest(
+            [_ev("mach-A", "cycle_started", cycle_id="c-2",
+                 timestamp="2026-01-02T10:00:00Z"),
+             _ev("mach-A", "runner_started", cycle_id="c-2", runner="code",
+                 timestamp="2026-01-02T10:00:01Z")],
+            store, TEAM_ID,
+        )
+        # Older, completed cycle arrives later from the uploader's spool.
+        handle_ingest(
+            [_ev("mach-A", "cycle_started", cycle_id="c-1",
+                 timestamp="2026-01-01T09:00:00Z"),
+             _ev("mach-A", "runner_started", cycle_id="c-1", runner="refine",
+                 timestamp="2026-01-01T09:00:01Z"),
+             _ev("mach-A", "runner_completed", cycle_id="c-1", runner="refine",
+                 timestamp="2026-01-01T09:00:02Z"),
+             _ev("mach-A", "cycle_completed", cycle_id="c-1",
+                 timestamp="2026-01-01T09:00:03Z")],
+            store, TEAM_ID,
+        )
         status, payload = handle_dashboard({}, store, TEAM_ID)
         assert status == 200
-        assert payload["totals"]["machine_count"] == 5
-        assert call_count["n"] == 1, (
-            "handle_dashboard should issue exactly one query_events "
-            f"regardless of machine count; saw {call_count['n']}."
-        )
+        view = payload["machines"][0]
+        assert view["active_runner"] == "code"
+
+
+class TestIngestDedupe:
+    def test_retried_batch_is_not_double_counted(self, store):
+        batch = [
+            _ev("mach-A", "cycle_started", cycle_id="c", event_uuid="u-1"),
+            _ev("mach-A", "runner_started", cycle_id="c", event_uuid="u-2"),
+        ]
+        # ``_ev`` tucks unknown kwargs into ``data``; hoist the uuid back up.
+        for ev in batch:
+            ev["event_uuid"] = ev["data"].pop("event_uuid")
+        status, body = handle_ingest(batch, store, TEAM_ID)
+        assert (status, body["written"]) == (200, 2)
+        status, body = handle_ingest(batch, store, TEAM_ID)
+        assert status == 200
+        assert body["written"] == 0
+        assert body["duplicates"] == 2

@@ -317,7 +317,7 @@ class TestSpoolDrainRace:
 
         flushed_calls = {"n": 0}
 
-        def fake_flush(batch):
+        def fake_send(batch):
             flushed_calls["n"] += 1
             # Simulate a producer hitting queue.Full mid-flush, writing to
             # the original spool path. Because drain has already renamed
@@ -327,9 +327,9 @@ class TestSpoolDrainRace:
                 "machine_id": "m2",
                 "timestamp": "t2",
             }])
-            return True
+            return []
 
-        monkeypatch.setattr(uploader, "_flush", fake_flush)
+        monkeypatch.setattr(uploader, "_send", fake_send)
         uploader._drain_spool()
 
         # The producer-spooled event must still be on disk: a fresh file at
@@ -359,7 +359,7 @@ class TestSpoolDrainRace:
         uploader._state.token = "tok"
         uploader._state.auth_rejected = False
 
-        monkeypatch.setattr(uploader, "_flush", lambda batch: False)
+        monkeypatch.setattr(uploader, "_send", lambda batch: list(batch))
         uploader._drain_spool()
 
         assert spool.exists()
@@ -388,11 +388,11 @@ class TestSpoolDrainRace:
         uploader._state.token = "tok"
         uploader._state.auth_rejected = False
 
-        def fake_flush(batch):
+        def fake_send(batch):
             uploader._state.auth_rejected = True
-            return False
+            return list(batch)
 
-        monkeypatch.setattr(uploader, "_flush", fake_flush)
+        monkeypatch.setattr(uploader, "_send", fake_send)
         uploader._drain_spool()
 
         assert not spool.exists(), (
@@ -699,3 +699,330 @@ class TestLogEventResilience:
             line = (Path(tmp_path) / ".sorta" / "events.jsonl").read_text().strip()
             entry = json.loads(line)
             assert entry["event"] == "local_write_check"
+
+
+def _prime_state(spool_path=None):
+    """Point the singleton at a fake server without starting a worker."""
+    uploader._state.url = "https://example.com"
+    uploader._state.token = "tok"
+    uploader._state.auth_rejected = False
+    uploader._state.spool_path = spool_path
+
+
+def _spooled(spool: Path) -> list[dict]:
+    if not spool.exists():
+        return []
+    return [json.loads(line) for line in
+            spool.read_text(encoding="utf-8").splitlines() if line]
+
+
+class TestSplitRemainder:
+    """When a split batch half-fails, only the unsent half is retried.
+
+    Regression: ``_flush_split`` returned ``left and right`` and the worker
+    re-spooled the *whole* batch, so the half the server had already accepted
+    was uploaded again (the server stored it twice).
+    """
+
+    def test_send_returns_only_failed_half(self, monkeypatch):
+        monkeypatch.setattr(uploader, "_BATCH_BYTE_SOFT_LIMIT", 200)
+        _prime_state()
+        posted: list[list[str]] = []
+
+        def fake_urlopen(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            names = [e["event"] for e in body]
+            posted.append(names)
+            if "e2" in names or "e3" in names:
+                raise URLError("connection dropped")
+            return _ok_resp()
+
+        batch = [{"event": f"e{i}", "machine_id": "m" * 40, "timestamp": "t",
+                  "data": "x" * 40} for i in range(4)]
+        with patch.object(uploader, "urlopen", side_effect=fake_urlopen):
+            remaining = uploader._send(batch)
+
+        assert [e["event"] for e in remaining] == ["e2", "e3"]
+        assert ["e0"] in posted or ["e0", "e1"] in posted
+
+    def test_worker_spools_only_remainder(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(uploader, "_BATCH_BYTE_SOFT_LIMIT", 200)
+        spool = tmp_path / ".sorta" / "team-events-pending.jsonl"
+        _prime_state(spool)
+
+        def fake_urlopen(req, timeout=None):
+            names = [e["event"] for e in json.loads(req.data.decode("utf-8"))]
+            if "e3" in names:
+                raise URLError("offline")
+            return _ok_resp()
+
+        batch = [{"event": f"e{i}", "machine_id": "m" * 40, "timestamp": "t",
+                  "data": "x" * 40} for i in range(4)]
+        with patch.object(uploader, "urlopen", side_effect=fake_urlopen):
+            uploader._process_batch(batch)
+
+        assert [e["event"] for e in _spooled(spool)] == ["e3"]
+
+    def test_left_half_transient_failure_skips_right_half(self, monkeypatch):
+        """Don't wait out a second timeout against a server that just failed."""
+        monkeypatch.setattr(uploader, "_BATCH_BYTE_SOFT_LIMIT", 200)
+        _prime_state()
+        attempts = {"n": 0}
+
+        def offline(req, timeout=None):
+            attempts["n"] += 1
+            raise URLError("offline")
+
+        batch = [{"event": f"e{i}", "machine_id": "m" * 40, "timestamp": "t",
+                  "data": "x" * 40} for i in range(4)]
+        with patch.object(uploader, "urlopen", side_effect=offline):
+            remaining = uploader._send(batch)
+        assert [e["event"] for e in remaining] == ["e0", "e1", "e2", "e3"]
+        assert attempts["n"] == 1
+
+
+class TestEventUuid:
+    def test_enqueue_stamps_uuid_without_mutating_caller(self, tmp_path):
+        sent: list[dict] = []
+
+        def fake_urlopen(req, timeout=None):
+            sent.extend(json.loads(req.data.decode("utf-8")))
+            return _ok_resp()
+
+        original = {"event": "x", "machine_id": "m", "timestamp": "t"}
+        with patch.object(uploader, "urlopen", side_effect=fake_urlopen):
+            uploader.start(_Cfg(True, "https://example.com", "tok", str(tmp_path)))
+            uploader.enqueue(original)
+            uploader.enqueue(dict(original))
+            assert _wait_for(lambda: len(sent) >= 2)
+
+        assert "event_uuid" not in original
+        uuids = [e["event_uuid"] for e in sent]
+        assert all(isinstance(u, str) and len(u) == 32 for u in uuids)
+        assert uuids[0] != uuids[1]
+
+    def test_retry_resends_same_uuid(self, tmp_path):
+        bodies: list[list[dict]] = []
+        outcomes = ["fail"]
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(json.loads(req.data.decode("utf-8")))
+            if outcomes:
+                outcomes.pop(0)
+                raise URLError("offline")
+            return _ok_resp()
+
+        with patch.object(uploader, "urlopen", side_effect=fake_urlopen):
+            uploader.start(_Cfg(True, "https://example.com", "tok", str(tmp_path)))
+            uploader.enqueue({"event": "first", "machine_id": "m", "timestamp": "t"})
+            spool = Path(tmp_path) / ".sorta" / "team-events-pending.jsonl"
+            assert _wait_for(lambda: spool.exists())
+            uploader.enqueue({"event": "wake", "machine_id": "m", "timestamp": "t"})
+            assert _wait_for(lambda: sum(
+                1 for b in bodies for e in b if e["event"] == "first") >= 2)
+
+        firsts = [e["event_uuid"] for b in bodies for e in b if e["event"] == "first"]
+        assert len(set(firsts)) == 1
+
+    def test_legacy_spooled_event_gets_uuid_before_send(self, tmp_path):
+        """Spool lines written by an older version have no uuid; one is
+        assigned before the first attempt and kept if it is re-spooled."""
+        spool = tmp_path / ".sorta" / "team-events-pending.jsonl"
+        spool.parent.mkdir(parents=True)
+        spool.write_text(json.dumps(
+            {"event": "legacy", "machine_id": "m", "timestamp": "t"}) + "\n",
+            encoding="utf-8")
+        _prime_state(spool)
+        sent: list[dict] = []
+
+        def offline(req, timeout=None):
+            sent.extend(json.loads(req.data.decode("utf-8")))
+            raise URLError("offline")
+
+        with patch.object(uploader, "urlopen", side_effect=offline):
+            uploader._drain_spool()
+
+        respooled = _spooled(spool)
+        assert sent[0]["event_uuid"]
+        assert respooled[0]["event_uuid"] == sent[0]["event_uuid"]
+
+
+class TestOrphanDrainingFile:
+    def test_orphan_draining_file_is_resent_not_overwritten(self, tmp_path):
+        """A ``.draining`` file left by a process that died mid-drain holds
+        events that may never have reached the server. It used to be
+        overwritten by the next drain's ``os.replace``; now its events are
+        re-sent (the server ignores any it already stored, by uuid)."""
+        spool = tmp_path / ".sorta" / "team-events-pending.jsonl"
+        spool.parent.mkdir(parents=True)
+        orphan = spool.with_suffix(spool.suffix + ".draining")
+        orphan.write_text(json.dumps({"event": "orphan", "machine_id": "m",
+                                      "timestamp": "t", "event_uuid": "u-o"})
+                          + "\n", encoding="utf-8")
+        spool.write_text(json.dumps({"event": "fresh", "machine_id": "m",
+                                     "timestamp": "t", "event_uuid": "u-f"})
+                         + "\n", encoding="utf-8")
+        _prime_state(spool)
+        sent: list[str] = []
+
+        def ok(req, timeout=None):
+            sent.extend(e["event"] for e in json.loads(req.data.decode("utf-8")))
+            return _ok_resp()
+
+        with patch.object(uploader, "urlopen", side_effect=ok):
+            uploader._drain_spool()
+
+        assert sorted(sent) == ["fresh", "orphan"]
+        assert not spool.exists()
+        assert not orphan.exists()
+
+    def test_orphan_only_is_resent(self, tmp_path):
+        spool = tmp_path / ".sorta" / "team-events-pending.jsonl"
+        spool.parent.mkdir(parents=True)
+        orphan = spool.with_suffix(spool.suffix + ".draining")
+        orphan.write_text(json.dumps({"event": "orphan", "machine_id": "m",
+                                      "timestamp": "t"}) + "\n", encoding="utf-8")
+        _prime_state(spool)
+        sent: list[str] = []
+
+        def ok(req, timeout=None):
+            sent.extend(e["event"] for e in json.loads(req.data.decode("utf-8")))
+            return _ok_resp()
+
+        with patch.object(uploader, "urlopen", side_effect=ok):
+            uploader._drain_spool()
+        assert sent == ["orphan"]
+        assert not orphan.exists()
+
+
+class TestOversizedSingleEvent:
+    """An event that can never fit under the server's payload cap is dropped
+    with a warning instead of being retried forever."""
+
+    def test_client_cap_matches_server_cap(self):
+        from sortafit.team_server.server import MAX_PAYLOAD_BYTES
+
+        assert uploader._SERVER_MAX_PAYLOAD_BYTES == MAX_PAYLOAD_BYTES
+        assert uploader._BATCH_BYTE_SOFT_LIMIT < MAX_PAYLOAD_BYTES
+
+    def test_huge_event_dropped_without_request(self, monkeypatch):
+        monkeypatch.setattr(uploader, "_SERVER_MAX_PAYLOAD_BYTES", 300)
+        monkeypatch.setattr(uploader, "_BATCH_BYTE_SOFT_LIMIT", 250)
+        _prime_state()
+        posted: list[list[str]] = []
+
+        def ok(req, timeout=None):
+            posted.append([e["event"] for e in json.loads(req.data.decode("utf-8"))])
+            return _ok_resp()
+
+        batch = [
+            {"event": "small-1", "machine_id": "m", "timestamp": "t"},
+            {"event": "huge", "machine_id": "m", "timestamp": "t", "data": "x" * 500},
+            {"event": "small-2", "machine_id": "m", "timestamp": "t"},
+        ]
+        with patch.object(uploader, "urlopen", side_effect=ok), \
+                patch.object(uploader, "log_warn") as warn:
+            remaining = uploader._send(batch)
+
+        assert remaining == []
+        flat = [name for body in posted for name in body]
+        assert sorted(flat) == ["small-1", "small-2"]
+        assert warn.call_count == 1
+        assert "huge" in warn.call_args[0][0]
+
+    def test_huge_event_not_spooled_by_worker(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(uploader, "_SERVER_MAX_PAYLOAD_BYTES", 300)
+        spool = tmp_path / ".sorta" / "team-events-pending.jsonl"
+        _prime_state(spool)
+        with patch.object(uploader, "urlopen",
+                          side_effect=OSError("connection reset")), \
+                patch.object(uploader, "log_warn"):
+            uploader._process_batch([{"event": "huge", "machine_id": "m",
+                                      "timestamp": "t", "data": "x" * 500}])
+        assert not spool.exists()
+
+
+class TestStopDrainsQueue:
+    """The worker is a daemon thread; at interpreter exit it is killed with
+    whatever is still queued. ``start()`` registers ``stop()`` with atexit and
+    ``stop()`` spools the queue (and any in-flight batch) for the next run.
+    """
+
+    def test_start_registers_stop_with_atexit_once(self, tmp_path, monkeypatch):
+        registered = []
+        monkeypatch.setattr(uploader, "_ATEXIT_REGISTERED", False)
+        monkeypatch.setattr(uploader.atexit, "register",
+                            lambda fn, *a, **k: registered.append(fn))
+        cfg = _Cfg(True, "https://example.com", "tok", str(tmp_path))
+        uploader.start(cfg)
+        uploader.stop()
+        uploader.start(cfg)
+        assert registered == [uploader.stop]
+
+    def test_stop_spools_queued_and_inflight_events(self, tmp_path):
+        release = threading.Event()
+        in_flight = threading.Event()
+
+        def blocking_urlopen(req, timeout=None):
+            in_flight.set()
+            release.wait(timeout=5.0)
+            return _ok_resp()
+
+        spool = Path(tmp_path) / ".sorta" / "team-events-pending.jsonl"
+        with patch.object(uploader, "urlopen", side_effect=blocking_urlopen) as mock_open:
+            worker = None
+            try:
+                uploader.start(_Cfg(True, "https://example.com", "tok",
+                                    str(tmp_path)))
+                worker = uploader._state.thread
+                uploader.enqueue({"event": "inflight", "machine_id": "m",
+                                  "timestamp": "t"})
+                assert in_flight.wait(timeout=3.0)
+                for i in range(3):
+                    uploader.enqueue({"event": f"queued-{i}", "machine_id": "m",
+                                      "timestamp": "t"})
+                uploader.stop(timeout=0.2)
+                names = [e["event"] for e in _spooled(spool)]
+            finally:
+                # Let the stopped worker finish its request *while urlopen is
+                # still patched*, and wait for it, so it can't leak into later
+                # tests (or the real network).
+                release.set()
+                if worker is not None:
+                    worker.join(timeout=5.0)
+
+            assert worker is not None and not worker.is_alive()
+            # The stopped worker must not go on to drain (upload) the spool
+            # that ``stop()`` just wrote for the next run.
+            assert mock_open.call_count == 1
+
+        assert sorted(names) == ["inflight", "queued-0", "queued-1", "queued-2"]
+        assert all(e.get("event_uuid") for e in _spooled(spool))
+        assert sorted(e["event"] for e in _spooled(spool)) == sorted(names)
+
+    def test_stop_after_auth_rejection_does_not_spool(self, tmp_path):
+        def reject(req, timeout=None):
+            raise HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
+
+        spool = Path(tmp_path) / ".sorta" / "team-events-pending.jsonl"
+        with patch.object(uploader, "urlopen", side_effect=reject):
+            uploader.start(_Cfg(True, "https://example.com", "tok", str(tmp_path)))
+            uploader.enqueue({"event": "x", "machine_id": "m", "timestamp": "t"})
+            assert _wait_for(lambda: uploader._state.auth_rejected)
+            uploader.stop()
+        assert not spool.exists()
+
+    def test_stop_with_idle_worker_leaves_nothing_behind(self, tmp_path):
+        sent: list[str] = []
+
+        def ok(req, timeout=None):
+            sent.extend(e["event"] for e in json.loads(req.data.decode("utf-8")))
+            return _ok_resp()
+
+        spool = Path(tmp_path) / ".sorta" / "team-events-pending.jsonl"
+        with patch.object(uploader, "urlopen", side_effect=ok):
+            uploader.start(_Cfg(True, "https://example.com", "tok", str(tmp_path)))
+            uploader.enqueue({"event": "x", "machine_id": "m", "timestamp": "t"})
+            assert _wait_for(lambda: sent == ["x"])
+            uploader.stop()
+        assert not spool.exists()

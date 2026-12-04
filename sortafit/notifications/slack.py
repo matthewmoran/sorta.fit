@@ -13,16 +13,21 @@ Supported event types (any of these may be passed as ``event_type``):
   - card_bounced
   - card_completed
   - runner_error
+  - byok_budget_alert
 
 Sensitive-data rule: payloads only contain card key, card title (truncated
 and escaped), runner name, and links (PR URL, board card URL, verdict,
-merge strategy, bounce count, escalation flag, error message — truncated).
+merge strategy, bounce count, escalation flag, error message — truncated),
+plus the numeric BYOK budget figures (period, spend, limit, percentages)
+for ``byok_budget_alert``.
 Card descriptions, comments, prompts, diffs, and ``.env`` values are never
 shipped through this module.
 """
 from __future__ import annotations
 
 import json
+import math
+import re
 from typing import Any
 
 import requests
@@ -61,6 +66,45 @@ def _truncate(text: str, n: int) -> str:
     if n <= 1:
         return text[:n]
     return text[: n - 1] + "…"
+
+
+_PERIOD_RE = re.compile(r"[0-9]{4}-[0-9]{2}")
+
+
+def _number(value: Any) -> float | None:
+    """Parse a numeric notification field; None when missing or not finite."""
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def budget_alert_parts(fields: dict[str, Any]) -> dict[str, str]:
+    """Normalize ``byok_budget_alert`` fields into display strings.
+
+    Every value is re-rendered from a parsed number (or a strict
+    ``YYYY-MM`` period), so nothing caller-supplied reaches the webhook
+    verbatim; fields that fail to parse are omitted. Shared with the
+    Teams backend.
+    """
+    parts: dict[str, str] = {}
+    period = str(fields.get("period") or "").strip()
+    if _PERIOD_RE.fullmatch(period):
+        parts["period"] = period
+    spent = _number(fields.get("spent_usd"))
+    if spent is not None:
+        parts["spent"] = f"${spent:,.2f}"
+    limit = _number(fields.get("limit_usd"))
+    if limit is not None:
+        parts["limit"] = f"${limit:,.2f}"
+    pct_used = _number(fields.get("pct_used"))
+    if pct_used is not None:
+        parts["pct_used"] = f"{pct_used:g}%"
+    threshold = _number(fields.get("alert_threshold_pct"))
+    if threshold is not None:
+        parts["threshold"] = f"{threshold:g}%"
+    return parts
 
 
 def _card_url(config: Config, card_key: str) -> str:
@@ -146,6 +190,24 @@ def _format_text(config: Config, event_type: str, fields: dict[str, Any]) -> str
         if error:
             body += f": {_escape(error)}"
         return body
+
+    if event_type == "byok_budget_alert":
+        parts = budget_alert_parts(fields)
+        body = f"{header}BYOK budget alert"
+        if "period" in parts:
+            body += f" for {parts['period']}"
+        if "spent" in parts and "limit" in parts:
+            body += f": {parts['spent']} of {parts['limit']} monthly budget spent"
+        elif "spent" in parts:
+            body += f": {parts['spent']} spent"
+        details = []
+        if "pct_used" in parts:
+            details.append(f"{parts['pct_used']} used")
+        if "threshold" in parts:
+            details.append(f"alert threshold {parts['threshold']}")
+        if details:
+            body += f" ({', '.join(details)})"
+        return _escape(body)
 
     # Fallback for any other event type — keep it minimal and safe.
     body = f"{header}{event_type}"

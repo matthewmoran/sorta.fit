@@ -16,7 +16,7 @@ When BYOK is **not** in effect (no key set in `.env`), the Claude CLI runs uncha
 Key design principles:
 
 - **Opt-in via `.env` only.** Only the value in `.env` enables BYOK. With no key there, the polling loop runs on subscription auth.
-- **Live validation at startup.** A real `/v1/messages` call (`max_tokens=1`) proves both authentication and reachability. Failure aborts the loop with a non-zero exit so a misconfigured key is caught before any work is processed.
+- **Live validation at startup.** A real `/v1/messages` call (`max_tokens=1`) checks authentication and reachability. Only a definite rejection (HTTP 401/403, or an empty key) aborts the loop with a non-zero exit; a check that can't decide (rate limit, Anthropic outage, network trouble) logs a warning and the loop carries on, so a transient API problem never takes the runner down.
 - **Sensitive data never leaves the process.** The key value is never logged, never echoed in error messages, never written to event data, and never passed via argv.
 - **Single source of validation.** The polling loop and the setup wizard share one validator (`sortafit/byok.py`).
 
@@ -27,7 +27,7 @@ Key design principles:
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `ANTHROPIC_API_KEY` | No | `""` | Anthropic API key. When set in `.env`, the Claude CLI authenticates with this key. Whitespace-only values are treated as empty. |
-| `ANTHROPIC_VALIDATION_MODEL` | No | `claude-3-5-haiku-latest` | Model identifier used for the startup validation request. Override when Anthropic rotates a `*-latest` alias and the default begins returning a model-not-found error. |
+| `ANTHROPIC_VALIDATION_MODEL` | No | `claude-haiku-4-5` | Model identifier used for the startup validation request. Read from `.env` into `Config.anthropic_validation_model` (whitespace-stripped); when blank, the process environment variable of the same name is used, then the built-in default. Override when the default model is retired and starts returning a model-not-found error. |
 
 Add to `.env`:
 
@@ -39,8 +39,8 @@ Add to `.env`:
 # instead of your Claude Code subscription.
 ANTHROPIC_API_KEY=your-anthropic-api-key-here
 
-# Optional: override the validation model alias when Anthropic rotates
-# "latest" identifiers.
+# Optional: model used for the startup key check (default: claude-haiku-4-5).
+# Set it if that model is retired.
 # ANTHROPIC_VALIDATION_MODEL=
 ```
 
@@ -62,23 +62,29 @@ The generated `.env` writes `ANTHROPIC_API_KEY` through the existing `_quote_env
 
 ## Startup Validation
 
-After `load_config()` and before the polling loop begins, `run_loop()` performs a single live call against the Anthropic API to prove the key is valid and reachable:
+After `load_config()` and before the polling loop begins, `run_loop()` calls `check_anthropic_key()` once against the Anthropic API:
 
 - **Endpoint:** `POST /v1/messages`
 - **Body:** minimal — `max_tokens: 1`, `messages: [{"role": "user", "content": "ping"}]`
-- **Model:** `ANTHROPIC_VALIDATION_MODEL` (defaults to `claude-3-5-haiku-latest`)
+- **Model:** `config.anthropic_validation_model` (`ANTHROPIC_VALIDATION_MODEL` in `.env`), falling back to the process environment and then to `claude-haiku-4-5`
 - **Headers:** `x-api-key`, `anthropic-version: 2023-06-01`, `content-type: application/json`
 - **Timeout:** 10 seconds
 
-| Outcome | Behavior |
-|---------|----------|
-| 2xx | Validation passes; `BYOK validation succeeded.` is logged. |
-| 401 / 403 | `BYOK validation failed: Invalid API key (HTTP <code>)` is logged and the loop exits with status `1`. |
-| Model alias rejection (`not_found_error` / `invalid_request_error` mentioning model) | Treated as success with a warning to update `ANTHROPIC_VALIDATION_MODEL`. The key did reach model routing, which proves auth worked. |
-| Other 4xx / 5xx | `BYOK validation failed: Anthropic API rejected the request (HTTP <code>)` is logged and the loop exits with status `1`. |
-| Network timeout / connection error | `BYOK validation failed: Could not reach Anthropic API: <reason>` is logged and the loop exits with status `1`. |
+The check is tri-state — it returns `valid`, `invalid`, or `unverified` — and only `invalid` stops the runner:
 
-In `--validate` mode (`python -m sortafit --validate`), the same validation runs but failures are reported via the standard `failed = True` aggregation rather than crashing mid-function — `--validate` reports all failures before exiting non-zero.
+| Outcome | Status | Behavior |
+|---------|--------|----------|
+| 2xx | `valid` | `BYOK validation succeeded.` is logged. |
+| Model-not-found rejection (`not_found_error` / `invalid_request_error` mentioning the model) | `valid` | Logged with a warning to set `ANTHROPIC_VALIDATION_MODEL` to a current model. The request reached model routing, which proves the key was accepted. |
+| 401 / 403, or an empty key | `invalid` | `BYOK validation failed: Invalid API key (HTTP <code>)` is logged and the loop exits with status `1`. |
+| 429 | `unverified` | `BYOK key could not be verified at startup (Anthropic API rate limited the check (HTTP 429)). Continuing; ...` is logged as a warning and the loop starts. |
+| 5xx (including 529 overloaded) | `unverified` | Warning as above (`Anthropic API server error` / `overloaded`); the loop starts. |
+| Other 4xx | `unverified` | Warning as above (`Anthropic API rejected the request (HTTP <code>)`); the loop starts. |
+| Network timeout / connection error | `unverified` | Warning as above (`Could not reach Anthropic API: <reason>`); the loop starts. |
+
+When the key could not be verified, a genuinely bad key still surfaces later: the Claude runs report an authentication error. The `byok_enabled` event is emitted for both `valid` and `unverified`.
+
+In `--validate` mode (`python -m sortafit --validate`), the same check runs. `invalid` is reported via the standard `failed = True` aggregation (all failures are reported before exiting non-zero); `unverified` prints `BYOK key could not be verified right now: <reason>` as a warning and does not fail validation.
 
 ## Banner & --validate Output
 
@@ -107,6 +113,8 @@ python -m sortafit --validate
 # Output includes:
 #   Auth mode: API key (BYOK)
 #   BYOK validation: ok
+# (or a "BYOK key could not be verified right now: ..." warning when the
+#  check is inconclusive, or "BYOK validation failed: ..." for a bad key)
 ```
 
 ## Structured Events
@@ -116,33 +124,39 @@ Two events are emitted at startup via [event logging](event-logging.md):
 | Event | Fields | When Emitted |
 |-------|--------|--------------|
 | `auth_mode_selected` | `auth_mode` (`api_key` or `subscription`) | Always, after config is loaded and before validation. |
-| `byok_enabled` | (no extra fields) | Only when BYOK is active and validation succeeded. |
+| `byok_enabled` | (no extra fields) | When BYOK is active and the startup check did not reject the key (`valid` or `unverified`). |
 
 The key value is never written into event data.
 
 ## API
 
-### `validate_anthropic_key(key, *, timeout=10.0)`
+### `check_anthropic_key(key, *, timeout=10.0, model=None)`
 
-Located in `sortafit/byok.py`. Performs a single lightweight `POST /v1/messages` call and returns a categorized result.
+Located in `sortafit/byok.py`. Performs a single lightweight `POST /v1/messages` call and returns a tri-state result. Used by the polling loop and `--validate`.
 
 ```python
-from sortafit.byok import validate_anthropic_key
+from sortafit.byok import KEY_INVALID, KEY_UNVERIFIED, KEY_VALID, check_anthropic_key
 
-ok, message = validate_anthropic_key("your-anthropic-api-key-here")
-# (True, "ok")
-# (False, "Invalid API key (HTTP 401)")
-# (False, "Could not reach Anthropic API: connection error")
+status, message = check_anthropic_key("your-anthropic-api-key-here")
+# ("valid", "ok")
+# ("invalid", "Invalid API key (HTTP 401)")
+# ("unverified", "Anthropic API rate limited the check (HTTP 429)")
+# ("unverified", "Could not reach Anthropic API: connection error")
 ```
 
 **Parameters:**
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `key` | `str` | The API key to validate. Empty or whitespace-only returns `(False, "API key is empty")` without making a network call. |
+| `key` | `str` | The API key to check. Empty or whitespace-only returns `("invalid", "API key is empty")` without making a network call. |
 | `timeout` | `float` | Request timeout in seconds (keyword-only). Defaults to `10.0`. |
+| `model` | `str \| None` | Validation model (keyword-only). The loop passes `config.anthropic_validation_model`; blank falls back to the `ANTHROPIC_VALIDATION_MODEL` process environment variable, then `claude-haiku-4-5`. |
 
-**Returns:** `tuple[bool, str]` — `(success, message)`. Messages are user-facing and never contain the key value or raw API response bodies.
+**Returns:** `tuple[str, str]` — `(status, message)` where `status` is `KEY_VALID` (`"valid"`), `KEY_INVALID` (`"invalid"`: HTTP 401/403 or empty key), or `KEY_UNVERIFIED` (`"unverified"`: timeout, connection error, 429, 5xx/529, other 4xx). Messages are user-facing and never contain the key value or raw API response bodies.
+
+### `validate_anthropic_key(key, *, timeout=10.0, model=None)`
+
+Boolean wrapper kept for the setup wizard: returns `(True, "ok")` only for `valid`; both `invalid` and `unverified` map to `(False, message)`.
 
 ### `run_claude(prompt_file, result_file, work_dir="", agent="", api_key="")`
 
@@ -193,17 +207,17 @@ Startup output:
   Auth:     subscription
 ```
 
-Because BYOK is opt-in via `.env`, the exported value is ignored and stripped from the Claude subprocess environment. The Claude CLI runs on subscription auth and no validation call is made.
+Because BYOK is opt-in via `.env`, the exported value is ignored and stripped from the Claude subprocess environment. The Claude CLI runs on subscription auth and no validation call is made. Usage tracking treats the run as subscription mode too (`is_byok_active()` checks only `config.anthropic_api_key`), so no `claude_usage` costs or budget alerts are recorded.
 
 ### Override the validation model
 
-If Anthropic rotates the `claude-3-5-haiku-latest` alias and the default begins returning a model-not-found error, set:
+If the default validation model (`claude-haiku-4-5`) is retired and starts returning a model-not-found error, set a current model id in `.env`:
 
 ```bash
-ANTHROPIC_VALIDATION_MODEL=claude-3-5-haiku-20241022
+ANTHROPIC_VALIDATION_MODEL=claude-haiku-5-5
 ```
 
-The validator detects "model not found" / "invalid model" responses as a fallback and treats them as "key reachable" with a warning, so a stale alias never produces a misleading "invalid key" verdict — but setting the variable explicitly silences the warning.
+The validator detects "model not found" / "invalid model" responses as a fallback and treats them as `valid` with a warning, so a retired model never produces a misleading "invalid key" verdict — but setting the variable explicitly silences the warning.
 
 ### Test the key via the wizard
 

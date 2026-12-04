@@ -37,10 +37,16 @@ Key design points:
   event, and returns `SyncResult(ok=False)`. The cycle continues with the
   previously-known config — the loop is never blocked by an unreachable
   companion.
+- **Removed keys revert** — The first time the sync overrides a key it
+  remembers the key's pre-sync (baseline) value. When a later successful sync
+  no longer carries that key (deleted on the server, or now failing type
+  coercion), the baseline value is restored and the key is reported in
+  `SyncResult.reverted`. A *failed* sync never reverts anything.
 - **Prompt cache reflects the server** — Each cycle the cache is rewritten
   from scratch: any `*.md` file in `.sorta/team-prompts/` that wasn't in the
   current payload is removed, so server-side prompt deletions propagate
-  automatically.
+  automatically. When the sync is inactive (disabled or not configured) the
+  cached prompts are removed, so a stale cache never outlives the feature.
 - **No new dependencies** — Uses `requests` (already a project dependency)
   and the stdlib only. No new HTTP, JSON, or schema libraries.
 
@@ -63,7 +69,7 @@ TEAM_CONFIG_SYNC_TIMEOUT=10
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `TEAM_CONFIG_ENABLED` | bool | `false` | Master switch. When `false`, the sync is a complete no-op (no HTTP, no events). |
+| `TEAM_CONFIG_ENABLED` | bool | `false` | Master switch. When `false`, the sync makes no HTTP request and emits no events; it only removes any leftover cached team prompts. Read once at startup — changing it requires a restart. |
 | `CLOUD_COMPANION_URL` | string | `""` | Companion server hostname. Accepts `https://host`, `host`, or trailing slashes — the module normalizes the URL and appends `/api/v1/team-config`. When missing, the sync is a no-op. |
 | `CLOUD_COMPANION_TOKEN` | string | `""` | Bearer token sent in `Authorization: Bearer <token>`. When missing, the sync is a no-op. |
 | `TEAM_CONFIG_SYNC_TIMEOUT` | int | `10` | Seconds to wait for the HTTP response. Values `<= 0` are coerced to the default. |
@@ -71,6 +77,12 @@ TEAM_CONFIG_SYNC_TIMEOUT=10
 When any of `TEAM_CONFIG_ENABLED`, `CLOUD_COMPANION_URL`, or
 `CLOUD_COMPANION_TOKEN` is unset, `sync_team_config()` returns
 `SyncResult(ok=True, reason=...)` immediately — no HTTP request is made.
+Any `*.md` files left in `.sorta/team-prompts/` from an earlier sync-enabled
+run are deleted so the bundled prompts take effect again.
+
+All four variables are read from `.env` once, when the process starts
+(`load_config()`); editing them in `.env` has no effect on a running loop
+until it is restarted.
 
 ### How the cycle hook works
 
@@ -103,6 +115,18 @@ is skipped. This makes the precedence rule explicit:
 2. Cloud companion value (allowlisted attributes only)
 3. `Config` dataclass default
 
+### Reverting removed keys
+
+`Config` is built once at startup, and the sync mutates it in place. To keep
+the in-memory config equal to "baseline + current team payload", the sync
+remembers each key's value from just before it first overrode it. On every
+successful sync, a previously overridden key that is absent from the new
+payload — or present but rejected by type coercion — is set back to that
+baseline value and listed in `SyncResult.reverted`. If the server later sends
+the key again, it is applied again (and the same baseline is remembered).
+A failed sync (network error, HTTP error, bad JSON, ...) leaves the
+previously-synced values in place.
+
 ### Prompt overrides
 
 The cloud payload may include a `"prompts"` block keyed by template filename:
@@ -124,8 +148,9 @@ on the server propagate.
 
 `BaseRunner._resolve_prompt_path(template_name)` checks the cache first and
 falls back to the bundled `prompts/<template_name>` when the cached file is
-absent. Installs with sync disabled, and runners with no team override, see the
-bundled prompt unchanged.
+absent. Installs with sync disabled (the cache is cleared when the sync is
+inactive), and runners with no team override, see the bundled prompt
+unchanged.
 
 ## API
 
@@ -148,9 +173,9 @@ if not result.ok:
 
 | Input state | Result |
 |-------------|--------|
-| `team_config_enabled` is `False` | `SyncResult(ok=True, reason="disabled")`, no HTTP |
-| `cloud_companion_url` or `cloud_companion_token` empty | `SyncResult(ok=True, reason="not_configured")`, no HTTP |
-| Successful 200 response with valid JSON object | `SyncResult(ok=True, overridden=[...], skipped_locally=[...], rejected_keys=[...], prompts_written=N)` |
+| `team_config_enabled` is `False` | `SyncResult(ok=True, reason="disabled")`, no HTTP; cached team prompts removed |
+| `cloud_companion_url` or `cloud_companion_token` empty | `SyncResult(ok=True, reason="not_configured")`, no HTTP; cached team prompts removed |
+| Successful 200 response with valid JSON object | `SyncResult(ok=True, overridden=[...], skipped_locally=[...], rejected_keys=[...], prompts_written=N, reverted=[...])` |
 | HTTP 4xx / 5xx | `SyncResult(ok=False, reason="HTTP <status>")` — config unchanged |
 | Body starts with `<` (HTML / login page) | `SyncResult(ok=False, reason="received HTML instead of JSON")` |
 | Payload larger than 256 KiB | `SyncResult(ok=False, reason="payload too large …")` |
@@ -169,6 +194,7 @@ Dataclass returned by `sync_team_config()`:
 | `skipped_locally` | `list[str]` | Attributes the cloud sent that the local `.env` had set explicitly. |
 | `rejected_keys` | `list[str]` | Payload keys not on the allowlist or with type-coercion failures. Silently dropped — protected attributes never reach the merge step. |
 | `prompts_written` | `int` | Number of files written to `.sorta/team-prompts/` on this call. |
+| `reverted` | `list[str]` | Attributes a previous sync had overridden that this payload no longer (validly) sets; each was restored to its pre-sync value. |
 | `reason` | `str` | Short human-readable explanation. Empty on success; populated for both `ok=True` no-ops (`"disabled"`, `"not_configured"`) and `ok=False` failures. |
 
 ## Endpoint Contract
@@ -232,6 +258,8 @@ Only the following `Config` attributes may be overridden by the cloud:
 - **Queue ordering knobs:** `queue_priority_labels`, `queue_label_weight`,
   `queue_priority_field_weight`, `queue_age_weight`,
   `queue_bounce_penalty`, `queue_verbose_logging`
+- **Claude CLI timeout:** `claude_timeout_minutes` (`CLAUDE_TIMEOUT_MINUTES`;
+  whole minutes, `0` disables the limit)
 
 ### Protected attributes (never synced)
 
@@ -246,7 +274,7 @@ the merge step:
 - Cloud companion settings: `team_config_enabled`, `cloud_companion_url`,
   `cloud_companion_token`, `team_config_sync_timeout`
 - Team dashboard / BYOK secrets: `team_server_url`, `team_server_token`,
-  `team_server_enabled`, `team_server_port`, `anthropic_api_key`
+  `team_server_enabled`, `anthropic_api_key`
 - Notifications: `slack_webhook_url`, `teams_webhook_url`
 - Internal / runtime state: `sorta_root`, `machine_id`,
   `current_cycle_id`, `adapter_statuses`, `adapter_transitions`,
@@ -261,8 +289,13 @@ Values are coerced to the type declared on the `Config` dataclass field:
 
 - **bool** — accepts native booleans or strings (`"true"/"false"`,
   `"1"/"0"`, `"yes"/"no"`, `"on"/"off"`, case-insensitive)
-- **int** / **float** — accepts numerics or numeric strings; bools are
-  rejected to avoid `True == 1` confusion
+- **int** — accepts whole numbers or numeric strings (`7.0` is fine, `1.5`
+  is rejected rather than truncated). Counts, intervals and limits get the
+  same lower bound `.env` enforces: `0` for `poll_interval*`,
+  `max_skip_retries`, `max_cards_*`, `max_bounces`, `max_conflict_bounces`,
+  `max_diff_files`, `max_diff_lines` and `claude_timeout_minutes`; `1` for
+  `review_max_diff_chars`. Bools are rejected to avoid `True == 1` confusion
+- **float** — accepts numerics or numeric strings; bools are rejected
 - **str** — accepts strings only
 - **list** — accepts JSON arrays or comma-separated strings (whitespace
   trimmed; empties dropped)
@@ -280,7 +313,7 @@ under `runner_name="loop"`:
 | Event | When | Data fields |
 |-------|------|-------------|
 | `team_config_sync_started` | At the top of every active sync attempt (after the no-op checks). | _(none)_ |
-| `team_config_sync_completed` | On successful merge. | `overridden_count`, `skipped_local_count`, `rejected_keys_count`, `prompts_count` |
+| `team_config_sync_completed` | On successful merge. | `overridden_count`, `skipped_local_count`, `rejected_keys_count`, `prompts_count`, `reverted_count` |
 | `team_config_sync_failed` | On any HTTP / parse / validation failure. | `reason` (truncated to 200 chars; never includes the bearer token) |
 
 The bearer token never appears in any event, log line, or error message.
@@ -323,7 +356,8 @@ A successful cycle looks like:
 {"event": "team_config_sync_started", "runner": "loop", "data": {}, ...}
 {"event": "team_config_sync_completed", "runner": "loop",
  "data": {"overridden_count": "3", "skipped_local_count": "1",
-          "rejected_keys_count": "0", "prompts_count": "1"}, ...}
+          "rejected_keys_count": "0", "prompts_count": "1",
+          "reverted_count": "0"}, ...}
 ```
 
 A failed cycle:
@@ -342,8 +376,17 @@ Flip a single line in `.env` to skip the sync without removing the URL/token:
 TEAM_CONFIG_ENABLED=false
 ```
 
-The next cycle's `sync_team_config()` returns immediately with
-`SyncResult(ok=True, reason="disabled")` — no HTTP request, no events.
+`.env` is read once at startup, so **restart the loop** for this to take
+effect — a running process keeps syncing until it is restarted. After the
+restart, every `sync_team_config()` call returns immediately with
+`SyncResult(ok=True, reason="disabled")` — no HTTP request, no events. The
+fresh process starts from your `.env` values (team overrides are not
+persisted anywhere), and the first cycle deletes the cached
+`.sorta/team-prompts/*.md` files so the bundled prompts apply again.
+
+To drop a single team setting without disabling the sync, remove it from the
+team config on the server: the next successful sync restores the key's
+pre-sync value (see [Reverting removed keys](#reverting-removed-keys)).
 
 ## Security & failure model
 
@@ -361,7 +404,7 @@ The next cycle's `sync_team_config()` returns immediately with
   belt-and-suspenders guard. Even an unexpected `RuntimeError` in the sync
   module would not abort the cycle.
 - Sync is read-only — it never `POST`s, never modifies remote state, and
-  never writes outside `<sorta_root>/.sorta/team-prompts/`.
+  never writes (or deletes) outside `<sorta_root>/.sorta/team-prompts/`.
 
 ## See also
 
@@ -373,5 +416,6 @@ The next cycle's `sync_team_config()` returns immediately with
   `CLOUD_COMPANION_TOKEN`.
 - [Event Logging](event-logging.md) — structure of the `team_config_sync_*`
   events emitted on every sync attempt.
-- [Prompt Versioning](prompt-versioning.md) — orthogonal to the team prompt
-  cache; runs against whichever prompt file `_resolve_prompt_path()` selects.
+- [Prompt Versioning](prompt-versioning.md) — snapshots whichever prompt file
+  `_resolve_prompt_path()` selects; `prompt-rollback` refuses while a team
+  prompt override for that runner is cached, since the override would win.

@@ -140,7 +140,17 @@ echoed back into the page server-side.
 | `GET /healthz`          | _(none)_                        | Liveness probe — returns `{"status":"ok"}`. |
 | `GET /dashboard`        | _(none)_                        | Serves the dashboard HTML. The page itself prompts for the team access token and uses it on every API call. |
 
-`POST /api/v1/dashboard` returns:
+`POST /api/v1/events` returns `{"success": true, "written": N, "duplicates": M}`.
+`written` counts newly stored rows; `duplicates` counts events skipped because
+their `event_uuid` was already stored for the team (an uploader retry), so a
+re-sent batch is never stored twice.
+
+`POST /api/v1/dashboard` accepts an optional `{"limit": N}` body — the number
+of most recent events loaded **per machine** (default 500, max 5000). Each
+machine is queried separately, so a busy machine can never push a quiet
+machine's events out of the window, and events are selected and ordered by
+their own `timestamp` (not by arrival time), so a backlog the uploader replays
+after an outage is not mistaken for the machine's latest activity. It returns:
 
 ```json
 {
@@ -162,7 +172,7 @@ Response status codes:
 | 200    | Token matched a configured team token. |
 | 400    | Malformed JSON body or invalid `Content-Length`. |
 | 401    | Header missing/malformed, or the token doesn't match any configured token. |
-| 413    | Payload exceeds the 1 MB hard limit (`MAX_PAYLOAD_BYTES`). |
+| 413    | Payload exceeds the 1 MB hard limit (`MAX_PAYLOAD_BYTES`). The server reads and discards the body (up to 8 MB, `MAX_DRAIN_BYTES`) before replying, so clients receive the 413 rather than a connection reset; larger bodies are not drained and the connection is closed. |
 | 422    | Body is not a JSON object/array, or an event is missing one of `event` / `timestamp` / `machine_id`. |
 
 ### Uploader retry semantics
@@ -179,11 +189,34 @@ responses as follows:
 | `413`                                 | Split the batch in half and retry; only single-event payloads fall through to the drop path. |
 | Network error / timeout / DNS failure | Re-spool for retry on the next worker tick. |
 
+Delivery details:
+
+- **Idempotent retries.** Every event is stamped with a random `event_uuid`
+  when it is enqueued (spool lines from older versions get one before their
+  first upload). The server keeps a unique index on `(team, event_uuid)` and
+  ignores a uuid it already has, so re-sending an event whose outcome is
+  unknown never double-counts it.
+- **Split batches retry only what failed.** A batch over the ~900 KB soft cap
+  (or one answered with `413`) is split in half and each half sent
+  separately; only the unsent part is spooled. If the first half fails
+  transiently, the second half is spooled untried rather than waiting out
+  another timeout.
+- **Events that can never fit are dropped.** A single event whose serialized
+  size exceeds the server's 1 MB cap is dropped with a warning naming the
+  event type, instead of being retried forever.
+- **Nothing is lost at exit.** The worker is a daemon thread, so `start()`
+  registers `stop()` with `atexit`. On exit, `stop()` waits up to 2 s for an
+  in-flight request, then appends every event still queued in memory (and
+  the in-flight batch, if the request hasn't finished) to the spool; the next
+  run uploads it.
+
 The on-disk spool is capped at 10 MB and trimmed to its most recent half when
 exceeded, so a long outage cannot grow the pending file without bound. Drain
 takes ownership of the spool with `os.replace` to a `.draining` sibling so a
 producer thread that hits `queue.Full` mid-flush can't have its events
-silently discarded.
+silently discarded. A `.draining` file left behind by a process that died
+mid-drain is re-sent on the next drain (the server dedupes it) instead of
+being overwritten.
 
 ## Data model
 
@@ -195,11 +228,23 @@ silently discarded.
 | `runner`      | text    | Runner name (`refine`, `code`, etc.). |
 | `event`       | text    | Event type (e.g., `cycle_started`). |
 | `cycle_id`    | text    | Optional, mirrors local JSONL. |
-| `timestamp`   | text    | Original event timestamp. |
+| `timestamp`   | text    | Original event timestamp. Dashboard queries select and order by this (ties broken by `id`). |
 | `data`        | text    | JSON-encoded data payload. |
 | `received_at` | text    | When the row was inserted. |
+| `event_uuid`  | text    | Client-assigned dedupe key (≤ 64 chars; anything else is stored as `NULL`, i.e. not deduplicated). |
 
-Indexes: `(customer_id, received_at DESC)` and `(customer_id, machine_id)`.
+Indexes: `(customer_id, received_at DESC)`, `(customer_id, machine_id)`,
+`(customer_id, machine_id, timestamp, id)` for the per-machine dashboard
+query, and a unique `(customer_id, event_uuid)` (NULLs never conflict).
+Existing databases are migrated in place at startup: the `event_uuid` column
+is added if missing (SQLite: after a `PRAGMA table_info` check; Postgres:
+`ADD COLUMN IF NOT EXISTS`) and the new indexes are created with
+`IF NOT EXISTS`. Rows stored before the migration simply have no uuid.
+
+Concurrency: the HTTP server handles each request on its own thread and every
+request shares one database connection, so the store serializes all use of it
+with a lock (both drivers). Each ingest batch is one transaction — it is
+stored completely or not at all.
 
 ## Local vs. team dashboard
 

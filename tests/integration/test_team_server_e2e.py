@@ -4,6 +4,7 @@ Spins up the stdlib HTTPServer in a thread with two configured team access
 tokens and exercises ingest, dashboard, team scoping, and healthz over real
 sockets.
 """
+import http.client
 import json
 import threading
 import urllib.error
@@ -12,7 +13,7 @@ import urllib.request
 import pytest
 
 from sortafit.team_server.db import open_store
-from sortafit.team_server.server import build_server
+from sortafit.team_server.server import MAX_PAYLOAD_BYTES, build_server
 
 
 CORE_TOKEN = "test-token-core-do-not-use"
@@ -189,3 +190,105 @@ class TestE2E:
         assert "frame-ancestors 'none'" in csp
         assert xcto.lower() == "nosniff"
         assert referrer == "no-referrer"
+
+
+def _raw_post(host, port, path, body: bytes, headers: dict) -> tuple[int, dict]:
+    """POST with http.client so the test sees exactly what the socket does
+    (a connection reset surfaces as an exception, not an HTTP status)."""
+    conn = http.client.HTTPConnection(host, port, timeout=10)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            payload = {}
+        return resp.status, payload
+    finally:
+        conn.close()
+
+
+class TestOversizedBodies:
+    """The server must read (drain) an oversized body before answering.
+
+    Regression: the 413 path replied without reading the body, so the kernel
+    reset the connection while the client was still sending and the client
+    (notably on Windows) saw ``ConnectionResetError``/``ConnectionAbortedError``
+    instead of the 413 — the uploader treated that as a transient network
+    error and retried the same oversized payload forever.
+    """
+
+    def test_oversized_authenticated_post_gets_413(self, server):
+        host, port = server
+        body = b"[" + b" " * (2 * MAX_PAYLOAD_BYTES) + b"]"
+        status, payload = _raw_post(
+            host, port, "/api/v1/events", body,
+            {**_auth(CORE_TOKEN), "Content-Type": "application/json"},
+        )
+        assert status == 413
+        assert payload == {"error": "Payload too large"}
+
+    def test_oversized_unauthenticated_post_gets_401(self, server):
+        host, port = server
+        body = b" " * (2 * MAX_PAYLOAD_BYTES)
+        status, payload = _raw_post(
+            host, port, "/api/v1/events", body,
+            {"Content-Type": "application/json"},
+        )
+        assert status == 401
+
+    def test_server_still_healthy_after_413(self, server):
+        host, port = server
+        _raw_post(host, port, "/api/v1/events",
+                  b" " * (MAX_PAYLOAD_BYTES + 1),
+                  {**_auth(CORE_TOKEN), "Content-Type": "application/json"})
+        status, body = _get(host, port, "/healthz")
+        assert status == 200
+
+
+class TestConcurrentIngest:
+    def test_parallel_batches_over_http_are_all_stored(self, server):
+        """Real threaded-server concurrency: every batch must be stored whole."""
+        host, port = server
+        threads_n, batches_n, per_batch = 4, 25, 5
+        statuses: list[int] = []
+        lock = threading.Lock()
+
+        def client(tid: int) -> None:
+            for b in range(batches_n):
+                batch = [
+                    _ev(f"m-{tid}", "card_processed",
+                        f"2026-01-01T00:{b:02d}:{i:02d}Z",
+                        event_uuid=f"{tid}-{b}-{i}")
+                    for i in range(per_batch)
+                ]
+                status, _ = _post(host, port, "/api/v1/events", batch,
+                                  headers=_auth(CORE_TOKEN))
+                with lock:
+                    statuses.append(status)
+
+        workers = [threading.Thread(target=client, args=(t,))
+                   for t in range(threads_n)]
+        for t in workers:
+            t.start()
+        for t in workers:
+            t.join(timeout=60)
+
+        assert statuses.count(200) == threads_n * batches_n, statuses
+        status, payload = _post(host, port, "/api/v1/dashboard",
+                                {"limit": 5000}, headers=_auth(CORE_TOKEN))
+        assert status == 200
+        seen = sum(m["events_seen"] for m in payload["machines"])
+        assert seen == threads_n * batches_n * per_batch
+
+    def test_retried_batch_is_deduplicated(self, server):
+        host, port = server
+        batch = [_ev("mA", "cycle_started", "2026-01-01T00:00:00Z",
+                     event_uuid="uuid-1")]
+        status, body = _post(host, port, "/api/v1/events", batch,
+                             headers=_auth(CORE_TOKEN))
+        assert (status, body["written"]) == (200, 1)
+        status, body = _post(host, port, "/api/v1/events", batch,
+                             headers=_auth(CORE_TOKEN))
+        assert (status, body["written"], body["duplicates"]) == (200, 0, 1)

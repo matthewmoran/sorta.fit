@@ -55,6 +55,28 @@ class TestParseArgs:
         assert excinfo.value.code == 0
 
 
+class TestMainConfiguresUtf8Stdio:
+    """The ``sortafit-team-server`` console script calls ``main()`` directly
+    (bypassing ``team-dashboard.py``), so ``main`` itself must force UTF-8
+    stdio before anything is logged — otherwise a redirected stdout on
+    Windows falls back to cp1252 and logging non-ASCII raises."""
+
+    def test_main_configures_stdio_before_anything_else(self, no_token_env, tmp_path):
+        calls: list[str] = []
+
+        def parse_args(argv):
+            calls.append("args")
+            return _parse_args(argv)
+
+        with patch.object(server_module, "configure_utf8_stdio",
+                          side_effect=lambda: calls.append("stdio")), \
+                patch.object(server_module, "_parse_args", side_effect=parse_args), \
+                patch.object(server_module, "log_error"):
+            with pytest.raises(SystemExit):
+                main(["--data-dir", str(tmp_path)])
+        assert calls[:2] == ["stdio", "args"]
+
+
 class TestMainRefusesToStartWithoutTokens:
     """The server must fail closed: no configured tokens means no server."""
 
