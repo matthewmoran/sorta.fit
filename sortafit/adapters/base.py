@@ -1,5 +1,146 @@
-"""Sorta.Fit abstract board adapter interface."""
+"""Sorta.Fit abstract board adapter interface and shared adapter helpers.
+
+Besides the ``BoardAdapter`` ABC this module holds the pieces every adapter
+shares: the bot-comment filter, the HTTP request helper (default timeouts and
+bounded retry on 429/503/secondary rate limits) and the canonical issue-type
+mapping used by label-based boards.
+"""
+from __future__ import annotations
+
+import re
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+import requests
+
+from sortafit.utils import log_warn
+
+# (connect, read) timeout applied to every adapter HTTP request. Without it a
+# hung connection blocks the polling loop (and the automation lock) forever.
+DEFAULT_TIMEOUT: tuple[float, float] = (10, 60)
+
+# Retry policy for transient throttling: HTTP 429, 503 and GitHub's 403
+# rate-limit responses. Each wait is capped at MAX_RETRY_WAIT seconds; if the
+# server asks for longer than the whole retry budget we fail immediately.
+MAX_RETRIES = 3
+MAX_RETRY_WAIT = 60.0
+_RETRY_STATUSES = frozenset({429, 503})
+
+
+def _sleep(seconds: float) -> None:
+    """Indirection so tests can skip real waits."""
+    time.sleep(seconds)
+
+
+def _header_wait(resp: requests.Response) -> float | None:
+    """Seconds the server asked us to wait, from Retry-After / x-ratelimit-reset."""
+    retry_after = resp.headers.get("Retry-After")
+    if retry_after:
+        retry_after = retry_after.strip()
+        if retry_after.isdigit():
+            return float(retry_after)
+        try:
+            when = parsedate_to_datetime(retry_after)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, IndexError):
+            pass
+    if resp.headers.get("x-ratelimit-remaining") == "0":
+        reset = resp.headers.get("x-ratelimit-reset", "")
+        if reset.isdigit():
+            return max(0.0, int(reset) - time.time())
+    return None
+
+
+def retry_wait_seconds(resp: requests.Response, attempt: int) -> float | None:
+    """Return how long to wait before retrying ``resp``, or None to not retry.
+
+    Retries 429 and 503, plus 403 when it is a rate limit (GitHub signals
+    primary and secondary rate limits with 403 + ``Retry-After`` or
+    ``x-ratelimit-remaining: 0``). A plain 403 is a permissions error and is
+    never retried.
+    """
+    status = resp.status_code
+    header_wait = _header_wait(resp)
+    if status == 403 and header_wait is None:
+        return None
+    if status not in _RETRY_STATUSES and status != 403:
+        return None
+    if header_wait is not None:
+        if header_wait > MAX_RETRIES * MAX_RETRY_WAIT:
+            return None
+        return min(max(header_wait, 0.0), MAX_RETRY_WAIT)
+    return min(float(2 ** attempt), MAX_RETRY_WAIT)
+
+
+def request_with_retry(
+    session: requests.Session,
+    method: str,
+    url: str,
+    *,
+    label: str,
+    max_retries: int = MAX_RETRIES,
+    retry_on: Callable[[requests.Response], bool] | None = None,
+    **kwargs,
+) -> requests.Response:
+    """Send an HTTP request with a default timeout and bounded throttle retry.
+
+    ``retry_on`` lets an adapter flag extra throttled responses (e.g. Linear's
+    ``RATELIMITED`` GraphQL error); those back off like a 503.
+
+    Network errors propagate unretried (a POST that timed out may have been
+    applied, so retrying could duplicate a comment). The final response is
+    returned whatever its status — callers keep their own error handling.
+    """
+    kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
+    attempt = 0
+    while True:
+        resp = session.request(method, url, **kwargs)
+        wait = None
+        if attempt < max_retries:
+            wait = retry_wait_seconds(resp, attempt)
+            if wait is None and retry_on is not None and retry_on(resp):
+                header_wait = _header_wait(resp)
+                wait = min(header_wait if header_wait is not None else float(2 ** attempt),
+                           MAX_RETRY_WAIT)
+        if wait is None:
+            return resp
+        attempt += 1
+        log_warn(
+            f"{label} API throttled (HTTP {resp.status_code}); retrying in {wait:.0f}s "
+            f"(attempt {attempt}/{max_retries})"
+        )
+        _sleep(wait)
+
+
+# Known issue-type labels (lowercased, after stripping a ``type:``/``kind/``
+# style prefix) mapped to the canonical type name runners filter on.
+_TYPE_LABELS = {
+    "bug": "Bug", "bugs": "Bug", "defect": "Bug", "bug report": "Bug",
+    "feature": "Feature", "features": "Feature", "enhancement": "Feature",
+    "feature request": "Feature", "new feature": "Feature",
+    "task": "Task", "chore": "Task",
+    "story": "Story", "user story": "Story",
+    "epic": "Epic",
+    "improvement": "Improvement",
+    "documentation": "Documentation", "docs": "Documentation",
+    "spike": "Spike",
+}
+_TYPE_PREFIX_RE = re.compile(r"^(?:type|kind|issue[ _-]?type)\s*[:/]\s*", re.IGNORECASE)
+
+
+def canonical_issue_type(label: str) -> str | None:
+    """Map a type-ish label (``bug``, ``type: bug``, ``enhancement``) to a
+    canonical issue type (``Bug``, ``Feature`` ...). Returns None for labels
+    that do not name an issue type."""
+    if not label:
+        return None
+    name = _TYPE_PREFIX_RE.sub("", label.strip()).strip().lower()
+    return _TYPE_LABELS.get(name)
 
 
 # Prefixes that identify a Sorta.Fit-generated bookkeeping comment. These
@@ -95,8 +236,16 @@ class BoardAdapter(ABC):
         """Add a comment to the card."""
 
     @abstractmethod
-    def transition(self, issue_key: str, transition_id: str) -> None:
-        """Move the card using the given transition ID."""
+    def transition(self, issue_key: str, transition_id: str,
+                   target_status: str | None = None) -> None:
+        """Move the card using the given transition ID.
+
+        ``target_status`` is the status ID the card should end up in (the
+        ``<id>`` of ``TRANSITION_TO_<id>``). Optional: adapters whose
+        transition ID already is the target (Linear, GitHub) ignore it; Jira
+        uses it to pick the right transition for the card's current status.
+        Raises if the card could not be moved.
+        """
 
     @abstractmethod
     def discover(self) -> str:
@@ -107,11 +256,21 @@ class BoardAdapter(ABC):
         return f"Key: {issue_key}\nSummary: {self.get_card_title(issue_key)}"
 
     def get_card_status(self, issue_key: str) -> str:
-        """Return status name|status_id. Optional — used by deps."""
+        """Return ``"<status name>|<status id>"``. Optional — used by deps.
+
+        The status id uses the same identifiers as ``RUNNER_*_FROM`` and
+        ``DEPS_DONE_STATUSES``. Default returns "" (status unknown).
+        """
         return ""
 
     def get_card_links(self, issue_key: str) -> str:
-        """Return dependency links. Optional — used by deps."""
+        """Return dependency links, one per line. Optional — used by deps.
+
+        Line format: ``<type>|<direction>|<linked key>|<status name>|<status id>``
+        where type is ``blocks``, ``parent``, ``subtask`` or ``label`` and
+        direction ``inward`` means the linked card blocks this one. Default
+        returns "" (no links), which deps treats as unblocked.
+        """
         return ""
 
     def get_card_priority(self, issue_key: str) -> str:
@@ -136,9 +295,11 @@ class BoardAdapter(ABC):
     def clear_cache(self, issue_key: str | None = None) -> None:
         """Clear any per-card caches. Optional — adapters with caches override.
 
-        BaseRunner.process_card calls this after each card finishes so that
-        cached data does not outlive its scope (and cannot serve stale reads
-        if a user externally edits the card between runner cycles).
+        ``clear_cache(issue_key)`` drops one card; ``clear_cache()`` with no
+        argument must drop ALL cached data (including cards cached as a side
+        effect, e.g. dependency status lookups). The runner calls the no-arg
+        form at the start of each run and the per-card form after each card,
+        so cached data cannot serve stale reads across cycles.
 
         Default implementation is a no-op so adapters without caches need not
         override it.

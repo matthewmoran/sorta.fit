@@ -6,15 +6,20 @@
 # Status ID → display name (from your Jira workflow)
 STATUS_10000="To Do"
 STATUS_10070="Refined"
+STATUS_10071="Architected"
 STATUS_10069="Agent"
 STATUS_10001="In Progress"
 STATUS_10036="QA"
 STATUS_10002="Done"
 STATUS_10003="Backlog"
 
-# How to transition a card TO each status (transition IDs from Jira)
+# How to transition a card TO each status (transition IDs from Jira).
+# Transition IDs can differ by workflow and source status; when the ID below
+# does not reach the target from a card's current status, the adapter picks
+# the card's transition that does (keyed by the status ID after TRANSITION_TO_).
 TRANSITION_TO_10000=11
 TRANSITION_TO_10070=5
+TRANSITION_TO_10071=6
 TRANSITION_TO_10069=4
 TRANSITION_TO_10001=21
 TRANSITION_TO_10036=3

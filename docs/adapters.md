@@ -62,7 +62,7 @@ Get the title (summary) of a card.
 board_get_card_description <card_key>
 ```
 
-Get the description body of a card as plain text. If the board stores rich text (Jira uses Atlassian Document Format), the adapter must convert it to plain text.
+Get the description body of a card as markdown. If the board stores rich text (Jira uses Atlassian Document Format), the adapter must convert it to markdown without dropping content (links, mentions, code blocks, tables, nested lists, attachments).
 
 **Parameters:**
 - `card_key` -- The card key
@@ -292,16 +292,18 @@ bash runners/refine.sh
 
 ## Supported Adapters
 
+All three Python adapters (`sortafit/adapters/`) apply a request timeout to every API call (and to `gh` subprocesses), and retry throttled requests -- HTTP 429/503 and GitHub's rate-limit 403 -- up to 3 times, honouring `Retry-After` / `x-ratelimit-reset` with at most 60 seconds per wait.
+
 ### Jira (`adapters/jira.sh`)
 
 The Jira adapter is the original reference implementation.
 
 - **Authentication:** Basic auth using `BOARD_EMAIL:BOARD_API_TOKEN`
 - **Base URL:** `https://{BOARD_DOMAIN}/rest/api/3`
-- **Card queries:** Uses JQL via the `/search/jql` endpoint
-- **Rich text:** Jira uses Atlassian Document Format (ADF). The adapter converts ADF to plain text for reading and markdown to ADF for writing
+- **Card queries:** Uses JQL via the `/search/jql` endpoint, paging with `nextPageToken` (the endpoint ignores `startAt`)
+- **Rich text:** Jira uses Atlassian Document Format (ADF). The adapter converts ADF to markdown for reading (headings, nested lists, tables, code blocks, links, mentions, task items; attachments become `![name](attachment:<id>)` and are rebuilt on write) and markdown to ADF for writing descriptions and comments. Comments over Jira's 32,767-character limit are truncated with a note
 - **JSON parsing:** All JSON processing uses inline `node -e` scripts that read from stdin
-- **Transitions:** Uses the `/issue/{key}/transitions` endpoint with numeric transition IDs
+- **Transitions:** Uses the `/issue/{key}/transitions` endpoint with numeric transition IDs. Because transition IDs depend on the workflow and the card's current status, the Python adapter lists the card's available transitions and uses the one that leads to the configured target status (`TRANSITION_TO_<statusId>`), failing with a clear error if none does
 - **Status IDs:** Numeric (e.g., `10000`, `10070`)
 
 ### Linear (`adapters/linear.sh`)
@@ -312,15 +314,16 @@ The Jira adapter is the original reference implementation.
 - **Transitions:** Direct state-to-state updates via `issueUpdate` mutation; no intermediate transition IDs
 - **Status IDs:** UUIDs (e.g., `f2b1c3d4-5678-9abc-def0-1234567890ab`); sanitized to underscores in config variable names
 - **Card keys:** Uses Linear's identifier format (e.g., `ENG-123`)
+- **Dependencies:** Issue relations (`blocks` / blocked by), the parent issue and sub-issues are reported to dependency detection
 
 ### GitHub Issues (`adapters/github-issues.sh`)
 
 - **Authentication:** Prefers `gh` CLI (handles auth automatically); falls back to `curl` with `BOARD_API_TOKEN` if `gh` is unavailable
 - **Card queries:** REST API, filtering by label (e.g., `status:todo`)
 - **Rich text:** Native markdown -- no conversion needed
-- **Transitions:** Label swap -- removes existing `status:*` labels and adds the target label
+- **Transitions:** Label swap -- re-reads the issue's labels, adds the target label and removes each other `status:*` label individually; all other labels are left untouched
 - **Status IDs:** Label names (e.g., `status:todo`, `status:refined`); sanitized to underscores in config variable names
 - **Card keys:** Issue numbers with `GH-` prefix (e.g., `GH-42`)
-- **GitHub Enterprise:** Supported; set `BOARD_DOMAIN` to your GHE domain and the adapter derives the `/api/v3` base URL
+- **GitHub Enterprise:** Supported; set `BOARD_DOMAIN` to your GHE domain and the adapter derives the `/api/v3` base URL and passes `--hostname` to `gh`
 
 For detailed usage, configuration examples, and setup instructions for each adapter, see [Board Adapters](features/board-adapters.md).
