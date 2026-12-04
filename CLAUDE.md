@@ -37,6 +37,9 @@ python dashboard.py              # or: python -m sortafit --dashboard
 python -m sortafit prompt-history <runner>
 python -m sortafit prompt-rollback <runner> <version>
 
+# Release notes from the target repo's commits since a tag, date, or SHA
+python -m sortafit release-notes v1.2.0 [--output NOTES.md] [--repo /abs/path]
+
 # Approval gates (human-in-the-loop)
 python -m sortafit approve <CARD_KEY> <CHECKPOINT> [--reason TEXT] [--by ID]
 python -m sortafit reject  <CARD_KEY> <CHECKPOINT> [--reason TEXT] [--by ID]
@@ -119,8 +122,8 @@ Each runner in `sortafit/runners/` extends `BaseRunner` (`sortafit/runners/base.
 | Module | Purpose |
 |---|---|
 | `sortafit/config.py` | Configuration loading, `Config` dataclass, `.env` parsing |
-| `sortafit/utils.py` | Logging (`log_info`, `log_warn`, `log_error`, `log_step`), lock management, template rendering, git helpers |
-| `sortafit/runner_lib.py` | Shared runner functions: `runner_transition()`, `setup_worktree()`, `run_claude_safe()`, `check_pr_review_state()`, `extract_pr_url()` |
+| `sortafit/utils.py` | Logging (`log_info`, `log_warn`, `log_error`, `log_step`), lock management, template rendering, git helpers, `extract_pr_url()` |
+| `sortafit/runner_lib.py` | Shared runner functions: `runner_transition()`, `setup_worktree()`, `run_claude_safe()`, `check_pr_review_state()` |
 | `sortafit/runners/base.py` | `BaseRunner` ABC with the shared batch loop pattern |
 | `sortafit/claude.py` | Claude Code CLI wrapper (`run_claude()`) |
 | `sortafit/events.py` | Structured event logging (`log_event()`) |
@@ -188,7 +191,7 @@ Key functions in `runner_lib.py`:
 - `setup_worktree(issue_key, branch_name, config, worktree_base)` -- full worktree lifecycle (branch, create, settings, install)
 - `run_claude_safe(prompt, result_file, work_dir)` -- wraps `run_claude` with temp file cleanup on failure
 - `check_pr_review_state(pr_url, expected_state)` -- checks GitHub PR review decision
-- `extract_pr_url(comments_text)` -- extracts GitHub PR URL from text
+- `extract_pr_url(comments_text)` (in `sortafit/utils.py`) -- returns the PR URL from Sorta.Fit's own bot comment lines only (`PR opened:`, `PR updated:`, ...), so a PR link pasted by a person is never reviewed or merged
 
 Key base class in `runners/base.py`:
 - `BaseRunner` ABC -- implements the shared batch loop (fetch cards, process each, handle skip-retry logic)
