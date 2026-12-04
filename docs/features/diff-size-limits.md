@@ -60,7 +60,7 @@ The comment only reports whichever limits were actually exceeded. If only the fi
 - **Both limits zero (default):** The check is skipped entirely. No `git diff` is run, no overhead added.
 - **One limit set, one zero:** Only the non-zero limit is enforced. Setting `MAX_DIFF_FILES=50` with `MAX_DIFF_LINES=0` checks file count but ignores line count.
 - **Binary files:** Counted as 1 file but 0 lines. A PR that adds 10 images and changes 5 source files counts as 15 files, but only the source file lines are counted.
-- **Git failure:** If `git diff --numstat` fails (e.g., the base ref doesn't exist), the check is skipped with a warning logged. The runner proceeds normally — the system fails open rather than blocking work due to a transient git issue.
+- **Git failure:** If `git diff --numstat` fails (e.g., the base ref doesn't exist), the check fails closed: nothing is pushed, the card gets a `PR blocked` comment saying the diff could not be measured, and it is parked until a human replies with a `---` note.
 
 ## Protected Paths
 
@@ -72,7 +72,7 @@ A companion guardrail blocks PRs that touch files a human should own. Set `GIT_P
 GIT_PROTECTED_PATHS=.env,*.pem,credentials.json,terraform/production/**
 ```
 
-The check (`enforce_protected_paths()` in `sortafit/runner_lib.py`) runs in the code and documenter runners right before the diff size check, against `git diff --name-only <base>..<branch>`. When any changed file matches, the runner posts `Sorta.Fit: PR blocked — changes to protected paths are not allowed: <files>. A human must make these changes.` to the card, logs a `protected_paths_violated` event, removes the worktree, and returns `"failed"` without pushing. An empty list (the default) disables the check; a failing `git diff` fails open, like the size check.
+The check (`enforce_protected_paths()` in `sortafit/runner_lib.py`) runs in the code and documenter runners right before the diff size check, against `git diff --name-only <base>...<branch>` (changes since the merge base, so commits that landed on the base branch do not count). When any changed file matches, the runner posts `Sorta.Fit: PR blocked — changes to protected paths are not allowed: <files>. A human must make these changes.` to the card, logs a `protected_paths_violated` event, removes the worktree, and returns `"failed"` without pushing. An empty list (the default) disables the check. A failing `git diff` fails closed, like the size check: the card gets a `PR blocked` comment saying the changed files could not be listed, and nothing is pushed.
 
 ## API
 

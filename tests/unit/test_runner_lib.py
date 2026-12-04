@@ -621,6 +621,10 @@ class TestResolveChainBase:
 class TestCheckDiffSize:
     """Tests for check_diff_size() — shared diff size limit helper."""
 
+    @patch("sortafit.runner_lib.subprocess.run", side_effect=OSError("no git"))
+    def test_exception_reports_failure(self, _run):
+        assert check_diff_size("/repo", "origin/main", "feature", 50, 2000) == (-1, -1)
+
     @patch("sortafit.runner_lib.subprocess.run")
     def test_returns_file_and_line_counts(self, mock_run):
         mock_run.return_value = MagicMock(
@@ -754,7 +758,8 @@ class TestEnforceDiffLimits:
         adapter.add_comment.assert_not_called()
 
     @patch("sortafit.runner_lib.check_diff_size")
-    def test_returns_false_on_git_failure(self, mock_check, tmp_path):
+    def test_blocks_when_the_diff_cannot_be_measured(self, mock_check, tmp_path):
+        """Fail closed: an unmeasured diff is not pushed."""
         mock_check.return_value = (-1, -1)
         config = self._make_config(tmp_path, max_files=50, max_lines=2000)
         adapter = MagicMock()
@@ -762,8 +767,10 @@ class TestEnforceDiffLimits:
             str(tmp_path), "origin/main", "feature",
             config, adapter, "TEST-1", "code",
         )
-        assert result is False
-        adapter.add_comment.assert_not_called()
+        assert result is True
+        comment = adapter.add_comment.call_args[0][1]
+        assert "could not" in comment
+        assert "MAX_DIFF_FILES" in comment
 
     @patch("sortafit.runner_lib.check_diff_size")
     def test_logs_event_when_exceeded(self, mock_check, tmp_path):
@@ -1495,20 +1502,21 @@ class TestCheckProtectedPaths:
             assert "secrets/key.pem" in result
             assert "src/app.py" not in result
 
-    def test_git_failure_returns_empty(self, tmp_path):
+    def test_git_failure_returns_none(self, tmp_path):
+        """None (not []) so the caller can tell "could not check" from "clean"."""
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=1, stdout="")
             result = check_protected_paths(
                 str(tmp_path), "origin/main", "feat", [".env"],
             )
-            assert result == []
+            assert result is None
 
-    def test_exception_returns_empty(self, tmp_path):
+    def test_exception_returns_none(self, tmp_path):
         with patch("subprocess.run", side_effect=RuntimeError("boom")):
             result = check_protected_paths(
                 str(tmp_path), "origin/main", "feat", [".env"],
             )
-            assert result == []
+            assert result is None
 
 
 class TestEnforceProtectedPaths:
@@ -1517,6 +1525,21 @@ class TestEnforceProtectedPaths:
             sorta_root=str(tmp_path),
             git_protected_paths=globs,
         )
+
+    def test_blocks_when_the_check_cannot_run(self, tmp_path):
+        """Fail closed: a branch whose changed files cannot be listed is not pushed."""
+        config = self._make_config(tmp_path, [".env"])
+        adapter = MagicMock()
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=128, stdout="")
+            result = enforce_protected_paths(
+                str(tmp_path), "origin/main", "feat",
+                config, adapter, "TEST-1", "code",
+            )
+        assert result is True
+        comment = adapter.add_comment.call_args[0][1]
+        assert "could not" in comment
+        assert "GIT_PROTECTED_PATHS" in comment
 
     def test_returns_false_when_no_globs(self, tmp_path):
         config = self._make_config(tmp_path, [])

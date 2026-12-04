@@ -1039,10 +1039,14 @@ def check_diff_size(
     if max_files == 0 and max_lines == 0:
         return (0, 0)
 
-    result = subprocess.run(
-        ["git", "-C", repo_root, "diff", "--numstat", f"{base_ref}...{branch_name}"],
-        capture_output=True, text=True, encoding="utf-8",
-    )
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo_root, "diff", "--numstat", f"{base_ref}...{branch_name}"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60,
+        )
+    except Exception as exc:  # noqa: BLE001 -- reported as "could not measure"
+        log_warn(f"git diff --numstat could not run: {exc}")
+        return (-1, -1)
 
     if result.returncode != 0:
         log_warn(f"git diff --numstat failed (rc={result.returncode}): {result.stderr.strip()}")
@@ -1072,9 +1076,9 @@ def enforce_diff_limits(
 ) -> bool:
     """Check diff size and reject if limits are exceeded.
 
-    Returns True if limits were exceeded (caller should fail the card).
-    Returns False if within limits, limits are disabled, or the git
-    command failed (fail-open with a warning).
+    Returns True if limits were exceeded or the diff could not be measured
+    (caller should not push). Returns False if within limits or limits are
+    disabled. Fails closed: a branch whose size is unknown is not pushed.
     """
     files_changed, lines_changed = check_diff_size(
         repo_root, base_ref, branch_name,
@@ -1082,8 +1086,14 @@ def enforce_diff_limits(
     )
 
     if files_changed < 0 or lines_changed < 0:
-        log_warn(f"Diff size check failed for {issue_key}. Skipping size enforcement.")
-        return False
+        log_warn(f"Diff size check could not run for {issue_key}; not pushing.")
+        adapter.add_comment(
+            issue_key,
+            f"Sorta.Fit: PR blocked \u2014 the diff size could not be measured "
+            f"(git diff {base_ref}...{branch_name} failed), so the branch could "
+            f"not be checked against MAX_DIFF_FILES / MAX_DIFF_LINES.",
+        )
+        return True
 
     files_exceeded = config.max_diff_files > 0 and files_changed > config.max_diff_files
     lines_exceeded = config.max_diff_lines > 0 and lines_changed > config.max_diff_lines
@@ -1217,7 +1227,7 @@ def check_protected_paths(
     base_ref: str,
     branch_name: str,
     protected_globs: list[str],
-) -> list[str]:
+) -> list[str] | None:
     """Return the list of changed files that match any protected glob.
 
     ``protected_globs`` entries can be plain filenames (``".env"``),
@@ -1226,8 +1236,9 @@ def check_protected_paths(
     full relative path and the basename, so entries like ``".env"``
     match an ``.env`` file anywhere in the tree.
 
-    Returns an empty list when no files are protected, when the glob
-    list is empty, or when the git command fails (fail-open).
+    Returns an empty list when no files are protected or the glob list is
+    empty, and ``None`` when the git command fails, so callers can tell
+    "could not check" from "clean".
     """
     if not protected_globs:
         return []
@@ -1237,11 +1248,13 @@ def check_protected_paths(
             ["git", "-C", repo_root, "diff", "--name-only", f"{base_ref}...{branch_name}"],
             capture_output=True, text=True, encoding="utf-8", timeout=30,
         )
-    except Exception:
-        return []
+    except Exception as exc:  # noqa: BLE001 -- reported as "could not check"
+        log_warn(f"git diff --name-only could not run: {exc}")
+        return None
 
     if result.returncode != 0:
-        return []
+        log_warn(f"git diff --name-only failed (rc={result.returncode}): {result.stderr.strip()}")
+        return None
 
     changed = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     violations: list[str] = []
@@ -1266,13 +1279,23 @@ def enforce_protected_paths(
 ) -> bool:
     """Fail the card if any protected paths were modified.
 
-    Returns True when the diff touched a protected path (caller should
-    fail the card). Returns False when the diff is clean, when protected
-    paths are disabled (empty list), or when the git command fails.
+    Returns True when the diff touched a protected path or the changed
+    files could not be listed (caller should not push). Returns False when
+    the diff is clean or protected paths are disabled (empty list). Fails
+    closed: a branch that could not be checked is not pushed.
     """
     violations = check_protected_paths(
         repo_root, base_ref, branch_name, config.git_protected_paths,
     )
+    if violations is None:
+        log_warn(f"Protected-path check could not run for {issue_key}; not pushing.")
+        adapter.add_comment(
+            issue_key,
+            f"Sorta.Fit: PR blocked \u2014 the changed files could not be listed "
+            f"(git diff {base_ref}...{branch_name} failed), so the branch could "
+            f"not be checked against GIT_PROTECTED_PATHS.",
+        )
+        return True
     if not violations:
         return False
 

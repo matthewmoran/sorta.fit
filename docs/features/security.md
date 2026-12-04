@@ -84,9 +84,9 @@ Only the runner pushes. Before the code runner pushes an implementation, it runs
 3. **Dry run.** With `DRY_RUN=true` nothing is pushed and no PR is opened; the actions are recorded instead. See [Dry-Run Mode](dry-run-mode.md).
 4. **Approval gate.** If `code:pre-pr` is configured, nothing is pushed until a human approves that exact commit.
 
-A guardrail failure parks the card with a comment that tells a human what to fix. Both checks fail open: if the `git diff` they run fails, the push goes ahead (the diff-size check logs a warning, the protected-path check does not). The documenter runner runs the same two checks before it pushes.
+A guardrail failure parks the card with a comment that tells a human what to fix. Both checks fail closed: when a check is enabled and the `git diff` it runs fails, nothing is pushed and the card is parked the same way. The documenter runner runs the same two checks before it pushes.
 
-After the PR is open, the code runner checks whether it conflicts with the base branch and, if so, asks Claude to resolve the conflict. It pushes that merge commit only when no unmerged files or conflict markers remain and a new commit exists. The protected-path and diff-size checks and the approval gate are not repeated for this follow-up push.
+After the PR is open, the code runner checks whether it conflicts with the base branch and, if so, asks Claude to resolve the conflict. Before that merge commit is pushed it must leave no unmerged files or conflict markers, pass the protected-path and diff-size checks, and, with `code:pre-pr` configured, get its own approval. If a check fails, the merge commit is dropped from the local branch and the card says to resolve the conflict by hand; the card still moves on, because the PR is already open. While the approval is pending the card stays in the code lane, and the approved merge is pushed on a later cycle.
 
 ### Which PRs get reviewed and merged
 

@@ -1545,6 +1545,30 @@ class TestPrePrApprovalPinsCommit:
         assert record.approval_code != "code"
 
     @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_moved_branch_is_no_longer_a_conflict_fix(self, _gh, tmp_path):
+        """Once the branch moves past the conflict fix, the fresh request
+        covers more than the fix, so a rejection must not roll it back."""
+        from sortafit.approval_store import read_decision, write_request
+        config = self._gated(tmp_path)
+        write_request(
+            tmp_path, "TEST-1", "pre-pr", runner_name="code", correlation_id="c",
+            approval_code="code", head_sha="sha-fix",
+            context={"branch": self.BRANCH, "summary": "did X",
+                     "conflict_fix": True, "pushed_sha": "sha-pushed"},
+        )
+        from sortafit.approval_store import record_decision
+        record_decision(tmp_path, "TEST-1", "pre-pr", status="approved", decided_by="cli")
+        runner = CodeRunner(config, _thread_adapter([]))
+        fake = FakeGit(branch_sha="sha-later")
+
+        with _ship_patches(runner, fake, tmp_path),              patch.object(runner, "_render_and_run_claude"):
+            assert runner.process_card("TEST-1") == "skipped"
+
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        assert record.head_sha == "sha-later"
+        assert record.context == {"branch": self.BRANCH, "summary": "did X"}
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
     def test_rejection_without_reply_fails_without_claude(self, _gh, tmp_path):
         from sortafit.approval_store import record_decision
         config = self._gated(tmp_path)
@@ -1591,6 +1615,35 @@ class TestPrePrApprovalPinsCommit:
         assert "split the migration out" in captured["comments"]
         record = read_decision(tmp_path, "TEST-1", "pre-pr")
         assert record.status == "pending"
+        assert fake.cmds("update-ref") == []  # not a conflict fix: nothing to drop
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_rejected_conflict_fix_is_dropped_before_rework(self, _gh, tmp_path):
+        from sortafit.approval_store import record_decision, write_request
+        config = self._gated(tmp_path)
+        write_request(
+            tmp_path, "TEST-1", "pre-pr", runner_name="code", correlation_id="c",
+            approval_code="code", head_sha="sha-fix",
+            context={"branch": self.BRANCH, "summary": "did X",
+                     "conflict_fix": True, "pushed_sha": "sha-pushed"},
+        )
+        record_decision(tmp_path, "TEST-1", "pre-pr", status="rejected",
+                        reason="wrong merge", decided_by="cli")
+        adapter = _thread_adapter([
+            "Sorta.Fit: pre-pr approval rejected — wrong merge",
+            "--- keep main's version of a.txt",
+        ])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit()
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude", side_effect=fake.claude()):
+            runner.process_card("TEST-1")
+
+        assert fake.cmds("update-ref") == [[
+            "git", "-C", str(tmp_path), "update-ref",
+            f"refs/heads/{self.BRANCH}", "sha-pushed", "sha-fix",
+        ]]
 
     @patch("sortafit.runners.code.find_gh", return_value="gh")
     def test_opening_the_pr_clears_the_approval(self, _gh, tmp_path):
@@ -1652,13 +1705,19 @@ class TestConflictResolutionVerification:
     def _remote_feature(self, repo):
         return self._git("ls-remote", "origin", "refs/heads/feature", cwd=repo).stdout.split()[0]
 
-    def _run(self, tmp_path, claude_action):
+    def _local_feature(self, repo):
+        return self._git("rev-parse", "refs/heads/feature", cwd=repo).stdout.strip()
+
+    def _run(self, tmp_path, claude_action, configure=None, pr_url="", summary=""):
         import subprocess as sp
         repo, wt = self._setup(tmp_path)
         before = self._remote_feature(repo)
         config = _make_config(tmp_path)
+        if configure is not None:
+            configure(config)
+        self.adapter = MagicMock()
         with patch("sortafit.runners.code.find_gh", return_value="gh"):
-            runner = CodeRunner(config, MagicMock())
+            runner = CodeRunner(config, self.adapter)
         real_run = sp.run
 
         def _route(cmd, **kwargs):
@@ -1672,8 +1731,10 @@ class TestConflictResolutionVerification:
 
         with patch("sortafit.runners.code.subprocess.run", side_effect=_route), \
              patch.object(runner, "_render_and_run_claude", side_effect=_claude):
-            runner._resolve_if_conflicting("TEST-1", "feature", "main", str(wt),
-                                           repo_root=str(repo))
+            self.outcome = runner._resolve_if_conflicting(
+                "TEST-1", "feature", "main", str(wt),
+                repo_root=str(repo), pr_url=pr_url, summary=summary,
+            )
         return repo, wt, before
 
     def test_clean_resolution_is_committed_and_pushed(self, tmp_path):
@@ -1686,6 +1747,64 @@ class TestConflictResolutionVerification:
         assert after != before
         parents = self._git("rev-list", "--parents", "-n", "1", after, cwd=repo).stdout.split()
         assert len(parents) == 3  # merge commit: itself + two parents
+        assert self.outcome == "pushed"
+
+    def test_resolution_touching_a_protected_path_is_not_pushed(self, tmp_path):
+        def _resolve_and_touch_secret(wt):
+            (wt / "a.txt").write_text("feature and main\n")
+            (wt / "deploy.env").write_text("x\n")
+            self._git("add", "a.txt", "deploy.env", cwd=wt)
+
+        repo, wt, before = self._run(
+            tmp_path, _resolve_and_touch_secret,
+            configure=lambda c: setattr(c, "git_protected_paths", ["*.env"]),
+        )
+        assert self.outcome == "blocked"
+        assert self._remote_feature(repo) == before
+        # The unpushed merge commit is dropped: the local branch matches the PR.
+        assert self._local_feature(repo) == before
+        comment = self.adapter.add_comment.call_args[0][1]
+        assert "deploy.env" in comment
+        assert "conflict" in comment.lower()
+
+    def test_resolution_over_the_diff_limit_is_not_pushed(self, tmp_path):
+        def _resolve_and_add_a_file(wt):
+            (wt / "a.txt").write_text("feature and main\n")
+            (wt / "b.txt").write_text("extra\n")
+            self._git("add", "a.txt", "b.txt", cwd=wt)
+
+        repo, wt, before = self._run(
+            tmp_path, _resolve_and_add_a_file,
+            configure=lambda c: setattr(c, "max_diff_files", 1),
+        )
+        assert self.outcome == "blocked"
+        assert self._remote_feature(repo) == before
+        assert self._local_feature(repo) == before
+
+    def test_gated_resolution_waits_for_approval(self, tmp_path):
+        from sortafit.approval_store import read_decision
+
+        def _resolve(wt):
+            (wt / "a.txt").write_text("feature and main\n")
+            self._git("add", "a.txt", cwd=wt)
+
+        repo, wt, before = self._run(
+            tmp_path, _resolve,
+            configure=lambda c: setattr(c, "approval_gates", {"code": ["pre-pr"]}),
+            pr_url="https://github.com/o/r/pull/1", summary="did X",
+        )
+        assert self.outcome == "pending"
+        assert self._remote_feature(repo) == before
+        # The merge commit waits on the local branch for the approved fast path.
+        local = self._local_feature(repo)
+        assert local != before
+        record = read_decision(str(tmp_path), "TEST-1", "pre-pr")
+        assert record.status == "pending"
+        assert record.head_sha == local
+        assert record.context == {
+            "branch": "feature", "summary": "did X",
+            "conflict_fix": True, "pushed_sha": before,
+        }
 
     def test_leftover_markers_are_not_pushed(self, tmp_path):
         def _fake_resolve(wt):
@@ -1709,6 +1828,37 @@ class TestConflictResolutionVerification:
     def test_no_resolution_at_all_is_not_pushed(self, tmp_path):
         repo, wt, before = self._run(tmp_path, lambda wt: None)
         assert self._remote_feature(repo) == before
+
+
+class TestConflictFixOutcome:
+    """What the card does after the PR's conflict check."""
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_pending_conflict_fix_keeps_the_card_in_its_lane(self, _gh, tmp_path):
+        runner = CodeRunner(_make_config(tmp_path), _thread_adapter([]))
+        fake = FakeGit()
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude", side_effect=fake.claude("did X")), \
+             patch.object(runner, "_transition") as mock_transition:
+            runner._resolve_if_conflicting.return_value = "pending"
+            assert runner.process_card("TEST-1") == "skipped"
+            kwargs = runner._resolve_if_conflicting.call_args.kwargs
+        mock_transition.assert_not_called()
+        assert len(fake.cmds("push")) == 1  # the implementation itself is up
+        assert kwargs["pr_url"] == "https://github.com/o/r/pull/1"
+        assert kwargs["summary"] == "did X"
+
+    @pytest.mark.parametrize("outcome", ["none", "pushed", "blocked", "unresolved"])
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_other_outcomes_move_the_card_on(self, _gh, outcome, tmp_path):
+        runner = CodeRunner(_make_config(tmp_path), _thread_adapter([]))
+        fake = FakeGit()
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude", side_effect=fake.claude()), \
+             patch.object(runner, "_transition") as mock_transition:
+            runner._resolve_if_conflicting.return_value = outcome
+            assert runner.process_card("TEST-1") == "success"
+        mock_transition.assert_called_once_with("TEST-1", "implemented")
 
 
 class TestRetryRunUsesRunnerCoreContract:

@@ -149,7 +149,7 @@ For each card:
 7. Runs the guardrails: protected paths (`GIT_PROTECTED_PATHS`) and [diff size limits](features/diff-size-limits.md). A violation is deterministic (`guardrail`); nothing is pushed.
 8. Applies the `code:pre-pr` approval gate, if configured (nothing is pushed while approval is pending).
 9. Pushes the branch, then opens a PR (`PR opened: <url> — Sorta.Fit <time>`) or updates the existing one (`PR updated: <url> — Rework pushed by Sorta.Fit <time>`). If no PR URL comes back, the card fails and stays in its lane (the next cycle ships the existing commits). A failed push is reported once, not every cycle.
-10. If GitHub reports the PR as conflicting, merges the base branch in the worktree and runs `resolve_conflicts.md`. Claude only stages its resolution; the runner checks that no unmerged files and no conflict markers remain, commits the merge, and pushes it. Anything else is aborted and left for the bounce runner.
+10. If GitHub reports the PR as conflicting, merges the base branch in the worktree and runs `resolve_conflicts.md`. Claude only stages its resolution; the runner checks that no unmerged files and no conflict markers remain and commits the merge. The merge then goes through the protected-path and diff-size checks and, with `code:pre-pr` configured, its own approval before it is pushed (while that approval is pending the card stays in the code lane). A merge that fails a check is dropped and the card says to resolve the conflict by hand. Anything else is aborted and left for the bounce runner.
 11. Moves the card to `RUNNER_CODE_TO`. The worktree is removed in every case, including unexpected errors.
 
 ```

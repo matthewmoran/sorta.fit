@@ -578,11 +578,17 @@ class CodeRunner(BaseRunner):
         if gated:
             self._clear_approval(issue_key, "pre-pr")
 
-        # After push/PR, check if the PR has merge conflicts and resolve them
-        self._resolve_if_conflicting(
+        # After push/PR, check if the PR has merge conflicts and resolve them.
+        # The resolution is pushed under the same checks and gate as above.
+        conflict = self._resolve_if_conflicting(
             issue_key, run.branch_name, run.effective_base, worktree,
-            repo_root=run.repo_root,
+            repo_root=run.repo_root, pr_url=pr_url,
+            summary=(implementation_result or "")[:_SUMMARY_MAX_CHARS],
         )
+        if conflict == "pending":
+            # The PR is up; its conflict fix waits for a code:pre-pr approval.
+            # The card stays in this lane so the approved fast path ships it.
+            return "skipped"
 
         self._transition(issue_key, "implemented")
         return "success"
@@ -810,6 +816,7 @@ class CodeRunner(BaseRunner):
                     f"{issue_key}: pre-pr rejection answered by a human; "
                     f"re-implementing and requesting a fresh approval."
                 )
+                self._drop_rejected_conflict_fix(run, record)
                 self._clear_approval(issue_key, "pre-pr")
                 return None
             # Only the cycle that first notifies the rejection counts as a
@@ -838,6 +845,34 @@ class CodeRunner(BaseRunner):
                 return None
 
         return self._ship_approved_commit(run, record, full_comments)
+
+    def _drop_rejected_conflict_fix(self, run: _CardRun, record) -> None:
+        """Move the branch back to what the PR has when the rejected request
+        was a conflict fix, so the rework does not carry the rejected merge."""
+        context = record.context if isinstance(record.context, dict) else {}
+        pushed_sha = context.get("pushed_sha", "")
+        branch = context.get("branch") or run.branch_name
+        if not context.get("conflict_fix") or not pushed_sha or not record.head_sha:
+            return
+        if not is_claude_branch(branch):
+            return
+        self._rollback_branch(run.repo_root, branch, record.head_sha, pushed_sha)
+
+    def _rollback_branch(self, cwd: str, branch: str, from_sha: str, to_sha: str) -> bool:
+        """Point ``branch`` back at ``to_sha`` -- only if it is still at
+        ``from_sha`` (an unpushed commit the runner made itself). Never touches
+        a branch that moved on, and never the remote."""
+        if not from_sha or not to_sha or from_sha == to_sha:
+            return False
+        result = _git(["-C", cwd, "update-ref", f"refs/heads/{branch}", to_sha, from_sha])
+        if result.returncode != 0:
+            log_warn(
+                f"Could not move {branch} back to {to_sha[:12]}: "
+                f"{(result.stderr or '').strip()}"
+            )
+            return False
+        log_info(f"Dropped unpushed commit {from_sha[:12]} from {branch}.")
+        return True
 
     def _ship_approved_commit(
         self, run: _CardRun, record, full_comments: str = "",
@@ -894,6 +929,10 @@ class CodeRunner(BaseRunner):
                 issue_key, run.repo_root, f"origin/{run.effective_base}", branch,
             ):
                 return "failed"
+            # The new head holds more than a conflict fix, so a rejection of
+            # it must not roll the branch back to the pre-fix commit.
+            context = {k: v for k, v in context.items()
+                       if k not in ("conflict_fix", "pushed_sha")}
             gate = self._check_approval_gate(
                 issue_key, "pre-pr", head_sha=local_sha, context=context,
             )
@@ -1006,16 +1045,20 @@ class CodeRunner(BaseRunner):
 
     def _resolve_if_conflicting(
         self, issue_key: str, branch_name: str, base_branch: str, worktree: str,
-        repo_root: str = "",
-    ) -> None:
+        repo_root: str = "", pr_url: str = "", summary: str = "",
+    ) -> str:
         """Check if the PR has merge conflicts. If so, merge the base branch
         locally, run Claude to resolve conflicts, verify the result, commit,
         and push the resolution as a separate commit. This keeps
         implementation and conflict resolution in distinct commits for human
-        review.
+        review. The push goes through the same protected-path and diff-size
+        checks and ``code:pre-pr`` gate as the implementation push.
 
-        Best-effort — failures here are logged but don't fail the card since
-        the implementation PR is already up.
+        Returns ``"none"`` (no conflict, or it could not be checked),
+        ``"pushed"``, ``"blocked"`` (a check failed; nothing pushed),
+        ``"pending"`` (waiting for approval) or ``"unresolved"`` (nothing
+        pushed). Only ``"pending"`` holds the card back: otherwise the
+        implementation PR is already up, so the card moves on.
         """
         cwd = repo_root or self.config.target_repo
         # Give GitHub a moment to compute mergeable state after push
@@ -1031,11 +1074,11 @@ class CodeRunner(BaseRunner):
             )
             mergeable = result.stdout.strip()
         except Exception:
-            return  # Can't check — skip silently
+            return "none"  # Can't check — skip silently
 
         if mergeable != "CONFLICTING":
             log_info(f"PR merges cleanly with {base_branch}.")
-            return
+            return "none"
 
         log_warn(f"PR has merge conflicts with {base_branch}. Attempting resolution...")
 
@@ -1050,13 +1093,10 @@ class CodeRunner(BaseRunner):
 
         if merge_result.returncode == 0:
             # Merged cleanly locally (GitHub state may have been stale) — push the merge commit
-            with repo_git_lock(cwd):
-                push = _git(["-C", worktree, "push", "origin", branch_name])
-            if push.returncode == 0:
-                log_info(f"Merge commit pushed for {issue_key}.")
-            else:
-                log_error(f"Failed to push merge commit for {issue_key}.")
-            return
+            return self._ship_conflict_fix(
+                issue_key, branch_name, base_branch, worktree, cwd,
+                pre_merge_head, pr_url, summary,
+            )
 
         # Verify we actually have conflicts (not some other merge failure)
         conflicted = [
@@ -1067,7 +1107,7 @@ class CodeRunner(BaseRunner):
         if not conflicted:
             log_error(f"Merge with {base_branch} failed (not a conflict): {merge_result.stderr[:200]}")
             _git(["-C", worktree, "merge", "--abort"])
-            return
+            return "unresolved"
 
         log_info(f"Conflicts in: {', '.join(conflicted)}")
         log_info(f"Running Claude to resolve conflicts for {issue_key}...")
@@ -1082,12 +1122,12 @@ class CodeRunner(BaseRunner):
             _git(["-C", worktree, "merge", "--abort"])
             # Don't raise — the implementation PR is already up, just log it
             log_warn(f"Rate limited during conflict resolution for {issue_key}. PR remains conflicting.")
-            return
+            return "unresolved"
 
         if rc != 0:
             log_error(f"Claude failed to resolve conflicts for {issue_key}. PR remains conflicting.")
             _git(["-C", worktree, "merge", "--abort"])
-            return
+            return "unresolved"
 
         merge_in_progress = bool(self._head_sha(worktree, "MERGE_HEAD"))
 
@@ -1103,7 +1143,7 @@ class CodeRunner(BaseRunner):
             )
             if merge_in_progress:
                 _git(["-C", worktree, "merge", "--abort"])
-            return
+            return "unresolved"
 
         # 3. Conclude the merge (the prompt asks Claude to stage, not commit)
         #    and require a new commit before claiming success.
@@ -1112,18 +1152,78 @@ class CodeRunner(BaseRunner):
             if commit.returncode != 0:
                 log_error(f"Could not commit conflict resolution for {issue_key}.")
                 _git(["-C", worktree, "merge", "--abort"])
-                return
+                return "unresolved"
         post_head = self._head_sha(worktree)
         if not post_head or post_head == pre_merge_head:
             log_error(f"No conflict-resolution commit was created for {issue_key}. PR remains conflicting.")
-            return
+            return "unresolved"
+
+        return self._ship_conflict_fix(
+            issue_key, branch_name, base_branch, worktree, cwd,
+            pre_merge_head, pr_url, summary,
+        )
+
+    def _ship_conflict_fix(
+        self, issue_key: str, branch_name: str, base_branch: str, worktree: str,
+        cwd: str, pre_merge_head: str, pr_url: str, summary: str,
+    ) -> str:
+        """Push a merge of the base into the open PR branch, after the same
+        checks and approval gate as the implementation push."""
+        post_head = self._head_sha(worktree)
+        base_ref = f"origin/{base_branch}"
+
+        collector = CommentCollector(self.adapter)
+        blocked = enforce_protected_paths(
+            cwd, base_ref, branch_name, self.config, collector, issue_key, self.name,
+        ) or enforce_diff_limits(
+            cwd, base_ref, branch_name, self.config, collector, issue_key, self.name,
+        )
+        if blocked:
+            # Drop the merge commit so the local branch matches the PR again
+            # (a later rework must not carry it).
+            self._rollback_branch(worktree, branch_name, post_head, pre_merge_head)
+            reasons = "\n\n".join(collector.comments)
+            self.adapter.add_comment(
+                issue_key,
+                f"Sorta.Fit: the PR conflicts with `{base_branch}` and the merge "
+                f"Claude prepared was not pushed on {self._timestamp()}, because "
+                f"it failed the pre-push checks:\n\n{reasons}\n\n"
+                f"Resolve the conflict on the PR by hand.",
+            )
+            return "blocked"
+
+        gated = self._is_gate_configured("pre-pr")
+        if gated:
+            gate = self._check_approval_gate(
+                issue_key, "pre-pr",
+                context_url=pr_url,
+                head_sha=post_head,
+                context={
+                    "branch": branch_name,
+                    "summary": summary,
+                    "conflict_fix": True,
+                    "pushed_sha": pre_merge_head,
+                },
+            )
+            if gate == "pending":
+                log_info(
+                    f"{issue_key}: conflict resolution {post_head[:12]} waits for "
+                    f"pre-pr approval before it is pushed."
+                )
+                return "pending"
+            if gate == "rejected":
+                self._rollback_branch(worktree, branch_name, post_head, pre_merge_head)
+                return "unresolved"
 
         with repo_git_lock(cwd):
             push_result = _git(["-C", worktree, "push", "origin", branch_name])
-        if push_result.returncode == 0:
-            log_info(f"Conflict resolution pushed for {issue_key}.")
-        else:
+        if push_result.returncode != 0:
             log_error(f"Failed to push conflict resolution for {issue_key}.")
+            return "unresolved"
+        if gated:
+            self._clear_approval(issue_key, "pre-pr")
+        log_info(f"Conflict resolution pushed for {issue_key}.")
+        return "pushed"
 
     @staticmethod
     def _files_with_conflict_markers(worktree: str, files: list[str]) -> list[str]:
