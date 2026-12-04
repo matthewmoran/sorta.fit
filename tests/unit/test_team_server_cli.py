@@ -180,3 +180,44 @@ class TestBuildServerRequiresTokens:
         store = MagicMock()
         with pytest.raises(ValueError):
             build_server("127.0.0.1", 0, store, tokens={})
+
+
+class TestDataDirEnv:
+    """Re-review: the deploy entrypoint and README use TEAM_SERVER_DATA_DIR
+    for the database directory, but the server ignored it and kept the
+    database under <cwd>/.sorta, so a volume mounted elsewhere stayed empty."""
+
+    def _run_main(self, monkeypatch, argv):
+        monkeypatch.setenv("TEAM_SERVER_TOKEN", "test-token-do-not-use")
+        fake_server = MagicMock()
+        fake_server.serve_forever.side_effect = KeyboardInterrupt
+        fake_store = MagicMock()
+        fake_store.driver = "sqlite"
+        with patch.object(server_module, "open_store", return_value=fake_store) as mock_open, \
+                patch.object(server_module, "build_server", return_value=fake_server), \
+                patch.object(server_module, "log_info"):
+            main(argv)
+        return mock_open.call_args
+
+    def test_env_sets_sqlite_location(self, no_token_env, monkeypatch, tmp_path):
+        data = tmp_path / "data"
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.setenv("TEAM_SERVER_DATA_DIR", str(data))
+        call = self._run_main(monkeypatch, ["--port", "0"])
+        url = call.args[0] if call.args else call.kwargs.get("database_url")
+        assert url.startswith("sqlite://")
+        assert url.endswith("/data/team-server.db")
+
+    def test_database_url_wins_over_env(self, no_token_env, monkeypatch, tmp_path):
+        monkeypatch.setenv("TEAM_SERVER_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setenv("DATABASE_URL", "postgresql://user@db/teams")
+        call = self._run_main(monkeypatch, ["--port", "0"])
+        url = call.args[0] if call.args else call.kwargs.get("database_url")
+        assert url == "postgresql://user@db/teams"
+
+    def test_data_dir_flag_wins_over_env(self, no_token_env, monkeypatch, tmp_path):
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.setenv("TEAM_SERVER_DATA_DIR", str(tmp_path / "data"))
+        call = self._run_main(monkeypatch, ["--data-dir", str(tmp_path), "--port", "0"])
+        url = call.args[0] if call.args else call.kwargs.get("database_url")
+        assert not url

@@ -56,6 +56,7 @@ sign-in form.
 | `TEAM_SERVER_HOST`   | `127.0.0.1`                          | Bind address. The Dockerfile / `docker-compose.yml` / `fly.toml` set this to `0.0.0.0` for containers; explicitly override when self-hosting on a non-loopback interface. |
 | `TEAM_SERVER_PORT`   | `8787`                               | Bind port.    |
 | `DATABASE_URL`       | `sqlite://.sorta/team-server.db`     | `sqlite://...` (default) or `postgres://user:pass@host/db`. |
+| `TEAM_SERVER_DATA_DIR` | (unset; the image sets `/srv/sortafit/.sorta`) | Directory for the SQLite database (`team-server.db`) when `DATABASE_URL` is unset. The container entrypoint chowns this directory. |
 
 CLI flags (override the env vars when both are present):
 

@@ -221,7 +221,7 @@ These rules apply to every Sorta.Fit agent (`refiner`, `architect`, `coder`, `re
 **Git safety:**
 - Never push to or modify `main`, `master`, `dev`, or `develop` branches
 - Never run destructive git commands (`reset --hard`, `push --force`, `clean -f`)
-- When commits are part of your role, only commit and push to the feature branch named in the prompt
+- When commits are part of your role, only commit to the feature branch named in the prompt. Never push: the Sorta.Fit runner pushes after its safety checks
 
 **Sensitive data:**
 - Never hardcode API keys, tokens, passwords, secrets, or credentials in any output (source code, docs, comments, logs)
@@ -236,9 +236,9 @@ Lines starting with `---` in a card description or comment thread are direct mes
 - The `code` and `documenter` runners use **isolated git worktrees** (`.worktrees/`); the main working tree is never modified
 - Branches named `main`, `master`, `dev`, `develop` are **never checked out** by runners
 - AI-created branches are always prefixed `claude/{ISSUE_KEY}-{slug}`
-- No `git push --force` or destructive git operations
+- No `git push --force` or destructive git operations; Claude itself never pushes (`--disallowedTools "Bash(git push:*)"`), the runner does
 - `.automation.lock` prevents overlapping polling cycles
-- Claude Code permissions are restricted via `.claude/settings.local.json` -- specific bash commands are allowlisted, destructive commands (`rm -rf`, `sudo`, `curl`, `git push --force`) are denylisted
+- Claude Code permissions are restricted via `.claude/settings.local.json` -- specific bash commands are allowlisted, destructive commands (`rm -rf`, `sudo`, `curl`) and `git push` are denylisted
 - Prompts include **sensitive data rules** -- Claude must never hardcode secrets, log .env contents, or document internal URLs/credentials
 - The Jira adapter validates API responses -- checks HTTP status and rejects HTML responses with a clear error instead of passing them to JSON parsing
 - Write operations (`update_description`, `add_comment`, `transition`) suppress response output

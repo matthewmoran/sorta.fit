@@ -9,7 +9,7 @@ import subprocess
 
 from sortafit.config import Config
 from sortafit.events import log_event
-from sortafit.utils import find_gh, log_warn
+from sortafit.utils import find_gh, log_info, log_warn
 
 
 def _warn_links_unavailable(issue_key: str, exc: Exception, consequence: str) -> None:
@@ -159,6 +159,7 @@ def is_card_blocked(issue_key: str, adapter, config: Config) -> tuple[bool, str]
         if _is_cross_project(linked_key, config):
             log_warn(f"Cross-project dependency: {issue_key} depends on {linked_key} (different project). Treating as unblocked.")
             continue
+        if linked_key:
             try:
                 label_status = adapter.get_card_status(linked_key)
             except Exception:
@@ -334,6 +335,20 @@ def resolve_dependency_branch(
     return best_branch
 
 
+def _post_dependency_comment(issue_key: str, adapter, config: Config, text: str) -> None:
+    """Post a dependency status comment, or record it in the dry-run report."""
+    if config.dry_run:
+        # Imported here: runner_lib imports conflict, which imports this module.
+        from sortafit.runner_lib import dry_run_log
+        log_info(f"[DRY-RUN] Would comment on {issue_key}: {text}")
+        dry_run_log(config, "deps", issue_key, "add_comment", comment=text)
+        return
+    try:
+        adapter.add_comment(issue_key, text)
+    except Exception:
+        pass
+
+
 def check_dependencies(issue_key: str, adapter, config: Config) -> bool:
     """Check dependencies for a card before processing.
 
@@ -354,10 +369,10 @@ def check_dependencies(issue_key: str, adapter, config: Config) -> bool:
                 comments = ""
             if "Sorta.Fit: blocked by" in comments:
                 if "Sorta.Fit: dependencies resolved" not in comments:
-                    try:
-                        adapter.add_comment(issue_key, "Sorta.Fit: dependencies resolved. Card is no longer blocked.")
-                    except Exception:
-                        pass
+                    _post_dependency_comment(
+                        issue_key, adapter, config,
+                        "Sorta.Fit: dependencies resolved. Card is no longer blocked.",
+                    )
                     log_event("dep_resolved", config, card_key=issue_key)
         return False
 
@@ -374,8 +389,9 @@ def check_dependencies(issue_key: str, adapter, config: Config) -> bool:
         if "Sorta.Fit: blocked by" in comments:
             return True
 
-    try:
-        adapter.add_comment(issue_key, f"Sorta.Fit: blocked by unresolved dependencies: {blockers or 'unknown'}. Will retry when dependencies are resolved.")
-    except Exception:
-        pass
+    _post_dependency_comment(
+        issue_key, adapter, config,
+        f"Sorta.Fit: blocked by unresolved dependencies: {blockers or 'unknown'}. "
+        f"Will retry when dependencies are resolved.",
+    )
     return True

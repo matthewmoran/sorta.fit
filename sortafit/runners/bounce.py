@@ -28,6 +28,7 @@ import subprocess
 
 from sortafit.comment_thread import (
     CODE_REVIEW_RE,
+    FEEDBACK_MAX_CHARS,
     REWORK_PUSHED_RE,
     last_review_comment,
 )
@@ -152,16 +153,24 @@ class BounceRunner(BaseRunner):
         )
 
         category_label = failure_category.value.replace("_", " ").title()
+        # The machine-readable marker for the code runner's smart retry goes
+        # on the second line: boards that truncate long comments (Jira's
+        # size limit) cut from the end, which used to drop it.
         bounce_msg = (
             f"Bounced by Sorta.Fit on {self._timestamp()} "
             f"(attempt {bounce_count + 1}/{self._max_bounces}). "
             f"Failure type: {category_label}. "
-            f"PR review requested changes."
+            f"PR review requested changes.\n"
+            f"<!-- sortafit-retry-category: {failure_category.value} -->"
         )
         if review_comments and review_comments != "null":
-            bounce_msg += f"\n\nReview feedback:\n{review_comments}"
-        # Machine-readable marker for the code runner's smart retry logic
-        bounce_msg += f"\n\n<!-- sortafit-retry-category: {failure_category.value} -->"
+            feedback = review_comments
+            if len(feedback) > FEEDBACK_MAX_CHARS:
+                feedback = (
+                    feedback[:FEEDBACK_MAX_CHARS].rstrip()
+                    + "\n\n[review truncated; see the PR for the full review]"
+                )
+            bounce_msg += f"\n\nReview feedback:\n{feedback}"
 
         if self.config.dry_run:
             log_info(f"[DRY-RUN] Would add bounce comment to {issue_key}")

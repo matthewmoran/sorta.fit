@@ -524,3 +524,24 @@ class TestRunLoopRateLimitFallback:
 
         assert sleeps == [600]
         assert mock_create_runner.call_count == 1
+
+
+class TestBannerShowsClaudeTimeout:
+    """Re-review: the new CLAUDE_TIMEOUT_MINUTES default (60) silently applied
+    to upgrading users; the startup banner now states the effective limit."""
+
+    def _banner(self, capsys, minutes):
+        from sortafit.loop import print_banner
+        cfg = Config(
+            board_adapter="jira", board_project_key="TEST", target_repo="/tmp/repo",
+            claude_timeout_minutes=minutes,
+        )
+        print_banner(cfg)
+        return capsys.readouterr().out
+
+    def test_shows_minutes(self, capsys):
+        assert "Claude timeout: 60 min" in self._banner(capsys, 60)
+
+    def test_shows_no_limit(self, capsys):
+        out = self._banner(capsys, 0)
+        assert "Claude timeout: none" in out

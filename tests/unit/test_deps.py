@@ -721,3 +721,51 @@ class TestCrossProjectDetection:
         config = _make_config(tmp_path)
         links = "blocks|inward|TEST-5|In Progress|10069"
         assert [r[0] for r in _iter_blocking_deps(links, config)] == ["TEST-5"]
+
+
+class TestLabelDependenciesClearWhenDone:
+    """Regression: the cross-project refactor left the ``get_card_status``
+    lookup for ``depends-on:`` labels unreachable, so label dependencies
+    blocked forever even after the blocker reached a done status."""
+
+    def test_done_label_dependency_does_not_block(self, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = MagicMock()
+        adapter.get_card_links.return_value = "label|inward|TEST-2|Unknown|"
+        adapter.get_card_status.return_value = "Done|10037"
+        blocked, blockers = is_card_blocked("TEST-1", adapter, config)
+        assert (blocked, blockers) == (False, "")
+        adapter.get_card_status.assert_called_once_with("TEST-2")
+
+    def test_open_label_dependency_still_blocks(self, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = MagicMock()
+        adapter.get_card_links.return_value = "label|inward|TEST-2|Unknown|"
+        adapter.get_card_status.return_value = "In Progress|10069"
+        blocked, blockers = is_card_blocked("TEST-1", adapter, config)
+        assert blocked is True
+        assert "TEST-2" in blockers
+
+
+class TestDependencyCommentsRespectDryRun:
+    """Re-review: dry run still posted "blocked by" comments to the board."""
+
+    def test_blocked_comment_is_logged_not_posted(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.dry_run = True
+        adapter = MagicMock()
+        adapter.get_card_links.return_value = "blocks|inward|TEST-9|In Progress|10069"
+        adapter.get_card_comments.return_value = ""
+        assert check_dependencies("TEST-1", adapter, config) is True
+        adapter.add_comment.assert_not_called()
+        report = (tmp_path / ".sorta" / "dry-run-report.jsonl").read_text(encoding="utf-8")
+        assert "blocked by unresolved dependencies" in report
+
+    def test_resolved_comment_is_logged_not_posted(self, tmp_path):
+        config = _make_config(tmp_path)
+        config.dry_run = True
+        adapter = MagicMock()
+        adapter.get_card_links.return_value = ""
+        adapter.get_card_comments.return_value = "Sorta.Fit: blocked by unresolved dependencies: X"
+        assert check_dependencies("TEST-1", adapter, config) is False
+        adapter.add_comment.assert_not_called()

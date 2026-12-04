@@ -2618,3 +2618,106 @@ class TestSetupWorktreeSyncsRemoteBranch:
         assert worktree is not None
         head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
         assert head == _git(target, "rev-parse", "origin/main").stdout.strip()
+
+
+class TestParallelFetchIsSerializedPerRepo:
+    """Re-review finding 1: parallel workers each ran ``git fetch origin
+    <base>`` against the same repository at once, and all but one failed
+    with "incorrect old value provided" whenever origin/<base> had moved."""
+
+    def test_same_repo_gets_same_lock(self, tmp_path):
+        from sortafit.runner_lib import repo_git_lock
+        a = repo_git_lock(str(tmp_path))
+        b = repo_git_lock(str(tmp_path) + "/")
+        assert a is b
+        assert repo_git_lock(str(tmp_path / "other")) is not a
+
+    def test_concurrent_fetches_all_succeed_after_origin_moved(self, tmp_path):
+        import threading
+        from sortafit.runner_lib import fetch_base_branch
+        _origin, target, other = _origin_with_clones(tmp_path)
+        for i in range(3):
+            _commit_file(other, f"moved{i}.txt", f"{i}\n", f"main moved {i}")
+        _git(other, "push", "-q", "origin", "main")
+
+        results = []
+        barrier = threading.Barrier(6)
+
+        def worker():
+            barrier.wait()
+            results.append(fetch_base_branch(str(target), "main").returncode)
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert results == [0] * 6
+
+
+class TestGuardrailsUseMergeBaseDiff:
+    """Re-review finding 2: a two-dot diff counts changes made on base as
+    the branch's own changes, so a protected file edited on main blocked a
+    card that never touched it."""
+
+    def _branch_then_main_moves(self, tmp_path):
+        _origin, target, other = _origin_with_clones(tmp_path)
+        _git(target, "checkout", "-qb", "claude/TEST-1-x")
+        (Path(target) / "src").mkdir(exist_ok=True)
+        _commit_file(target, "src/c.py", "x = 1\n", "card change")
+        (Path(other) / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        _commit_file(other, ".github/workflows/ci.yml", "on: push\n", "ci on main")
+        _git(other, "push", "-q", "origin", "main")
+        _git(target, "fetch", "-q", "origin")
+        return target
+
+    def test_protected_paths_ignore_base_only_changes(self, tmp_path):
+        target = self._branch_then_main_moves(tmp_path)
+        hits = check_protected_paths(
+            str(target), "origin/main", "claude/TEST-1-x", [".github/**"],
+        )
+        assert hits == []
+
+    def test_diff_size_counts_only_branch_changes(self, tmp_path):
+        target = self._branch_then_main_moves(tmp_path)
+        files, _lines = check_diff_size(
+            str(target), "origin/main", "claude/TEST-1-x", max_files=1, max_lines=0,
+        )
+        assert files == 1
+
+
+class TestBlockMessagesExplainHowToRetry:
+    """Re-review finding 3: only a ``---`` reply unblocks a deterministically
+    blocked card, so the messages must not say "move the card back"."""
+
+    def test_write_permission_message(self):
+        from sortafit.runner_lib import write_permission_error_message
+        msg = write_permission_error_message("/repo", ["Write", "Edit"])
+        assert "move the card back" not in msg
+        assert "---" in msg
+
+
+class TestDryRunLogIsThreadSafe:
+    """Re-review finding 7: parallel workers appending to the dry-run report
+    without a lock lost lines on Windows."""
+
+    def test_no_lines_lost_under_threads(self, tmp_path):
+        import threading
+        from sortafit.runner_lib import dry_run_log
+        config = Config(
+            board_adapter="jira", board_project_key="TEST",
+            target_repo=str(tmp_path), sorta_root=str(tmp_path), dry_run=True,
+        )
+
+        def worker(n):
+            for i in range(150):
+                dry_run_log(config, "code", f"T-{n}", "push", detail="x" * 200, i=i)
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        lines = (tmp_path / ".sorta" / "dry-run-report.jsonl").read_text(
+            encoding="utf-8").splitlines()
+        assert len(lines) == 8 * 150

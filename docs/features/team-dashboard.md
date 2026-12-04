@@ -294,7 +294,7 @@ activity:
 
 | `.env` key               | `Config` attribute       | Type   | Default | Purpose |
 |--------------------------|--------------------------|--------|---------|---------|
-| `TEAM_DASHBOARD_ENABLED` | `team_dashboard_enabled` | `bool` | `True`  | Intended master toggle for the per-person view. Anything other than the literal string `true` (case-insensitive) reads as `False`. |
+| `TEAM_DASHBOARD_ENABLED` | `team_dashboard_enabled` | `bool` | `True`  | Intended master toggle for the per-person view. Blank or unset uses the default (`True`); any other value except `true` (case-insensitive) reads as `False`. |
 | `USER_DISPLAY_NAME`      | `user_display_name`      | `str`  | `""`    | Human-readable label for this instance. Whitespace-stripped on load. |
 | `USER_EMAIL`             | `user_email`             | `str`  | `""`    | Optional contact label, also whitespace-stripped. |
 

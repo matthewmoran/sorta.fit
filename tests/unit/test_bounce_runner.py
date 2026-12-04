@@ -854,3 +854,43 @@ class TestBounceMarksCardStarted:
             assert runner.process_card("TEST-1") == "success"
 
         assert order.index("started") < order.index("card_bounced")
+
+
+class TestRetryMarkerSurvivesTruncation:
+    """Re-review: Jira truncates oversized comments from the end, which cut
+    off the retry marker appended after a long embedded review, so smart
+    retry silently fell back to the plain code prompt."""
+
+    def _bounce(self, tmp_path, review_body):
+        config = _make_config(event_logging="on", sorta_root=str(tmp_path))
+        (tmp_path / ".sorta").mkdir(exist_ok=True)
+        adapter = MagicMock()
+        adapter.get_card_title.return_value = "Card"
+        adapter.get_card_comments.return_value = format_thread([
+            "PR opened: https://github.com/o/r/pull/1 — Sorta.Fit 2026",
+            "Code Review — Changes Requested (https://github.com/o/r/pull/1)\n\n"
+            + review_body,
+        ])
+        with patch("sortafit.runners.bounce.find_gh", return_value="gh"):
+            runner = BounceRunner(config, adapter)
+        with patch("sortafit.runners.bounce.check_pr_review_state", return_value=False), \
+             patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")), \
+             patch("sortafit.runner_lib.runner_transition"):
+            assert runner.process_card("TEST-1") == "success"
+        return adapter.add_comment.call_args[0][1]
+
+    def test_marker_is_on_the_second_line(self, tmp_path):
+        posted = self._bounce(tmp_path, "- **Severity:** Critical\n- **What**: broken\n")
+        lines = posted.split("\n")
+        assert lines[0].startswith("Bounced by Sorta.Fit")
+        assert "sortafit-retry-category:" in lines[1]
+
+    def test_long_review_is_capped(self, tmp_path):
+        from sortafit.comment_thread import FEEDBACK_MAX_CHARS
+        review = "".join(
+            f"### {i}. Issue\n- **Severity:** Warning\n- **What**: {'x' * 120}\n\n"
+            for i in range(200)
+        )
+        posted = self._bounce(tmp_path, review)
+        assert len(posted) < FEEDBACK_MAX_CHARS + 1000
+        assert "sortafit-retry-category:" in posted.split("\n")[1]

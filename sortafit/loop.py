@@ -77,6 +77,11 @@ def print_banner(config: Config) -> None:
     print(f"  Runners:  {','.join(config.runners_enabled)}")
     print(f"  Interval: {config.poll_interval_active // 60}m active / {config.poll_interval_idle // 60}m idle")
     print(f"  Base branch: {config.git_base_branch}")
+    timeout_minutes = getattr(config, "claude_timeout_minutes", 60)
+    print(
+        f"  Claude timeout: {timeout_minutes} min" if timeout_minutes
+        else "  Claude timeout: none"
+    )
     if config.dry_run:
         print("  DRY_RUN:  ON")
     auth_mode = "API key (BYOK)" if config.anthropic_api_key else "subscription"

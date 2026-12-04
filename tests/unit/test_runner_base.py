@@ -514,13 +514,19 @@ class TestRenderAndRunClaudeToolRestrictions:
         assert any(t.startswith("Bash(git reset") for t in tools)
 
     @pytest.mark.parametrize("name", ["code", "documenter"])
-    def test_worktree_runners_keep_write_tools(self, tmp_path, name):
+    def test_worktree_runners_keep_write_tools_but_cannot_push(self, tmp_path, name):
+        """The runner pushes only after its guardrails, dry-run check and
+        approval gate, so Claude itself must never push -- even if the target
+        repo's settings still allow it (older example settings did)."""
         cfg = _prompt_config(tmp_path)
         runner = _runner_named(name, cfg, MagicMock())
         captured: list = []
         with patch("sortafit.runners.base.run_claude", side_effect=_fake_run_claude(captured)):
             runner._render_and_run_claude(f"{name}.md", {"CARD_KEY": "K-1"}, card_key="K-1")
-        assert not captured[0].get("disallowed_tools")
+        tools = captured[0]["disallowed_tools"]
+        assert any(t.startswith("Bash(git push") for t in tools)
+        for tool in ("Write", "Edit"):
+            assert tool not in tools
 
 
 class TestRenderAndRunClaudeTimeout:

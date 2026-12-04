@@ -23,6 +23,12 @@ from sortafit.utils import log_error, log_info, log_step, log_warn, render_templ
 # whatever the target repo's own settings would allow.
 READ_ONLY_RUNNERS = frozenset({"refine", "architect", "triage", "review"})
 
+# Passed as ``--disallowedTools`` for every other runner that lets Claude
+# write (code, documenter): the runner itself pushes, after its guardrails,
+# the dry-run check and the approval gate, so Claude must never push --
+# even when the target repo's settings still allow it.
+NO_PUSH_DISALLOWED_TOOLS: tuple[str, ...] = ("Bash(git push:*)",)
+
 # Passed as ``--disallowedTools`` for READ_ONLY_RUNNERS (mirrors the
 # refiner/architect/triager/reviewer agent definitions).
 READ_ONLY_DISALLOWED_TOOLS: tuple[str, ...] = (
@@ -584,7 +590,7 @@ class BaseRunner(ABC):
         """``--disallowedTools`` for this runner's Claude runs, or ``None``."""
         if self.name in READ_ONLY_RUNNERS:
             return list(READ_ONLY_DISALLOWED_TOOLS)
-        return None
+        return list(NO_PUSH_DISALLOWED_TOOLS)
 
     def _snapshot_prompts(self) -> None:
         """Snapshot the runner's prompt template once per execution cycle.

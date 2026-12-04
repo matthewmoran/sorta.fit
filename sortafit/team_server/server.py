@@ -460,6 +460,13 @@ def main(argv: list[str] | None = None) -> None:
     database_url = args.database_url if args.database_url is not None \
         else os.environ.get("DATABASE_URL", "")
 
+    # TEAM_SERVER_DATA_DIR names the directory that holds the SQLite database
+    # (the deploy entrypoint chowns the same directory). An explicit
+    # DATABASE_URL / --database-url or --data-dir takes precedence.
+    data_dir_env = os.environ.get("TEAM_SERVER_DATA_DIR", "").strip()
+    if not database_url and args.data_dir is None and data_dir_env:
+        database_url = "sqlite://" + (Path(data_dir_env) / "team-server.db").resolve().as_posix()
+
     try:
         store = open_store(database_url, sorta_root=sorta_root)
     except Exception as exc:  # noqa: BLE001

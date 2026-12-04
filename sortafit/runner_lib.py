@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from fnmatch import fnmatch
@@ -168,8 +169,8 @@ def write_permission_error_message(repo_root: str, missing: list[str]) -> str:
         f"auto-denied.\n\n"
         f"Fix: add Write/Edit to {repo_root}/.claude/settings.local.json, e.g.\n"
         f'  {{ "permissions": {{ "allow": ["Write(*)", "Edit(*)", "Bash(git *)", "Bash(npm *)"] }} }}\n'
-        f"then move the card back to retry. Or set PERMISSION_PRECHECK=false in "
-        f".env to bypass this check.\n\n"
+        f"then reply on the card with a line starting with `---` to retry. Or "
+        f"set PERMISSION_PRECHECK=false in .env to bypass this check.\n\n"
         f"({DETERMINISTIC_BLOCK_MARKER})"
     )
 
@@ -357,6 +358,49 @@ def _run_setup_command(card_worktree: str, config: Config) -> None:
         )
 
 
+# Git updates refs non-atomically across processes' worth of callers: two
+# ``git fetch`` runs against the same repository at once make all but one
+# fail with "incorrect old value provided" when the remote ref moved. Worker
+# threads in parallel card processing share one repository, so serialize
+# ref-updating git commands per repository.
+_REPO_GIT_LOCKS: dict[str, threading.Lock] = {}
+_REPO_GIT_LOCKS_GUARD = threading.Lock()
+
+
+def repo_git_lock(repo_root: str) -> threading.Lock:
+    """Return the lock that serializes ref-updating git commands for a repo."""
+    key = os.path.normcase(os.path.realpath(os.path.abspath(repo_root)))
+    with _REPO_GIT_LOCKS_GUARD:
+        lock = _REPO_GIT_LOCKS.get(key)
+        if lock is None:
+            lock = _REPO_GIT_LOCKS[key] = threading.Lock()
+        return lock
+
+
+def fetch_base_branch(
+    repo_root: str, branch: str, timeout: float = 300,
+) -> subprocess.CompletedProcess:
+    """``git -C <repo_root> fetch origin <branch>``, serialized per repository.
+
+    Returns the CompletedProcess; a timeout is reported as returncode 1 with
+    the reason in stderr so callers handle it like any failed fetch.
+    """
+    with repo_git_lock(repo_root):
+        try:
+            return subprocess.run(
+                ["git", "-C", repo_root, "fetch", "origin", branch],
+                capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(
+                ["git", "-C", repo_root, "fetch", "origin", branch], 1, "",
+                f"git fetch timed out after {timeout:.0f}s",
+            )
+
+
+_DRY_RUN_LOG_LOCK = threading.Lock()
+
+
 def dry_run_log(
     config: Config,
     runner_name: str,
@@ -378,8 +422,12 @@ def dry_run_log(
     try:
         report_dir = Path(config.sorta_root) / ".sorta"
         report_dir.mkdir(parents=True, exist_ok=True)
-        with open(report_dir / "dry-run-report.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        line = json.dumps(entry) + "\n"
+        # Parallel workers append concurrently; unlocked appends lose lines
+        # on Windows.
+        with _DRY_RUN_LOG_LOCK:
+            with open(report_dir / "dry-run-report.jsonl", "a", encoding="utf-8") as f:
+                f.write(line)
     except Exception:
         pass
 
@@ -691,8 +739,8 @@ def _sync_remote_branch(
         f"{remote_branch} and merging the remote commits produced a conflict, "
         f"so the PR branch cannot be updated without losing work. Resolve it "
         f"by hand (merge {remote_branch} into {branch_name} and push, or "
-        f"delete the local branch to continue from the remote), then move "
-        f"the card back to retry."
+        f"delete the local branch to continue from the remote), then reply on "
+        f"the card with a line starting with `---` to retry."
     )
     if detail:
         message += f"\n\n{detail[:800]}"
@@ -798,10 +846,11 @@ def setup_worktree(
     # (someone may have pushed to it since our last cycle), then with base.
     if branch_existed:
         log_info(f"Merging {effective_base} into {branch_name}...")
-        fetch_result = subprocess.run(
-            ["git", "-C", card_worktree, "fetch", "origin"],
-            capture_output=True, text=True, encoding="utf-8",
-        )
+        with repo_git_lock(repo_root):
+            fetch_result = subprocess.run(
+                ["git", "-C", card_worktree, "fetch", "origin"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
         if fetch_result.returncode != 0:
             log_warn(f"Fetch failed: {fetch_result.stderr}")
         else:
@@ -991,7 +1040,7 @@ def check_diff_size(
         return (0, 0)
 
     result = subprocess.run(
-        ["git", "-C", repo_root, "diff", "--numstat", f"{base_ref}..{branch_name}"],
+        ["git", "-C", repo_root, "diff", "--numstat", f"{base_ref}...{branch_name}"],
         capture_output=True, text=True, encoding="utf-8",
     )
 
@@ -1185,7 +1234,7 @@ def check_protected_paths(
 
     try:
         result = subprocess.run(
-            ["git", "-C", repo_root, "diff", "--name-only", f"{base_ref}..{branch_name}"],
+            ["git", "-C", repo_root, "diff", "--name-only", f"{base_ref}...{branch_name}"],
             capture_output=True, text=True, encoding="utf-8", timeout=30,
         )
     except Exception:
