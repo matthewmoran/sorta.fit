@@ -12,6 +12,7 @@ cycle, while still re-running when there is new input.
 from __future__ import annotations
 
 from sortafit.comment_thread import REFINED_MARKER, already_done
+from sortafit.runners.architect import retry_stranded_transition
 from sortafit.runners.base import BaseRunner, ClaudeRateLimited
 from sortafit.utils import log_error, log_info, log_step, log_warn, matches_type_filter
 
@@ -52,11 +53,16 @@ class RefineRunner(BaseRunner):
             return "skipped"
 
         if already_done(full_comments, REFINED_MARKER):
-            log_info(
-                f"Skipping {issue_key}: already refined and nothing new since "
-                f"(add a comment, e.g. a `---` answer, to refine again)."
-            )
-            return "skipped"
+            # A refined card still in this lane either is meant to stay (no
+            # mapped RUNNER_REFINE_TO) or its move failed last cycle: retry
+            # just the move in that case.
+            outcome = retry_stranded_transition(self, issue_key, "refined")
+            if outcome == "skipped":
+                log_info(
+                    f"Skipping {issue_key}: already refined and nothing new since "
+                    f"(add a comment, e.g. a `---` answer, to refine again)."
+                )
+            return outcome
 
         log_step(f"Refining: {issue_key} -- {title}")
 

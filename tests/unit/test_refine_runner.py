@@ -112,3 +112,58 @@ class TestAlreadyRefinedGuard:
         with patch.object(runner, "_render_and_run_claude", return_value=(0, "spec")), \
              patch.object(runner, "_transition"):
             assert runner.process_card("TEST-1") == "success"
+
+
+# ---------------------------------------------------------------------------
+# Item 6: a failed transition must not strand an already-refined card
+# ---------------------------------------------------------------------------
+
+REFINED_DONE = [
+    "Card refined by Sorta.Fit on 2026-01-01 10:00. Review and move to Agent lane when ready.",
+]
+
+
+def _lane_config(tmp_path, to="20", mapped=True):
+    return _make_config(
+        tmp_path,
+        runner_refine_from="10",
+        runner_refine_to=to,
+        adapter_transitions={"TRANSITION_TO_20": "31"} if mapped else {},
+    )
+
+
+class TestStrandedRefinedCardIsMoved:
+    def test_already_refined_card_in_source_lane_is_moved_without_claude(self, tmp_path):
+        adapter = _thread_adapter(REFINED_DONE)
+        runner = RefineRunner(_lane_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude") as mock_claude, \
+             patch.object(runner, "_transition") as mock_transition:
+            assert runner.process_card("TEST-1") == "success"
+        mock_claude.assert_not_called()
+        mock_transition.assert_called_once_with("TEST-1", "refined")
+        adapter.update_description.assert_not_called()
+        adapter.add_comment.assert_not_called()
+
+    def test_transition_retry_failure_fails_the_card(self, tmp_path):
+        adapter = _thread_adapter(REFINED_DONE)
+        adapter.transition.side_effect = RuntimeError("HTTP 409 from board")
+        runner = RefineRunner(_lane_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude") as mock_claude:
+            assert runner.process_card("TEST-1") == "failed"
+        mock_claude.assert_not_called()
+        adapter.transition.assert_called_once()
+        assert "HTTP 409" in runner._last_failure_detail
+
+    def test_no_target_lane_still_skips(self, tmp_path):
+        adapter = _thread_adapter(REFINED_DONE)
+        runner = RefineRunner(_lane_config(tmp_path, to=""), adapter)
+        with patch.object(runner, "_transition") as mock_transition:
+            assert runner.process_card("TEST-1") == "skipped"
+        mock_transition.assert_not_called()
+
+    def test_unmapped_target_lane_still_skips(self, tmp_path):
+        adapter = _thread_adapter(REFINED_DONE)
+        runner = RefineRunner(_lane_config(tmp_path, mapped=False), adapter)
+        with patch.object(runner, "_transition") as mock_transition:
+            assert runner.process_card("TEST-1") == "skipped"
+        mock_transition.assert_not_called()

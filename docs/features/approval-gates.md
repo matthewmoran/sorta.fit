@@ -52,10 +52,14 @@ TEAMS_WEBHOOK_URL=https://outlook.office.com/webhook/your/webhook/here
 
 | Checkpoint | Runner | Fires | Outcome on `pending` | Outcome on `approved` | Outcome on `rejected` |
 |------------|--------|-------|----------------------|------------------------|------------------------|
-| `code:pre-pr` | `code` | After Claude committed and the guardrails (protected paths, diff limits) passed — **before anything is pushed** | Nothing is pushed; worktree removed; `"skipped"`. Later cycles skip the card without re-running Claude. | The runner pushes **exactly the approved commit** and opens or updates the PR, without re-running Claude. The approval is cleared. | `"failed"` (one-time card comment with the reason). Claude is not re-run until a human replies (see below). |
-| `merge:pre-merge` | `merge` | After the PR is confirmed APPROVED on GitHub, before `gh pr merge` | `"skipped"`; the PR stays open. | Merge proceeds; the approval is cleared after a successful merge. | `"failed"` (one-time card comment). |
+| `code:pre-pr` | `code` | After Claude committed and the guardrails (protected paths, diff limits) passed — **before anything is pushed** | Nothing is pushed; worktree removed; `"skipped"`. Later cycles skip the card without re-running Claude. | The runner pushes **exactly the approved commit** and opens or updates the PR, without re-running Claude. The approval is cleared. | `"failed"` on the cycle that posts the one-time card comment with the reason; `"skipped"` on later cycles. Claude is not re-run until a human replies (see below). |
+| `merge:pre-merge` | `merge` | After the PR is confirmed APPROVED on GitHub, before `gh pr merge` | `"skipped"`; the PR stays open. | Merge proceeds; the approval is cleared after a successful merge. | `"failed"` on the cycle that posts the one-time card comment; `"skipped"` on later cycles. |
 
 For `code:pre-pr`, if the branch has moved since the request (its tip is no longer the approved commit), the approval does not apply: the runner re-checks the guardrails and requests a fresh approval for the new commit. A record written before commit pinning existed is treated the same way.
+
+If pushing the approved commit is rejected as **non-fast-forward** — someone pushed to the PR branch after the approval — the approved commit can never update the branch as it is, so the approval is discarded and the card takes the normal path in the same cycle: the worktree setup merges `origin/<branch>` into the card branch, the guardrails run on the result, and a fresh approval is requested for that commit. Any other push failure keeps the approval, fails the card (the "push failed" comment is posted once, not every cycle), and is retried on the next cycle.
+
+The approved-commit push only ever targets a `claude/...` branch. A record whose `context.branch` names anything else is refused: nothing is pushed, the record is discarded, and the card is parked with a deterministic-failure comment until a human replies with a `---` line.
 
 Entries that name a runner outside this table — or a checkpoint that is not registered for the named runner — are dropped with a warning at config-load time.
 
@@ -92,13 +96,15 @@ Sorta.Fit-Approve: 3f9a1c0d7b2e4a65
 Sorta.Fit-Reject: 3f9a1c0d7b2e4a65 Diff is too risky to merge today.
 ```
 
-The line must start the comment line. If several matching replies exist, the textually-last one wins, so a later approve overrides an earlier reject (and vice versa). Requests recorded before approval codes existed have no code and can only be decided from the CLI.
+The line must start the comment line. If several matching replies exist, the textually-last one wins, so a later approve overrides an earlier reject (and vice versa).
+
+Requests recorded before approval codes existed have no code and can only be decided from the CLI. Their old card notice asked for a reply quoting the request id; such replies are ignored, so the runner logs a warning once per pending request (per process) naming the exact commands — `sortafit approve <CARD> <checkpoint>` / `sortafit reject <CARD> <checkpoint> --reason <why>`.
 
 The Slack and Teams messages contain these reply lines (with the real code) and the CLI commands, so the approver can copy either. True interactive buttons would need an inbound HTTP server, which is tracked separately.
 
 ### After a rejection
 
-A rejected record makes the runner fail the card on every cycle (cheaply — Claude is not run) until one of these happens:
+A rejected record fails the card once — on the cycle that posts the `Sorta.Fit: <checkpoint> approval rejected — ...` notice — and the card is skipped on later cycles (cheaply: Claude is not run, and no failed event or "picked up" notification goes out each cycle) until one of these happens:
 
 | Way out | `code:pre-pr` | `merge:pre-merge` |
 |---------|---------------|-------------------|
@@ -128,7 +134,7 @@ The gate then returns `approved` so the rest of the dry-run pipeline (PR body re
 
 ### Skip-Retry Interaction
 
-A pending gate returns `"skipped"`, which counts toward `MAX_SKIP_RETRIES` (default 3) like any other skipped card. If you expect long approval delays, raise `MAX_SKIP_RETRIES` so the runner does not stop paging before reaching other cards. The card stays in the source lane regardless.
+A pending gate (and an already-notified rejection) returns `"skipped"`, which counts toward `MAX_SKIP_RETRIES` (default 3) like any other skipped card. If you expect long approval delays, raise `MAX_SKIP_RETRIES` so the runner does not stop paging before reaching other cards. The card stays in the source lane regardless.
 
 ### Webhook Outage Behavior
 
@@ -195,6 +201,9 @@ gate = self._check_approval_gate(issue_key, "pre-merge", context_url=pr_url)
 if gate == "pending":
     return "skipped"
 if gate == "rejected":
+    # The code and merge runners read the stored record's ``notified`` flag
+    # *before* this call and return "failed" only when this cycle posted the
+    # rejection notice; an already-notified rejection returns "skipped".
     return "failed"
 # gate in ("approved", "disabled") — proceed with the action.
 ```
@@ -303,7 +312,7 @@ The `code` runner runs unchanged. The `merge` runner waits for a human approval 
 sortafit reject PROJ-123 pre-pr --reason "Split the migration into its own card"
 ```
 
-The next cycle posts `Sorta.Fit: pre-pr approval rejected — Split the migration into its own card` once and fails the card. Reply on the card with `--- Dropped the migration; keep only the API change.` and the following cycle re-implements with that note and requests approval for the new commit.
+The next cycle posts `Sorta.Fit: pre-pr approval rejected — Split the migration into its own card` once and fails the card; later cycles skip it. Reply on the card with `--- Dropped the migration; keep only the API change.` and the following cycle re-implements with that note and requests approval for the new commit.
 
 ### Inspecting suppressed approval requests in dry-run mode
 

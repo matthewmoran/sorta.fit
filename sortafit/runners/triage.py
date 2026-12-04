@@ -11,7 +11,11 @@ that; a re-triage replaces the previous Sorta section instead of stacking.
 from __future__ import annotations
 
 from sortafit.comment_thread import TRIAGED_MARKER, already_done
-from sortafit.runners.architect import fresh_description, with_sorta_section
+from sortafit.runners.architect import (
+    fresh_description,
+    retry_stranded_transition,
+    with_sorta_section,
+)
 from sortafit.runners.base import BaseRunner, ClaudeRateLimited
 from sortafit.utils import log_error, log_info, log_step, log_warn, matches_type_filter
 
@@ -54,11 +58,13 @@ class TriageRunner(BaseRunner):
             return "skipped"
 
         if TRIAGE_HEADING in (description or "") and already_done(full_comments, TRIAGED_MARKER):
-            log_info(
-                f"Skipping {issue_key}: already triaged and nothing new since "
-                f"(add a comment, e.g. a `---` note, to re-triage)."
-            )
-            return "skipped"
+            outcome = retry_stranded_transition(self, issue_key, "triaged")
+            if outcome == "skipped":
+                log_info(
+                    f"Skipping {issue_key}: already triaged and nothing new since "
+                    f"(add a comment, e.g. a `---` note, to re-triage)."
+                )
+            return outcome
 
         log_step(f"Triaging: {issue_key} -- {title}")
 

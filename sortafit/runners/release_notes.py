@@ -4,6 +4,10 @@ Port of runners/release-notes.sh. Called directly with arguments, not as a runne
 (``sortafit release-notes <since>``). Gets commit log since a tag/date/SHA,
 renders a prompt, runs Claude (with the BYOK key when configured), outputs
 release notes to stdout and optionally to a file.
+
+Claude runs in the real target repo (no worktree), so it gets the same
+read-only tool restrictions as the refine/architect/triage/review runners
+(``READ_ONLY_DISALLOWED_TOOLS``) and the ``CLAUDE_TIMEOUT_MINUTES`` limit.
 """
 from __future__ import annotations
 
@@ -14,6 +18,8 @@ from pathlib import Path
 
 from sortafit.claude import run_claude
 from sortafit.config import Config
+from sortafit.runner_lib import claude_timeout_seconds
+from sortafit.runners.base import READ_ONLY_DISALLOWED_TOOLS
 from sortafit.utils import log_error, log_info, log_warn
 
 # Upper bound for the ``git log`` call; a hung git (credential prompt, huge
@@ -107,8 +113,12 @@ def release_notes(
     try:
         prompt_file.write_text(prompt, encoding="utf-8")
 
-        rc = run_claude(prompt_file, result_file, target_repo, agent,
-                        api_key=config.anthropic_api_key)
+        rc = run_claude(
+            prompt_file, result_file, target_repo, agent,
+            api_key=config.anthropic_api_key,
+            timeout_seconds=claude_timeout_seconds(config),
+            disallowed_tools=list(READ_ONLY_DISALLOWED_TOOLS),
+        )
 
         if rc != 0:
             log_error("Claude failed to generate release notes")

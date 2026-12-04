@@ -28,6 +28,7 @@ from __future__ import annotations
 import hmac
 import re
 import secrets
+import threading
 import uuid
 from dataclasses import dataclass
 from typing import Optional
@@ -62,6 +63,35 @@ _APPROVE_RE = re.compile(
 _REJECT_RE = re.compile(
     r"(?im)^\s*Sorta\.Fit-Reject:\s*(?P<corr>[A-Za-z0-9_\-]+)\s*(?P<reason>.*?)\s*$"
 )
+
+
+# (sorta_root, card, checkpoint, request id) of pending requests without an
+# approval code that were already warned about in this process.
+_LEGACY_WARNED: set[tuple[str, str, str, str]] = set()
+_LEGACY_WARNED_LOCK = threading.Lock()
+
+
+def _warn_legacy_request_once(sorta_root, card_key: str, checkpoint: str, record) -> None:
+    """Warn (once per card/checkpoint/request) that a pending request has no
+    approval code and can only be decided from the CLI.
+
+    Such requests were created before approval codes existed; their card
+    notice told people to reply with the request id, and those replies are
+    now ignored. Without this warning the card would wait silently.
+    """
+    key = (str(sorta_root), card_key, checkpoint, record.correlation_id or "")
+    with _LEGACY_WARNED_LOCK:
+        if key in _LEGACY_WARNED:
+            return
+        _LEGACY_WARNED.add(key)
+    log_warn(
+        f"{card_key}/{checkpoint}: the pending approval request "
+        f"{record.correlation_id or '(no id)'} was created before approval "
+        f"codes existed, so replies on the card (including ones quoting the "
+        f"request id) are ignored. Decide it on the machine running "
+        f"Sorta.Fit: `sortafit approve {card_key} {checkpoint}` or "
+        f"`sortafit reject {card_key} {checkpoint} --reason <why>`."
+    )
 
 
 @dataclass
@@ -280,11 +310,13 @@ def check_gate(
 
     # status == PENDING — re-scan comments for a reply quoting the secret
     # approval code. Records without a code (written before codes existed)
-    # can only be decided from the CLI.
+    # can only be decided from the CLI; say so once in the runner log.
     decision = None
     if record.approval_code:
         comments = _safe_get_comments(adapter, card_key)
         decision = _scan_comments_for_decision(comments, record.approval_code)
+    else:
+        _warn_legacy_request_once(sorta_root, card_key, checkpoint, record)
     if decision is None:
         log_event(
             "approval_pending", config,

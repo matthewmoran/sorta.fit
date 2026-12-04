@@ -840,3 +840,160 @@ class TestDocumenterWorktreeSetupErrors:
         posted = adapter.add_comment.call_args[0][1]
         assert "docs branch diverged" in posted
         assert DETERMINISTIC_BLOCK_MARKER in posted
+
+
+# ---------------------------------------------------------------------------
+# Re-review fixes: serialized ref updates, Claude timeouts, scoped done cache
+# ---------------------------------------------------------------------------
+
+from sortafit.runner_lib import repo_git_lock  # noqa: E402
+
+
+class TestDocumenterRefUpdatesAreSerialized:
+    """Item 1: the per-card base fetch goes through the per-repo serialized
+    helper, and the push holds the same lock."""
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_fetch_uses_serialized_helper(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        runner = DocumenterRunner(config, _adapter())
+
+        with _doc_patches(runner, tmp_path, _subprocess_side_effect()), \
+             patch("sortafit.runners.documenter.fetch_base_branch",
+                   return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_fetch, \
+             patch.object(runner, "_render_and_run_claude", return_value=(0, "docs")), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        mock_fetch.assert_called_once_with(str(tmp_path), "main")
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_fetch_and_push_hold_the_repo_lock(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        runner = DocumenterRunner(config, _adapter())
+        held = []
+
+        def _fake(cmd, **kwargs):
+            if cmd and cmd[0] == "git" and ("fetch" in cmd or "push" in cmd):
+                verb = "fetch" if "fetch" in cmd else "push"
+                held.append((verb, repo_git_lock(str(tmp_path)).locked()))
+            return _subprocess_side_effect()(cmd, **kwargs)
+
+        with _doc_patches(runner, tmp_path, _fake), \
+             patch.object(runner, "_render_and_run_claude", return_value=(0, "docs")), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        assert ("fetch", True) in held
+        assert ("push", True) in held
+        assert all(locked for _, locked in held), held
+
+
+class TestDocumenterClaudeTimeout:
+    """Item 5: a CLAUDE_TIMEOUT_MINUTES kill parks the card instead of
+    re-running it from scratch every cycle."""
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_timeout_is_deterministic(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _adapter()
+        runner = DocumenterRunner(config, adapter)
+
+        with _doc_patches(runner, tmp_path, _subprocess_side_effect()), \
+             patch("sortafit.runners.documenter.get_last_stderr",
+                   return_value="Claude timed out after 60m and was killed (CLAUDE_TIMEOUT_MINUTES)."), \
+             patch.object(runner, "_render_and_run_claude", return_value=(1, "")), \
+             patch.object(runner, "_transition") as mock_transition:
+            assert runner.process_card("TEST-1") == "failed"
+
+        mock_transition.assert_not_called()
+        posted = adapter.add_comment.call_args[0][1]
+        assert "CLAUDE_TIMEOUT_MINUTES" in posted
+        assert "`---`" in posted
+        assert DETERMINISTIC_BLOCK_MARKER in posted
+        assert runner._last_failure_category == "timeout"
+
+    @patch("sortafit.runners.documenter.find_gh", return_value="gh")
+    def test_other_failure_is_not_deterministic(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _adapter()
+        runner = DocumenterRunner(config, adapter)
+
+        with _doc_patches(runner, tmp_path, _subprocess_side_effect()), \
+             patch("sortafit.runners.documenter.get_last_stderr", return_value="boom"), \
+             patch.object(runner, "_render_and_run_claude", return_value=(1, "")):
+            assert runner.process_card("TEST-1") == "failed"
+
+        posted = adapter.add_comment.call_args[0][1]
+        assert "documentation generation failed" in posted
+        assert DETERMINISTIC_BLOCK_MARKER not in posted
+
+
+class TestDocumenterDoneCacheIsScoped:
+    """Item 10: ``.sorta/documenter-done.json`` entries are scoped by adapter
+    and project, so a numeric id from another board/project never hides a
+    card; old bare-id entries are ignored."""
+
+    def _runner(self, tmp_path, lane, documented, project="TEST"):
+        config = _make_config(tmp_path)
+        config.board_project_key = project
+        config.max_cards_documenter = 5
+        config.max_skip_retries = 1
+        adapter = MagicMock()
+        adapter.get_cards_in_status.side_effect = (
+            lambda status, max_count=10, start_at=0: lane[start_at:start_at + max_count]
+        )
+        adapter.get_card_key.side_effect = lambda i: f"K-{i}"
+        adapter.get_card_comments.side_effect = lambda key, for_prompt=False: (
+            "Docs PR opened: https://github.com/o/r/pull/1 -- Sorta.Fit 2026"
+            if key in documented else "No comments"
+        )
+        with patch("sortafit.runners.documenter.find_gh", return_value="gh"):
+            runner = DocumenterRunner(config, adapter)
+        return runner, adapter
+
+    def _cache(self, tmp_path):
+        import json as _json
+        (tmp_path / ".sorta").mkdir(exist_ok=True)
+        return tmp_path / ".sorta" / "documenter-done.json", _json
+
+    def test_entries_are_written_with_adapter_and_project_scope(self, tmp_path):
+        path, json_ = self._cache(tmp_path)
+        runner, _ = self._runner(tmp_path, [1, 2], {"K-1"})
+        with patch.object(DocumenterRunner, "process_card", lambda s, k: "success"), \
+             patch.object(runner, "_snapshot_prompts"):
+            runner.run()
+        assert json_.loads(path.read_text()) == ["jira:TEST:1"]
+
+    def test_bare_legacy_ids_are_ignored(self, tmp_path):
+        path, json_ = self._cache(tmp_path)
+        path.write_text(json_.dumps(["1", "2"]))
+        runner, adapter = self._runner(tmp_path, [1, 2], set())
+        seen = []
+        with patch.object(DocumenterRunner, "process_card",
+                          lambda s, k: seen.append(k) or "success"), \
+             patch.object(runner, "_snapshot_prompts"):
+            runner.run()
+        # The bare ids hid nothing: both cards were checked and processed.
+        assert seen == ["K-1", "K-2"]
+        assert "1" not in json_.loads(path.read_text())
+
+    def test_other_project_entries_do_not_hide_cards_and_are_kept(self, tmp_path):
+        path, json_ = self._cache(tmp_path)
+        path.write_text(json_.dumps(["jira:OTHER:1", "jira:TEST:2"]))
+        runner, adapter = self._runner(tmp_path, [1, 2], set())
+        seen = []
+        with patch.object(DocumenterRunner, "process_card",
+                          lambda s, k: seen.append(k) or "success"), \
+             patch.object(runner, "_snapshot_prompts"):
+            runner.run()
+        # Card 1 belongs to this project: OTHER's entry must not hide it.
+        # Card 2 is remembered for this project: hidden.
+        assert seen == ["K-1"]
+
+        runner2, _ = self._runner(tmp_path, [3], {"K-3"})
+        with patch.object(DocumenterRunner, "process_card", lambda s, k: "success"), \
+             patch.object(runner2, "_snapshot_prompts"):
+            runner2.run()
+        saved = set(json_.loads(path.read_text()))
+        assert {"jira:OTHER:1", "jira:TEST:2", "jira:TEST:3"} <= saved

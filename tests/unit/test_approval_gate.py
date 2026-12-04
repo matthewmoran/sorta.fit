@@ -521,3 +521,66 @@ class TestNoWebhookFallback:
         assert record.status == PENDING
         # Card comment is the only path forward — must be posted
         adapter.add_comment.assert_called_once()
+
+
+class TestLegacyPendingRequestWarning:
+    """Item 9: a pending request created before approval codes existed can
+    only be decided from the CLI, but its old card notice told people to
+    reply with the request id. Warn once (per card/checkpoint) with the
+    exact command instead of ignoring those replies silently."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_warning_state(self):
+        from sortafit import approval_gate
+        approval_gate._LEGACY_WARNED.clear()
+        yield
+        approval_gate._LEGACY_WARNED.clear()
+
+    def _legacy(self, tmp_path, card="TEST-1", checkpoint="pre-pr"):
+        write_request(
+            tmp_path, card, checkpoint,
+            runner_name="code", correlation_id=f"{card}-{checkpoint}-abc12345",
+        )
+
+    def test_warns_once_with_the_cli_command(self, tmp_path):
+        cfg = _config(tmp_path)
+        self._legacy(tmp_path)
+        adapter = _adapter(comments="Sorta.Fit-Approve: TEST-1-pre-pr-abc12345")
+        with patch("sortafit.approval_gate.log_warn") as mock_warn:
+            for _ in range(3):
+                assert check_gate(
+                    cfg, adapter,
+                    runner_name="code", card_key="TEST-1", checkpoint="pre-pr",
+                ) == PENDING
+        warnings = [c.args[0] for c in mock_warn.call_args_list]
+        assert len(warnings) == 1
+        assert "sortafit approve TEST-1 pre-pr" in warnings[0]
+        assert "sortafit reject TEST-1 pre-pr" in warnings[0]
+        # Nothing is posted on the card for it.
+        adapter.add_comment.assert_not_called()
+
+    def test_each_card_and_checkpoint_warns_separately(self, tmp_path):
+        cfg = _config(tmp_path)
+        self._legacy(tmp_path, "TEST-1", "pre-pr")
+        self._legacy(tmp_path, "TEST-2", "pre-merge")
+        with patch("sortafit.approval_gate.log_warn") as mock_warn:
+            check_gate(cfg, _adapter(), runner_name="code",
+                       card_key="TEST-1", checkpoint="pre-pr")
+            check_gate(cfg, _adapter(), runner_name="merge",
+                       card_key="TEST-2", checkpoint="pre-merge")
+            check_gate(cfg, _adapter(), runner_name="code",
+                       card_key="TEST-1", checkpoint="pre-pr")
+        warnings = [c.args[0] for c in mock_warn.call_args_list]
+        assert len(warnings) == 2
+        assert any("sortafit approve TEST-2 pre-merge" in w for w in warnings)
+
+    def test_requests_with_a_code_do_not_warn(self, tmp_path):
+        cfg = _config(tmp_path)
+        write_request(
+            tmp_path, "TEST-1", "pre-pr", runner_name="code",
+            correlation_id="c", approval_code="s3cr3t-code",
+        )
+        with patch("sortafit.approval_gate.log_warn") as mock_warn:
+            check_gate(cfg, _adapter(), runner_name="code",
+                       card_key="TEST-1", checkpoint="pre-pr")
+        mock_warn.assert_not_called()

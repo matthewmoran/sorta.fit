@@ -15,7 +15,7 @@ When a card reaches the architect's pickup lane, the runner:
 3. Skips the card if it has unresolved [dependencies](dependency-detection.md)
 4. Renders the `prompts/architect.md` template with the card data — including the latest code review when the card was bounced back for re-planning
 5. Passes the prompt to Claude Code CLI (run in the target repo, with file-writing tools disabled), which reads the codebase and produces a structured implementation plan
-6. Re-reads the description and writes the plan under `## Architecture Plan (Sorta)` (the refined spec is preserved; an earlier Sorta plan is replaced, not stacked)
+6. Re-reads the description and writes the plan under `## Architecture Plan (Sorta)` (the refined spec and anything below the plan are preserved; an earlier Sorta plan is replaced in place, not stacked)
 7. Posts `Card architected by Sorta.Fit on <time>. Ready for implementation.`
 8. Transitions the card to the configured target lane
 
@@ -36,13 +36,17 @@ A card is treated as done when it has the `Card architected by Sorta.Fit` commen
 
 Removing the plan section from the description also lets the card be planned again. To force a re-plan without other changes, add a comment to the card.
 
+If such a card is still in the architect's pickup lane even though `RUNNER_ARCHITECT_TO` is set and mapped, the move failed on the cycle that wrote the plan (a transient board error). The runner then retries only the transition — Claude is not run — and the card counts as processed (or failed, if the move fails again).
+
 ### Re-planning after a review rejection
 
 When the bounce runner routes a logic-level rejection to the architect lane, the most recent `Code Review —` comment (plus the bounce note) is passed to Claude as `{{REVIEW_FEEDBACK}}`, so the new plan addresses what the reviewer found. On a first plan the placeholder reads "None -- this card has not been bounced back from code review." The previous Sorta plan section is replaced by the new one.
 
 ### How the description is written
 
-The board adapters only support replacing the whole description, so the runner still does a read-modify-write. To avoid losing edits a human makes while Claude is planning, it re-reads the description immediately before writing and adds the plan to that fresh copy. The Sorta section always runs from its `---` / `## Architecture Plan (Sorta)` heading to the end of the description; anything a human appends *below* the plan is replaced on a re-plan — put notes in comments instead.
+The board adapters only support replacing the whole description, so the runner still does a read-modify-write. To avoid losing edits a human makes while Claude is planning, it re-reads the description immediately before writing and adds the plan to that fresh copy.
+
+The plan's own headings are nested one level below `## Architecture Plan (Sorta)` (`### Relevant Files`, `### Implementation Steps`, ...). The Sorta section therefore runs from its `---` / `## Architecture Plan (Sorta)` heading to the next `#` or `##` heading (or the end of the description), and only that span is replaced on a re-plan. Another Sorta section below it (for example `## Triage Analysis (Sorta)`) and human notes under their own `#`/`##` heading are kept. Text added directly below the plan *without* a heading of its own is part of the plan section and is replaced — give notes a heading, or put them in comments. Plans written before sub-headings were nested (their first line is a `##` heading) still run to the next Sorta section or `#` heading.
 
 ## Usage
 
@@ -111,19 +115,19 @@ The architect runner appends its output below the existing refined description, 
 
 ---
 ## Architecture Plan (Sorta)
-## Relevant Files
+### Relevant Files
 - src/api/handler.ts — main request handler, needs new endpoint
 - src/db/queries.ts — existing query patterns to follow
 
-## Patterns to Follow
+### Patterns to Follow
 - REST handlers in src/api/ follow the controller pattern in handler.ts
 
-## Implementation Steps
+### Implementation Steps
 1. Add new query function in src/db/queries.ts
 2. Create handler in src/api/handler.ts following existing pattern
 3. Register route in src/api/routes.ts
 
-## Technology & Approach
+### Technology & Approach
 - Use existing Express middleware chain
 - Follow the repository pattern already in src/db/
 ```

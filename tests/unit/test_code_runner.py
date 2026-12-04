@@ -56,14 +56,23 @@ class FakeGit:
 
     def __init__(self, *, prior_commits=0, pr_list_url="",
                  pr_create_url="https://github.com/o/r/pull/1",
-                 push_rc=0, branch_sha=None):
+                 push_rc=0, branch_sha=None, push_stderr="",
+                 remote_branch=True, unshipped=0):
         self.prior_commits = prior_commits
         self.pr_list_url = pr_list_url
         self.pr_create_url = pr_create_url
         self.push_rc = push_rc
+        self.push_stderr = push_stderr
         self.branch_sha = branch_sha
+        # ``refs/remotes/origin/<card branch>`` exists (the branch was pushed).
+        self.remote_branch = remote_branch
+        # Non-merge commits on the branch that origin does not have yet.
+        self.unshipped = unshipped
         self.committed = set()
         self.calls = []
+        # Optional hook called (outside the lock) for ref-updating commands
+        # (``fetch`` / ``push``) -- lets tests observe concurrency.
+        self.on_ref_update = None
         self._lock = threading.Lock()
 
     # -- helpers for tests -------------------------------------------------
@@ -96,14 +105,20 @@ class FakeGit:
             cwd = cmd[2] if len(cmd) > 2 and cmd[1] == "-C" else ""
             args = cmd[3:] if cwd else cmd[1:]
             verb = args[0] if args else ""
+            if verb in ("fetch", "push") and self.on_ref_update is not None:
+                self.on_ref_update(verb, cwd)
             if verb == "rev-parse":
                 ref = args[-1]
                 if ref == "MERGE_HEAD":
+                    return MagicMock(returncode=1, stdout="", stderr="")
+                if ref.startswith("refs/remotes/origin/claude/") and not self.remote_branch:
                     return MagicMock(returncode=1, stdout="", stderr="")
                 if ref.startswith("refs/heads/") and self.branch_sha is not None:
                     return ok(self.branch_sha + "\n")
                 return ok(self.head(cwd) + "\n")
             if verb == "rev-list":
+                if "--no-merges" in args:
+                    return ok(f"{self.unshipped}\n")
                 return ok(f"{self.prior_commits}\n")
             if verb == "log":
                 rng = next(a for a in args if ".." in a)
@@ -112,7 +127,8 @@ class FakeGit:
                     return ok("c0ffee1 implement\n")
                 return ok("")
             if verb == "push":
-                return MagicMock(returncode=self.push_rc, stdout="", stderr="")
+                return MagicMock(returncode=self.push_rc, stdout="",
+                                 stderr=self.push_stderr)
             return ok()
         if "pr" in cmd and "list" in cmd:
             return ok(self.pr_list_url)
@@ -1754,3 +1770,457 @@ class TestWorktreeSetupErrors:
         assert "worktree creation failed" not in posted
         assert DETERMINISTIC_BLOCK_MARKER in posted
         assert runner._last_failure_category == "branch_sync"
+
+
+# ---------------------------------------------------------------------------
+# Re-review fixes: serialized ref updates, unshipped work, approved-push sync,
+# rejection pickup noise, Claude timeouts
+# ---------------------------------------------------------------------------
+
+from sortafit.runner_lib import repo_git_lock  # noqa: E402
+
+
+class TestRefUpdatesAreSerializedPerRepo:
+    """Item 1: parallel workers share one repository; concurrent ``git fetch``
+    (and ``git push -u``, which also updates refs and config) collide, so all
+    ref-updating git calls hold the per-repo lock."""
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_per_card_fetch_uses_serialized_helper(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        runner = CodeRunner(config, _thread_adapter([]))
+        fake = FakeGit()
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch("sortafit.runners.code.fetch_base_branch",
+                   return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_fetch, \
+             patch.object(runner, "_render_and_run_claude", side_effect=fake.claude()), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        mock_fetch.assert_called_once_with(str(tmp_path), "main")
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_fetch_and_push_hold_the_repo_lock(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        runner = CodeRunner(config, _thread_adapter([]))
+        fake = FakeGit()
+        held = []
+        fake.on_ref_update = lambda verb, cwd: held.append(
+            (verb, repo_git_lock(str(tmp_path)).locked())
+        )
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude", side_effect=fake.claude()), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        assert ("fetch", True) in held
+        assert ("push", True) in held
+        assert all(locked for _, locked in held), held
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_parallel_cards_in_one_repo_never_overlap_ref_updates(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        config.max_concurrent_cards = 2
+        config.max_cards_code = 5
+        config.max_skip_retries = 1
+        cards = {
+            "A-1": "## Relevant Files\n- web/app.ts -- ui\n",
+            "B-1": "## Relevant Files\n- api/server.py -- api\n",
+        }
+        adapter = MagicMock()
+        adapter.get_cards_in_status.side_effect = [list(cards), []]
+        adapter.get_card_key.side_effect = lambda i: i
+        adapter.get_card_title.side_effect = lambda k: f"Title {k}"
+        adapter.get_card_description.side_effect = lambda k: cards[k]
+        adapter.get_card_comments.side_effect = lambda k, for_prompt=False: "No comments"
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit()
+
+        # Without serialization both workers reach the barrier together and
+        # the overlap is recorded; with the lock the first one times out
+        # alone and the second never overlaps it.
+        barriers = {"fetch": threading.Barrier(2, timeout=0.5),
+                    "push": threading.Barrier(2, timeout=0.5)}
+        state = {"inflight": 0, "max": 0}
+        guard = threading.Lock()
+
+        def _ref_update(verb, cwd):
+            with guard:
+                state["inflight"] += 1
+                state["max"] = max(state["max"], state["inflight"])
+            try:
+                barriers[verb].wait()
+            except threading.BrokenBarrierError:
+                pass
+            finally:
+                with guard:
+                    state["inflight"] -= 1
+
+        fake.on_ref_update = _ref_update
+
+        def _worktree(issue_key, branch, repo_root, worktree_dir, cfg, base_ref=None):
+            return str(Path(worktree_dir) / issue_key)
+
+        with patch("sortafit.runners.code.setup_worktree", side_effect=_worktree), \
+             patch("sortafit.runners.code.resolve_chain_base", return_value=None), \
+             patch.object(runner, "_check_dependencies", return_value=False), \
+             patch("sortafit.runners.code.subprocess.run", side_effect=fake), \
+             patch("sortafit.runners.code.enforce_protected_paths", return_value=False), \
+             patch("sortafit.runners.code.enforce_diff_limits", return_value=False), \
+             patch.object(runner, "_render_and_run_claude", side_effect=fake.claude()), \
+             patch.object(runner, "_resolve_if_conflicting"), \
+             patch.object(runner, "_transition"), \
+             patch.object(runner, "_snapshot_prompts"):
+            processed = runner.run()
+
+        assert processed == 2
+        assert len(fake.cmds("fetch")) == 2
+        assert len(fake.cmds("push")) == 2
+        assert state["max"] == 1
+
+
+class TestUnshippedEarlierWorkIsShipped:
+    """Item 2: "no new commits" is only a deterministic no-op when the
+    branch is already shipped (tip on origin + an open PR). Earlier commits
+    that never got pushed (or never got a PR) are shipped instead of
+    stranding the card."""
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_never_pushed_commits_are_pushed_and_pr_opened(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _thread_adapter([])
+        runner = CodeRunner(config, adapter)
+        # A dry-run (or failed-push) cycle left 2 commits on the local branch.
+        fake = FakeGit(prior_commits=2, remote_branch=False)
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude", return_value=(0, "nothing new")), \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        assert result == "success"
+        assert len(fake.cmds("push")) == 1
+        assert [c for c, _ in fake.calls if "create" in c]
+        mock_transition.assert_called_once_with("TEST-1", "implemented")
+        posted = " ".join(c[0][1] for c in adapter.add_comment.call_args_list)
+        assert "no new commits" not in posted
+        assert DETERMINISTIC_BLOCK_MARKER not in posted
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_pushed_branch_without_open_pr_gets_a_pr(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _thread_adapter([
+            "Sorta.Fit: branch pushed but PR creation failed on 2026-01-01 10:00. "
+            "Branch: claude/TEST-1-feature-title",
+        ])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit(prior_commits=2, remote_branch=True, unshipped=0, pr_list_url="")
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude", return_value=(0, "")), \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        assert result == "success"
+        assert [c for c, _ in fake.calls if "create" in c]
+        mock_transition.assert_called_once()
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_committed_but_unpushed_rework_updates_the_open_pr(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _thread_adapter([PR_OPENED, REVIEW_COMMENT, BOUNCE_COMMENT])
+        runner = CodeRunner(config, adapter)
+        # Claude committed the rework last cycle, then timed out / the push
+        # failed: one commit is on the branch but not on origin.
+        fake = FakeGit(prior_commits=3, unshipped=1,
+                       pr_list_url="https://github.com/o/r/pull/7")
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude_retry", return_value=(0, "")), \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        assert result == "success"
+        assert len(fake.cmds("push")) == 1
+        posted = " ".join(c[0][1] for c in adapter.add_comment.call_args_list)
+        assert "PR updated: https://github.com/o/r/pull/7" in posted
+        mock_transition.assert_called_once()
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_shipped_branch_with_open_pr_is_a_genuine_noop(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _thread_adapter([PR_OPENED, REVIEW_COMMENT, BOUNCE_COMMENT])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit(prior_commits=3, remote_branch=True, unshipped=0,
+                       pr_list_url="https://github.com/o/r/pull/7")
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude_retry", return_value=(0, "")), \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        assert result == "failed"
+        assert fake.cmds("push") == []
+        mock_transition.assert_not_called()
+        posted = adapter.add_comment.call_args[0][1]
+        assert "no new commits" in posted
+        assert DETERMINISTIC_BLOCK_MARKER in posted
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_unshipped_commits_still_pass_guardrails_first(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _thread_adapter([])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit(prior_commits=2, remote_branch=False)
+
+        def _violate(repo_root, base_ref, branch, cfg, adapter_arg, key, runner_name):
+            adapter_arg.add_comment(key, "Sorta.Fit: PR blocked — touched .env")
+            return True
+
+        with _ship_patches(runner, fake, tmp_path, real_guardrails=True), \
+             patch("sortafit.runners.code.enforce_protected_paths", side_effect=_violate), \
+             patch("sortafit.runners.code.enforce_diff_limits", return_value=False), \
+             patch.object(runner, "_render_and_run_claude", return_value=(0, "")), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "failed"
+
+        assert fake.cmds("push") == []
+
+
+class TestApprovedPushSyncsWithOrigin:
+    """Item 3: the approved-commit push must not loop forever when someone
+    pushed to the PR branch meanwhile, must not spam its failure comment, and
+    only ever targets ``claude/...`` branches."""
+
+    BRANCH = "claude/TEST-1-feature-title"
+    NFF = (
+        "To github.com:o/r.git\n"
+        " ! [rejected]        sha-approved -> claude/TEST-1-feature-title (non-fast-forward)\n"
+        "error: failed to push some refs\n"
+    )
+
+    def _approved(self, tmp_path, branch=None):
+        from sortafit.approval_store import record_decision, write_request
+        config = _make_config(tmp_path)
+        config.approval_gates = {"code": ["pre-pr"]}
+        write_request(
+            tmp_path, "TEST-1", "pre-pr", runner_name="code", correlation_id="c",
+            approval_code="code", head_sha="sha-approved",
+            context={"branch": branch or self.BRANCH, "summary": "did X"},
+        )
+        record_decision(tmp_path, "TEST-1", "pre-pr", status="approved", decided_by="cli")
+        return config
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_non_fast_forward_clears_approval_and_takes_normal_path(self, _gh, tmp_path):
+        from sortafit.approval_store import read_decision
+        config = self._approved(tmp_path)
+        adapter = _thread_adapter([])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit(branch_sha="sha-approved", push_rc=1, push_stderr=self.NFF)
+
+        with _ship_patches(runner, fake, tmp_path) as _stack, \
+             patch.object(runner, "_render_and_run_claude",
+                          side_effect=fake.claude("re-synced")) as mock_claude, \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        # setup_worktree (which merges origin/<branch>) + guardrails ran and
+        # a fresh approval is pending for the new head.
+        assert result == "skipped"
+        mock_claude.assert_called_once()
+        mock_transition.assert_not_called()
+        assert len(fake.cmds("push")) == 1  # only the rejected approved push
+        record = read_decision(tmp_path, "TEST-1", "pre-pr")
+        assert record.status == "pending"
+        assert record.head_sha == fake.head(str(tmp_path / "worktree"))
+        posted = " ".join(c[0][1] for c in adapter.add_comment.call_args_list)
+        assert "push failed" not in posted
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_other_push_failure_is_reported_once_and_keeps_approval(self, _gh, tmp_path):
+        from sortafit.approval_store import read_decision
+        config = self._approved(tmp_path)
+        denied = "remote: Permission to o/r.git denied.\nfatal: unable to access"
+
+        adapter = _thread_adapter([])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit(branch_sha="sha-approved", push_rc=1, push_stderr=denied)
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude") as mock_claude:
+            assert runner.process_card("TEST-1") == "failed"
+        mock_claude.assert_not_called()
+        first = adapter.add_comment.call_args[0][1]
+        assert first.startswith("Sorta.Fit: push failed")
+        assert self.BRANCH in first
+
+        # Next cycle: the same failure is not posted again.
+        adapter2 = _thread_adapter([first])
+        runner2 = CodeRunner(config, adapter2)
+        fake2 = FakeGit(branch_sha="sha-approved", push_rc=1, push_stderr=denied)
+        with _ship_patches(runner2, fake2, tmp_path), \
+             patch.object(runner2, "_render_and_run_claude"):
+            assert runner2.process_card("TEST-1") == "failed"
+        adapter2.add_comment.assert_not_called()
+        assert read_decision(tmp_path, "TEST-1", "pre-pr").status == "approved"
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_refuses_to_push_a_non_claude_branch(self, _gh, tmp_path):
+        from sortafit.approval_store import read_decision
+        config = self._approved(tmp_path, branch="main")
+        adapter = _thread_adapter([])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit(branch_sha="sha-approved")
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_render_and_run_claude") as mock_claude, \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        assert result == "failed"
+        assert fake.cmds("push") == []
+        mock_claude.assert_not_called()
+        mock_transition.assert_not_called()
+        assert read_decision(tmp_path, "TEST-1", "pre-pr") is None
+        posted = adapter.add_comment.call_args[0][1]
+        assert "main" in posted
+        assert DETERMINISTIC_BLOCK_MARKER in posted
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_approved_push_holds_the_repo_lock(self, _gh, tmp_path):
+        config = self._approved(tmp_path)
+        runner = CodeRunner(config, _thread_adapter([]))
+        fake = FakeGit(branch_sha="sha-approved")
+        held = []
+        fake.on_ref_update = lambda verb, cwd: held.append(
+            (verb, repo_git_lock(str(tmp_path)).locked())
+        )
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+
+        assert held == [("push", True)]
+
+
+class TestRejectedGateDoesNotReannouncePickup:
+    """Item 4: a rejection already notified on the card is "skipped" (no
+    pickup notice, no failed event) -- only the cycle that first records it
+    returns "failed"."""
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_first_cycle_fails_then_later_cycles_skip(self, _gh, tmp_path):
+        from sortafit.approval_store import read_decision, record_decision
+        config = _make_config(tmp_path)
+        config.approval_gates = {"code": ["pre-pr"]}
+        record_decision(
+            tmp_path, "TEST-1", "pre-pr", status="rejected", reason="too big",
+            runner_name="code", correlation_id="c",
+        )
+        adapter = _thread_adapter([])
+        runner = CodeRunner(config, adapter)
+
+        with _ship_patches(runner, FakeGit(), tmp_path), \
+             patch.object(runner, "_render_and_run_claude") as mock_claude:
+            assert runner.process_card("TEST-1") == "failed"
+        assert adapter.add_comment.call_count == 1
+        assert read_decision(tmp_path, "TEST-1", "pre-pr").notified
+
+        notice = adapter.add_comment.call_args[0][1]
+        adapter2 = _thread_adapter([notice])
+        runner2 = CodeRunner(config, adapter2)
+        with _ship_patches(runner2, FakeGit(), tmp_path), \
+             patch.object(runner2, "_render_and_run_claude") as mock_claude2:
+            assert runner2.process_card("TEST-1") == "skipped"
+        adapter2.add_comment.assert_not_called()
+        mock_claude.assert_not_called()
+        mock_claude2.assert_not_called()
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_notified_rejection_sends_no_pickup_notice(self, _gh, tmp_path):
+        from sortafit.approval_store import mark_notified, record_decision
+        config = _make_config(tmp_path)
+        config.approval_gates = {"code": ["pre-pr"]}
+        config.max_skip_retries = 1
+        record_decision(
+            tmp_path, "TEST-1", "pre-pr", status="rejected", reason="too big",
+            runner_name="code", correlation_id="c",
+        )
+        mark_notified(tmp_path, "TEST-1", "pre-pr")
+        adapter = _thread_adapter(["Sorta.Fit: pre-pr approval rejected — too big"])
+        adapter.get_cards_in_status.side_effect = [["TEST-1"], []]
+        adapter.get_card_key.side_effect = lambda i: i
+        runner = CodeRunner(config, adapter)
+
+        with _ship_patches(runner, FakeGit(), tmp_path), \
+             patch.object(runner, "_notify_card_picked_up") as mock_pickup, \
+             patch.object(runner, "_snapshot_prompts"):
+            runner.run()
+
+        mock_pickup.assert_not_called()
+
+
+class TestClaudeTimeoutIsDeterministic:
+    """Item 5: a run killed by CLAUDE_TIMEOUT_MINUTES would be killed again
+    next cycle, so the card is parked with an actionable message."""
+
+    TIMEOUT_STDERR = "Claude timed out after 60m and was killed (CLAUDE_TIMEOUT_MINUTES)."
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_timeout_on_first_attempt_parks_the_card(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _thread_adapter([])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit()
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch("sortafit.runners.code.get_last_stderr", return_value=self.TIMEOUT_STDERR), \
+             patch.object(runner, "_render_and_run_claude", return_value=(1, "")), \
+             patch.object(runner, "_transition") as mock_transition:
+            result = runner.process_card("TEST-1")
+
+        assert result == "failed"
+        assert fake.cmds("push") == []
+        mock_transition.assert_not_called()
+        posted = adapter.add_comment.call_args[0][1]
+        assert "CLAUDE_TIMEOUT_MINUTES" in posted
+        assert "`---`" in posted
+        assert DETERMINISTIC_BLOCK_MARKER in posted
+        assert runner._last_failure_category == "timeout"
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_timeout_on_smart_retry_parks_the_card(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _thread_adapter([PR_OPENED, REVIEW_COMMENT, BOUNCE_COMMENT])
+        runner = CodeRunner(config, adapter)
+        fake = FakeGit(prior_commits=2, pr_list_url="https://github.com/o/r/pull/7")
+
+        with _ship_patches(runner, fake, tmp_path), \
+             patch("sortafit.runners.code.get_last_stderr", return_value=self.TIMEOUT_STDERR), \
+             patch.object(runner, "_render_and_run_claude_retry", return_value=(1, "")), \
+             patch.object(runner, "_render_and_run_claude") as mock_code_md:
+            result = runner.process_card("TEST-1")
+
+        assert result == "failed"
+        mock_code_md.assert_not_called()
+        assert fake.cmds("push") == []
+        posted = adapter.add_comment.call_args[0][1]
+        assert "CLAUDE_TIMEOUT_MINUTES" in posted
+        assert DETERMINISTIC_BLOCK_MARKER in posted
+
+    @patch("sortafit.runners.code.find_gh", return_value="gh")
+    def test_other_failures_stay_retryable(self, _gh, tmp_path):
+        config = _make_config(tmp_path)
+        adapter = _thread_adapter([])
+        runner = CodeRunner(config, adapter)
+
+        with _ship_patches(runner, FakeGit(), tmp_path), \
+             patch("sortafit.runners.code.get_last_stderr", return_value="API error 500"), \
+             patch.object(runner, "_render_and_run_claude", return_value=(1, "")):
+            assert runner.process_card("TEST-1") == "failed"
+
+        posted = adapter.add_comment.call_args[0][1]
+        assert "implementation failed" in posted
+        assert DETERMINISTIC_BLOCK_MARKER not in posted

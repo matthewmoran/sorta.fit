@@ -135,6 +135,15 @@ class TestApprovalGateAcrossCycles:
         ]
         assert any("rejected" in c.lower() for c in comments_posted)
 
+        # Cycle 3: the rejection was already notified -- the card waits
+        # quietly ("skipped": no repeated comment, failed event or pickup
+        # notice) until a human replies.
+        adapter.add_comment.reset_mock()
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True):
+            outcome = runner.process_card("TEST-1")
+        assert outcome == "skipped"
+        adapter.add_comment.assert_not_called()
+
 
 class TestCardCommentApprovalNeedsChatCode:
     """Bug 3d end to end: the card only ever shows a notice; an approval

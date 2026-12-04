@@ -401,15 +401,52 @@ class TestMergeApprovalLifecycle:
         assert record.approval_code
 
     def test_rejection_without_reply_stays_rejected(self, tmp_path):
+        """An already-notified rejection keeps the card waiting: "skipped"
+        (no merge, no new comment, no pickup notice / failed event every
+        cycle) until a human replies."""
+        from sortafit.approval_store import mark_notified, read_decision, record_decision
+        record_decision(tmp_path, "TEST-1", "pre-merge", status="rejected",
+                        reason="no", runner_name="merge", correlation_id="c")
+        mark_notified(tmp_path, "TEST-1", "pre-merge")
+        runner, adapter = _gated_runner(tmp_path, [
+            PR_OPENED, "Sorta.Fit: pre-merge approval rejected — no",
+        ])
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True),              patch("sortafit.runners.merge.subprocess.run") as mock_sub:
+            assert runner.process_card("TEST-1") == "skipped"
+        assert not [c for c in mock_sub.call_args_list if "merge" in c.args[0]]
+        adapter.add_comment.assert_not_called()
+        assert read_decision(tmp_path, "TEST-1", "pre-merge").status == "rejected"
+
+    def test_rejection_fails_only_on_the_cycle_it_is_first_notified(self, tmp_path):
+        from sortafit.approval_store import read_decision, record_decision
+        record_decision(tmp_path, "TEST-1", "pre-merge", status="rejected",
+                        reason="not yet", runner_name="merge", correlation_id="c")
+        runner, adapter = _gated_runner(tmp_path, [PR_OPENED])
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True):
+            assert runner.process_card("TEST-1") == "failed"
+        assert adapter.add_comment.call_count == 1
+        assert read_decision(tmp_path, "TEST-1", "pre-merge").notified
+
+        notice = adapter.add_comment.call_args[0][1]
+        runner2, adapter2 = _gated_runner(tmp_path, [PR_OPENED, notice])
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True):
+            assert runner2.process_card("TEST-1") == "skipped"
+        adapter2.add_comment.assert_not_called()
+
+    def test_notified_rejection_sends_no_pickup_notice(self, tmp_path):
         from sortafit.approval_store import mark_notified, record_decision
         record_decision(tmp_path, "TEST-1", "pre-merge", status="rejected",
                         reason="no", runner_name="merge", correlation_id="c")
         mark_notified(tmp_path, "TEST-1", "pre-merge")
-        runner, _ = _gated_runner(tmp_path, [
+        runner, adapter = _gated_runner(tmp_path, [
             PR_OPENED, "Sorta.Fit: pre-merge approval rejected — no",
         ])
-        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True):
-            assert runner.process_card("TEST-1") == "failed"
+        runner.config.max_skip_retries = 1
+        adapter.get_cards_in_status.side_effect = [["TEST-1"], []]
+        adapter.get_card_key.side_effect = lambda i: i
+        with patch("sortafit.runners.merge.check_pr_review_state", return_value=True),              patch.object(runner, "_notify_card_picked_up") as mock_pickup,              patch.object(runner, "_snapshot_prompts"):
+            runner.run()
+        mock_pickup.assert_not_called()
 
 
 class TestMergeFailureCommentDedupe:

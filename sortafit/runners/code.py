@@ -3,13 +3,16 @@
 Port of runners/code.sh. The most complex runner: for each card resolve the
 target repo -> create branch slug -> setup_worktree -> render code.md (or the
 smart-retry prompt after a bounce) -> run Claude in the worktree -> require
-new commits -> pre-push guardrails (protected paths, diff limits) -> optional
-``code:pre-pr`` approval gate -> push branch -> create or update the PR ->
-transition -> cleanup worktree.
+new commits (or earlier commits that were never shipped) -> pre-push
+guardrails (protected paths, diff limits) -> optional ``code:pre-pr``
+approval gate -> push branch -> create or update the PR -> transition ->
+cleanup worktree.
 
 All per-card state (resolved repo, branch, worktree) lives in a ``_CardRun``
 passed explicitly between helpers, never on the runner instance, so parallel
 workers (``MAX_CONCURRENT_CARDS > 1``) can never act on each other's repo.
+Ref-updating git commands (fetch, push) are serialized per repository
+(``runner_lib.repo_git_lock``) because those workers share one ``.git``.
 """
 from __future__ import annotations
 
@@ -40,8 +43,10 @@ from sortafit.runner_lib import (
     claude_timeout_seconds,
     enforce_diff_limits,
     enforce_protected_paths,
+    fetch_base_branch,
     is_deterministically_blocked,
     missing_write_permissions,
+    repo_git_lock,
     resolve_chain_base,
     resolve_repo_label_and_path,
     setup_worktree,
@@ -68,6 +73,58 @@ _SUMMARY_MAX_CHARS = 20000
 _CONFLICT_MARKER_RE = re.compile(r"(?m)^(?:<{7}|>{7})(?: |$)|^={7}$")
 
 WORKTREE_FAILED_PREFIX = "Sorta.Fit: worktree creation failed"
+PUSH_FAILED_PREFIX = "Sorta.Fit: push failed"
+
+# ``run_claude`` reports a CLAUDE_TIMEOUT_MINUTES kill as exit 1 with this
+# phrase in ``get_last_stderr()``.
+_CLAUDE_TIMEOUT_PHRASE = "timed out after"
+
+# The only branches the approved-commit fast path may push to (belt and
+# braces: the branch name comes from a record on disk).
+_CLAUDE_BRANCH_RE = re.compile(r"^claude/[A-Za-z0-9._\-]+(?:/[A-Za-z0-9._\-]+)*$")
+
+# ``git push`` output when the remote branch has commits the pushed commit
+# does not contain.
+_NON_FAST_FORWARD_RE = re.compile(r"non-fast-forward|\(fetch first\)", re.IGNORECASE)
+
+
+def is_claude_branch(branch: str) -> bool:
+    """True for a well-formed ``claude/...`` branch name (never main/dev/...)."""
+    return bool(branch) and ".." not in branch and bool(_CLAUDE_BRANCH_RE.match(branch))
+
+
+def claude_timed_out(rc: int, stderr: str) -> bool:
+    """True when ``run_claude`` failed because CLAUDE_TIMEOUT_MINUTES killed it."""
+    return rc == 1 and _CLAUDE_TIMEOUT_PHRASE in (stderr or "")
+
+
+def fail_claude_timeout(runner: BaseRunner, issue_key: str, stderr: str) -> str:
+    """Park a card whose Claude run hit ``CLAUDE_TIMEOUT_MINUTES``.
+
+    The next cycle would start from scratch and be killed at the same limit,
+    so this is a deterministic failure: the card waits for the operator to
+    raise the limit and reply with a ``---`` line.
+    """
+    seconds = claude_timeout_seconds(runner.config)
+    limit = f"{seconds / 60:g} min" if seconds else "the configured limit"
+    log_error(f"Claude timed out for {issue_key} ({limit}); parking the card.")
+    runner._last_failure_category = "timeout"
+    runner._last_failure_detail = (stderr or "").strip() or f"Claude timed out ({limit})"
+    message = (
+        f"Sorta.Fit: Claude timed out on {runner._timestamp()} — the run hit the "
+        f"CLAUDE_TIMEOUT_MINUTES limit ({limit}) and was stopped before it "
+        f"finished. Retrying would hit the same limit, so nothing more will run "
+        f"for this card. If it genuinely needs longer, raise "
+        f"CLAUDE_TIMEOUT_MINUTES in .env (or set it to 0 for no limit) — or "
+        f"split the card — then reply on the card with a line starting with "
+        f"`---` to retry."
+    )
+    if runner.config.dry_run:
+        runner._dry_run_log(issue_key, "add_comment",
+                            comment="Claude timed out (deterministic)")
+    else:
+        runner._fail_deterministic(issue_key, message)
+    return "failed"
 
 
 @dataclass(frozen=True)
@@ -298,11 +355,11 @@ class CodeRunner(BaseRunner):
         # Per-card fetch of origin/<base_branch> — runs after the dep
         # gates so cards that get skipped don't pay for a fetch, and
         # against the resolved repo so multi-repo cards refresh the
-        # right remote before ``setup_worktree`` branches off.
+        # right remote before ``setup_worktree`` branches off. Serialized per
+        # repository: parallel workers fetching the same repo at once make
+        # all but one fail ("incorrect old value provided").
         log_info(f"Fetching latest {self.config.git_base_branch}...")
-        fetch_result = _git(
-            ["-C", repo_root, "fetch", "origin", self.config.git_base_branch],
-        )
+        fetch_result = fetch_base_branch(repo_root, self.config.git_base_branch)
         if fetch_result.returncode != 0:
             log_warn(
                 f"Could not fetch origin/{self.config.git_base_branch} "
@@ -440,9 +497,14 @@ class CodeRunner(BaseRunner):
                 self._fail_deterministic(issue_key, detail)
             return "failed"
 
+        stderr = get_last_stderr() if rc != 0 else ""
+        if claude_timed_out(rc, stderr):
+            # Killed by CLAUDE_TIMEOUT_MINUTES (normal or smart-retry run):
+            # the next cycle would hit the same limit, so park the card.
+            return fail_claude_timeout(self, issue_key, stderr)
+
         if rc != 0:
             log_error(f"Claude failed for {issue_key}")
-            stderr = get_last_stderr()
             category = classify_failure(claude_exit_code=rc, claude_stderr=stderr)
             self._last_failure_category = category.value
             self._last_failure_detail = (stderr or "").strip() or f"Claude exited {rc}"
@@ -459,9 +521,18 @@ class CodeRunner(BaseRunner):
 
         new_commits = self._count_new_commits(worktree, run, pre_head)
         if new_commits == 0:
-            return self._fail_no_new_commits(run, prior_commits)
-
-        log_info(f"{new_commits} new commit(s) on branch.")
+            # Earlier commits that never shipped (push failed, no PR was
+            # opened, Claude timed out after committing, a dry-run cycle) are
+            # still the card's work: ship them. Only a branch that is already
+            # on origin with an open PR makes "no new commits" a no-op rework.
+            if prior_commits == 0 or self._already_shipped(worktree, run):
+                return self._fail_no_new_commits(run, prior_commits)
+            log_info(
+                f"No new commits for {issue_key}, but the branch has earlier "
+                f"work that was never shipped; pushing it."
+            )
+        else:
+            log_info(f"{new_commits} new commit(s) on branch.")
 
         if self.config.dry_run:
             return self._dry_run_ship(run)
@@ -490,14 +561,13 @@ class CodeRunner(BaseRunner):
             if gate == "rejected":
                 return "failed"
 
-        push_result = _git(["-C", worktree, "push", "-u", "origin", run.branch_name])
+        # ``push -u`` updates the shared remote-tracking ref and config.
+        with repo_git_lock(run.repo_root):
+            push_result = _git(["-C", worktree, "push", "-u", "origin", run.branch_name])
         if push_result.returncode != 0:
             log_error(f"Failed to push branch {run.branch_name} for {issue_key}")
             self._last_failure_detail = f"push of {run.branch_name} failed"
-            self.adapter.add_comment(
-                issue_key,
-                f"Sorta.Fit: push failed on {self._timestamp()}. Branch: {run.branch_name}",
-            )
+            self._report_push_failure(issue_key, run.branch_name, full_comments)
             return "failed"
 
         pr_url = self._open_or_update_pr(run, implementation_result)
@@ -530,12 +600,45 @@ class CodeRunner(BaseRunner):
             return ""
         return _stdout(result)
 
-    def _count_commits(self, cwd: str, rev_range: str) -> int:
+    def _count_commits(self, cwd: str, *revs: str, no_merges: bool = False) -> int:
+        args = ["-C", cwd, "rev-list", "--count"]
+        if no_merges:
+            args.append("--no-merges")
         try:
-            result = _git(["-C", cwd, "rev-list", "--count", rev_range])
+            result = _git([*args, *revs])
             return int(_stdout(result)) if result.returncode == 0 else 0
         except Exception:
             return 0
+
+    def _already_shipped(self, worktree: str, run: _CardRun) -> bool:
+        """True when the branch's work is on origin and a PR is open for it.
+
+        "On origin" means every non-merge commit on the branch is either on
+        ``origin/<branch>`` or already in the base (merge commits that
+        ``setup_worktree`` made when syncing with base do not count as work).
+        Expects ``setup_worktree`` to have fetched origin.
+        """
+        remote_ref = f"refs/remotes/origin/{run.branch_name}"
+        if not self._head_sha(worktree, remote_ref):
+            return False
+        unshipped = self._count_commits(
+            worktree, "HEAD", f"^{remote_ref}", f"^origin/{run.effective_base}",
+            no_merges=True,
+        )
+        if unshipped > 0:
+            return False
+        return bool(self._find_open_pr(run.branch_name, run.repo_root))
+
+    def _report_push_failure(self, issue_key: str, branch: str, full_comments: str) -> None:
+        """Comment on a failed push -- once, not every cycle it repeats."""
+        if last_bot_comment_matches(full_comments, PUSH_FAILED_PREFIX,
+                                    contains=f"Branch: {branch}"):
+            log_info(f"{issue_key}: push failure already reported; not re-posting.")
+            return
+        self.adapter.add_comment(
+            issue_key,
+            f"{PUSH_FAILED_PREFIX} on {self._timestamp()}. Branch: {branch}",
+        )
 
     def _count_new_commits(self, worktree: str, run: _CardRun, pre_head: str) -> int:
         """Commits Claude added in this run (``pre_head..HEAD``).
@@ -709,12 +812,16 @@ class CodeRunner(BaseRunner):
                 )
                 self._clear_approval(issue_key, "pre-pr")
                 return None
+            # Only the cycle that first notifies the rejection counts as a
+            # failure; later cycles just wait (no pickup notice, no failed
+            # event every cycle).
+            first_notice = not record.notified
             gate = self._check_approval_gate(issue_key, "pre-pr")
             log_info(
                 f"{issue_key}: pre-pr approval rejected; reply on the card to "
                 f"retry or run `sortafit approve {issue_key} pre-pr`."
             )
-            return "failed" if gate == "rejected" else "skipped"
+            return "failed" if gate == "rejected" and first_notice else "skipped"
 
         if record.status == "pending":
             gate = self._check_approval_gate(issue_key, "pre-pr")
@@ -730,13 +837,40 @@ class CodeRunner(BaseRunner):
             if record is None:
                 return None
 
-        return self._ship_approved_commit(run, record)
+        return self._ship_approved_commit(run, record, full_comments)
 
-    def _ship_approved_commit(self, run: _CardRun, record) -> str | None:
-        """Push the approved commit and open/update the PR — no Claude rerun."""
+    def _ship_approved_commit(
+        self, run: _CardRun, record, full_comments: str = "",
+    ) -> str | None:
+        """Push the approved commit and open/update the PR — no Claude rerun.
+
+        Returns ``None`` to fall back to the full implementation path (the
+        approval was discarded and a fresh one will be requested).
+        """
         issue_key = run.issue_key
         context = record.context if isinstance(record.context, dict) else {}
         branch = context.get("branch") or run.branch_name
+
+        if not is_claude_branch(branch):
+            # The branch comes from a record on disk; never push anything
+            # but a ``claude/...`` branch from it.
+            log_error(
+                f"{issue_key}: approval record names branch {branch!r}, which is "
+                f"not a claude/... branch; refusing to push."
+            )
+            self._clear_approval(issue_key, "pre-pr")
+            self._last_failure_category = "guardrail"
+            self._last_failure_detail = f"approved push to non-claude branch {branch!r} refused"
+            self._fail_deterministic(
+                issue_key,
+                f"Sorta.Fit: refused to push the approved commit to `{branch}` on "
+                f"{self._timestamp()} — Sorta only pushes `claude/...` branches. "
+                f"The approval record was discarded; reply on the card with a "
+                f"line starting with `---` to re-implement and request a fresh "
+                f"approval.",
+            )
+            return "failed"
+
         local_sha = self._head_sha(run.repo_root, f"refs/heads/{branch}")
 
         if not local_sha:
@@ -768,17 +902,29 @@ class CodeRunner(BaseRunner):
             return "skipped"
 
         log_step(f"Shipping approved commit {local_sha[:12]} for {issue_key}")
-        push_result = _git([
-            "-C", run.repo_root, "push", "-u", "origin",
-            f"{local_sha}:refs/heads/{branch}",
-        ])
+        with repo_git_lock(run.repo_root):
+            push_result = _git([
+                "-C", run.repo_root, "push", "-u", "origin",
+                f"{local_sha}:refs/heads/{branch}",
+            ])
         if push_result.returncode != 0:
+            output = f"{push_result.stdout or ''}\n{push_result.stderr or ''}"
+            if _NON_FAST_FORWARD_RE.search(output):
+                # Someone pushed to the PR branch since the approval. The
+                # approved commit can never fast-forward it, so retrying would
+                # fail every cycle: drop the approval and take the normal path
+                # (setup_worktree merges origin/<branch>, the guardrails run,
+                # and a fresh approval is requested for the synced commit).
+                log_warn(
+                    f"{issue_key}: origin/{branch} has commits the approved "
+                    f"commit does not contain; discarding the approval and "
+                    f"re-syncing the branch."
+                )
+                self._clear_approval(issue_key, "pre-pr")
+                return None
             log_error(f"Failed to push approved commit for {issue_key}")
             self._last_failure_detail = f"push of approved commit to {branch} failed"
-            self.adapter.add_comment(
-                issue_key,
-                f"Sorta.Fit: push failed on {self._timestamp()}. Branch: {branch}",
-            )
+            self._report_push_failure(issue_key, branch, full_comments)
             return "failed"
 
         approved_run = _CardRun(
@@ -893,8 +1039,9 @@ class CodeRunner(BaseRunner):
 
         log_warn(f"PR has merge conflicts with {base_branch}. Attempting resolution...")
 
-        # Fetch latest base
-        _git(["-C", worktree, "fetch", "origin", base_branch])
+        # Fetch latest base (worktrees share the repo's refs, so serialize
+        # against other workers on the same repository).
+        fetch_base_branch(cwd, base_branch)
 
         pre_merge_head = self._head_sha(worktree)
 
@@ -903,7 +1050,8 @@ class CodeRunner(BaseRunner):
 
         if merge_result.returncode == 0:
             # Merged cleanly locally (GitHub state may have been stale) — push the merge commit
-            push = _git(["-C", worktree, "push", "origin", branch_name])
+            with repo_git_lock(cwd):
+                push = _git(["-C", worktree, "push", "origin", branch_name])
             if push.returncode == 0:
                 log_info(f"Merge commit pushed for {issue_key}.")
             else:
@@ -970,7 +1118,8 @@ class CodeRunner(BaseRunner):
             log_error(f"No conflict-resolution commit was created for {issue_key}. PR remains conflicting.")
             return
 
-        push_result = _git(["-C", worktree, "push", "origin", branch_name])
+        with repo_git_lock(cwd):
+            push_result = _git(["-C", worktree, "push", "origin", branch_name])
         if push_result.returncode == 0:
             log_info(f"Conflict resolution pushed for {issue_key}.")
         else:

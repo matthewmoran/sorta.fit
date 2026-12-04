@@ -156,3 +156,152 @@ class TestArchitectGuardsAndFeedback:
             runner.process_card("TEST-1")
         updated = adapter.update_description.call_args[0][1]
         assert updated.startswith("Spec v1 + human edit")
+
+
+# ---------------------------------------------------------------------------
+# Item 6 (stranded architected card) and item 7 (a Sorta section is replaced
+# in place; whatever follows it -- another Sorta section or human notes --
+# is kept)
+# ---------------------------------------------------------------------------
+
+from sortafit.runners.architect import ARCH_PLAN_HEADING, with_sorta_section  # noqa: E402
+from sortafit.runners.triage import TRIAGE_HEADING  # noqa: E402
+
+ARCHITECTED_DONE = ["Card architected by Sorta.Fit on 2026-01-01 10:00. Ready for implementation."]
+
+
+class TestStrandedArchitectedCardIsMoved:
+    def _config(self, tmp_path, to="20", mapped=True):
+        return _make_config(
+            tmp_path,
+            runner_architect_from="10",
+            runner_architect_to=to,
+            adapter_transitions={"TRANSITION_TO_20": "31"} if mapped else {},
+        )
+
+    def test_already_architected_card_in_source_lane_is_moved_without_claude(self, tmp_path):
+        adapter = _thread_adapter(ARCHITECTED_DONE, description=PLANNED_DESC)
+        runner = ArchitectRunner(self._config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude") as mock_claude, \
+             patch.object(runner, "_check_dependencies", return_value=False), \
+             patch.object(runner, "_transition") as mock_transition:
+            assert runner.process_card("TEST-1") == "success"
+        mock_claude.assert_not_called()
+        mock_transition.assert_called_once_with("TEST-1", "architected")
+        adapter.update_description.assert_not_called()
+
+    def test_transition_retry_failure_fails_the_card(self, tmp_path):
+        adapter = _thread_adapter(ARCHITECTED_DONE, description=PLANNED_DESC)
+        adapter.transition.side_effect = RuntimeError("board unavailable")
+        runner = ArchitectRunner(self._config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude") as mock_claude, \
+             patch.object(runner, "_check_dependencies", return_value=False):
+            assert runner.process_card("TEST-1") == "failed"
+        mock_claude.assert_not_called()
+
+    def test_no_target_lane_still_skips(self, tmp_path):
+        adapter = _thread_adapter(ARCHITECTED_DONE, description=PLANNED_DESC)
+        runner = ArchitectRunner(self._config(tmp_path, to=""), adapter)
+        with patch.object(runner, "_transition") as mock_transition, \
+             patch.object(runner, "_check_dependencies", return_value=False):
+            assert runner.process_card("TEST-1") == "skipped"
+        mock_transition.assert_not_called()
+
+
+PLAN_V1 = "## Relevant Files\n- a.py -- old\n- Files: a.py\n\n## Implementation Steps\n1. old step"
+PLAN_V2 = "## Relevant Files\n- b.py -- new\n- Files: b.py\n\n## Implementation Steps\n1. new step"
+TRIAGE_V1 = "## Severity\nHigh\n\n## Likely Root Cause\nold cause"
+TRIAGE_V2 = "## Severity\nLow\n\n## Likely Root Cause\nnew cause"
+HUMAN = "## Notes from Dana\nKeep the old endpoint alive until March."
+
+
+class TestSortaSectionReplacement:
+    def test_appends_a_new_section(self):
+        assert with_sorta_section("Spec", ARCH_PLAN_HEADING, "plan") == (
+            "Spec\n\n---\n## Architecture Plan (Sorta)\nplan"
+        )
+
+    def test_triage_then_architect_then_retriage_keeps_the_plan(self):
+        d = with_sorta_section("Bug report", TRIAGE_HEADING, TRIAGE_V1)
+        d = with_sorta_section(d, ARCH_PLAN_HEADING, PLAN_V1)
+        d = with_sorta_section(d, TRIAGE_HEADING, TRIAGE_V2)
+        assert d.startswith("Bug report")
+        assert d.count(TRIAGE_HEADING) == 1 and d.count(ARCH_PLAN_HEADING) == 1
+        assert "new cause" in d and "old cause" not in d
+        assert "a.py -- old" in d and "old step" in d
+        assert d.index(TRIAGE_HEADING) < d.index(ARCH_PLAN_HEADING)
+
+    def test_architect_then_triage_then_replan_keeps_the_triage(self):
+        d = with_sorta_section("Spec", ARCH_PLAN_HEADING, PLAN_V1)
+        d = with_sorta_section(d, TRIAGE_HEADING, TRIAGE_V1)
+        d = with_sorta_section(d, ARCH_PLAN_HEADING, PLAN_V2)
+        assert d.count(TRIAGE_HEADING) == 1 and d.count(ARCH_PLAN_HEADING) == 1
+        assert "b.py -- new" in d and "a.py -- old" not in d and "old step" not in d
+        assert "old cause" in d
+        assert d.index(ARCH_PLAN_HEADING) < d.index(TRIAGE_HEADING)
+
+    def test_human_section_after_the_plan_survives_a_replan(self):
+        d = with_sorta_section("Spec", ARCH_PLAN_HEADING, PLAN_V1)
+        d = f"{d}\n\n{HUMAN}"
+        d = with_sorta_section(d, ARCH_PLAN_HEADING, PLAN_V2)
+        assert "b.py -- new" in d and "a.py -- old" not in d and "old step" not in d
+        assert d.rstrip().endswith(HUMAN)
+
+    def test_human_level_one_heading_after_triage_survives_retriage(self):
+        d = with_sorta_section("Bug", TRIAGE_HEADING, TRIAGE_V1)
+        d = f"{d}\n\n# Appendix\nlogs attached"
+        d = with_sorta_section(d, TRIAGE_HEADING, TRIAGE_V2)
+        assert "new cause" in d and "old cause" not in d
+        assert d.rstrip().endswith("# Appendix\nlogs attached")
+
+    def test_replanning_twice_never_stacks(self):
+        d = with_sorta_section("Spec", ARCH_PLAN_HEADING, PLAN_V1)
+        d = with_sorta_section(d, ARCH_PLAN_HEADING, PLAN_V2)
+        d = with_sorta_section(d, ARCH_PLAN_HEADING, PLAN_V2)
+        assert d.count(ARCH_PLAN_HEADING) == 1
+        assert d.count("b.py -- new") == 1
+        assert d.count("\n---\n") == 1
+
+    def test_section_sub_headings_are_nested_under_the_sorta_heading(self):
+        d = with_sorta_section("Spec", ARCH_PLAN_HEADING, PLAN_V1)
+        section = d[d.index(ARCH_PLAN_HEADING) + len(ARCH_PLAN_HEADING):]
+        assert "\n### Relevant Files" in section
+        assert "\n## " not in section
+
+    def test_code_fence_comments_are_not_headings(self):
+        plan = "## Implementation Steps\n```bash\n# run the migration\nmake migrate\n```\n1. step"
+        d = with_sorta_section("Spec", ARCH_PLAN_HEADING, plan)
+        assert "\n# run the migration\n" in d  # not demoted
+        d = f"{d}\n\n{HUMAN}"
+        d = with_sorta_section(d, ARCH_PLAN_HEADING, PLAN_V2)
+        assert "make migrate" not in d and "run the migration" not in d
+        assert d.rstrip().endswith(HUMAN)
+
+    def test_legacy_section_is_replaced_whole_and_next_sorta_section_kept(self):
+        """Sections written before sub-headings were nested start straight
+        with a level-2 heading; they still run to the next Sorta section."""
+        legacy = (
+            "Bug\n\n---\n## Triage Analysis (Sorta)\n## Severity\nHigh\n\n"
+            "## Likely Root Cause\nold cause\n\n---\n## Architecture Plan (Sorta)\n"
+            "## Relevant Files\n- a.py -- keep"
+        )
+        d = with_sorta_section(legacy, TRIAGE_HEADING, TRIAGE_V2)
+        assert d.count(TRIAGE_HEADING) == 1 and d.count(ARCH_PLAN_HEADING) == 1
+        assert "old cause" not in d and "new cause" in d
+        assert "a.py -- keep" in d
+        assert d.startswith("Bug\n\n---\n## Triage Analysis (Sorta)")
+
+    def test_replan_keeps_human_notes_end_to_end(self, tmp_path):
+        desc = with_sorta_section("Refined spec", ARCH_PLAN_HEADING, PLAN_V1)
+        desc = f"{desc}\n\n{HUMAN}"
+        adapter = _thread_adapter(
+            ARCHITECTED_DONE + ["--- please use b.py instead"], description=desc,
+        )
+        runner = ArchitectRunner(_make_config(tmp_path), adapter)
+        with patch.object(runner, "_render_and_run_claude", return_value=(0, PLAN_V2)), \
+             patch.object(runner, "_check_dependencies", return_value=False), \
+             patch.object(runner, "_transition"):
+            assert runner.process_card("TEST-1") == "success"
+        updated = adapter.update_description.call_args[0][1]
+        assert "b.py -- new" in updated and "a.py -- old" not in updated
+        assert updated.rstrip().endswith(HUMAN)

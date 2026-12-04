@@ -7,7 +7,9 @@ dependency chains.
 
 A ``pre-merge`` approval is single-use: it is cleared once the merge
 succeeds. A rejection is re-requested when a human replies on the card after
-the rejection notice. A failed merge is reported once, not every cycle.
+the rejection notice; until then the card is skipped (only the cycle that
+first posts the rejection counts as a failure). A failed merge is reported
+once, not every cycle.
 """
 from __future__ import annotations
 
@@ -80,12 +82,23 @@ class MergeRunner(BaseRunner):
         # the card returns ``"skipped"`` so the next cycle re-checks.
         if self._is_gate_configured("pre-merge"):
             self._reopen_answered_rejection(issue_key, comments)
+            # Read before the gate marks it: only the cycle that first
+            # notifies a rejection is a failure. Afterwards the card just
+            # waits ("skipped": no pickup notice or failed event per cycle).
+            already_notified = self._rejection_already_notified(issue_key)
             gate = self._check_approval_gate(
                 issue_key, "pre-merge", context_url=pr_url,
             )
             if gate == "pending":
                 return "skipped"
             if gate == "rejected":
+                if already_notified:
+                    log_info(
+                        f"{issue_key}: pre-merge approval rejected; reply on the "
+                        f"card to request again or run "
+                        f"`sortafit approve {issue_key} pre-merge`."
+                    )
+                    return "skipped"
                 return "failed"
 
         # Real work starts here: send the one-per-card "picked up" notice
@@ -204,6 +217,15 @@ class MergeRunner(BaseRunner):
                 clear(self.config.sorta_root, issue_key, "pre-merge")
         except Exception as exc:  # noqa: BLE001 — failure-tolerant boundary
             log_warn(f"Could not re-open pre-merge rejection for {issue_key}: {exc}")
+
+    def _rejection_already_notified(self, issue_key: str) -> bool:
+        """True when a stored ``pre-merge`` rejection was already posted."""
+        try:
+            from sortafit.approval_store import read_decision
+            record = read_decision(self.config.sorta_root, issue_key, "pre-merge")
+        except Exception:  # noqa: BLE001 — failure-tolerant boundary
+            return False
+        return record is not None and record.status == "rejected" and bool(record.notified)
 
     def _clear_approvals(self, issue_key: str) -> None:
         """Drop the card's stored gate decisions once the merge is done."""

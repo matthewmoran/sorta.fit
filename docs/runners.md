@@ -48,10 +48,11 @@ When a card fails, sorta.fit records it in two places under its own `.sorta/` di
 | `setup` | code, documenter | `SETUP_CMD` / `npm ci` failed |
 | `branch_sync` | code, documenter | The card branch on origin has commits that conflict with the local branch (the error names what to resolve) |
 | `nonprogress` | code, documenter | Claude repeated itself without writing files |
-| `guardrail` | code, documenter | The branch touched a `GIT_PROTECTED_PATHS` entry or exceeded `MAX_DIFF_FILES` / `MAX_DIFF_LINES`; nothing was pushed |
-| `no_new_commits` | code | A rework (the branch already had commits) produced no new commit |
+| `timeout` | code, documenter | Claude hit `CLAUDE_TIMEOUT_MINUTES` and was stopped; a retry would hit the same limit. Raise `CLAUDE_TIMEOUT_MINUTES` (or set `0` for no limit), then reply with a `---` line |
+| `guardrail` | code, documenter | The branch touched a `GIT_PROTECTED_PATHS` entry or exceeded `MAX_DIFF_FILES` / `MAX_DIFF_LINES`; nothing was pushed. Also: an approval record naming a branch outside `claude/...` (the push is refused and the record discarded) |
+| `no_new_commits` | code | A rework produced no new commit and the branch is already shipped (on origin, with an open PR) |
 
-Status comments that would otherwise repeat every cycle — worktree creation failed, "PR has merge conflicts", "merge failed" — are posted once; Sorta does not post the same message again while its own latest comment on the card already says it.
+Status comments that would otherwise repeat every cycle — worktree creation failed, push failed, "PR has merge conflicts", "merge failed" — are posted once; Sorta does not post the same message again while its own latest comment on the card already says it.
 
 ### "Already done" guards (refine, architect, triage)
 
@@ -64,6 +65,10 @@ These runners mark their work with a comment (`Card refined by Sorta.Fit`, `Card
 | triage | its comment exists **and** the description has `## Triage Analysis (Sorta)` | a human comment was posted after it |
 
 This keeps a card whose `RUNNER_*_TO` is empty or unmapped — so it stays in the lane — from being re-processed (and its section re-appended) every cycle. To force a re-run, add a comment to the card, e.g. a `---` note with the new information. Editing the description alone does not re-open a card.
+
+**A failed move is retried.** If a done card is still in the runner's lane while `RUNNER_*_TO` is set to a different lane *and* has a `TRANSITION_TO_<id>` mapping, the move failed after the description and comment were written (a transient board error). The runner retries just the transition — no Claude run — and the card counts as processed, or as failed if the move fails again (it is retried next cycle).
+
+**Sorta sections are replaced in place.** Architect and triage write their output as `---` + `## Architecture Plan (Sorta)` / `## Triage Analysis (Sorta)` followed by Claude's report, with the report's own headings nested one level down (`### Relevant Files`, `### Severity`, ...). A section runs to the next `#` or `##` heading (or the end of the description), and a re-run replaces only that span: the other runner's section and human notes under their own `#`/`##` heading are kept, whichever order they appear in. Text added directly below a section without a heading of its own counts as part of that section. Sections written before sub-headings were nested (their first line is a `##` heading) run to the next Sorta section or `#` heading.
 
 ---
 
@@ -90,7 +95,7 @@ Prompt placeholders: `{{CARD_KEY}}`, `{{CARD_TITLE}}`, `{{CARD_DESCRIPTION}}`, `
 
 **File:** `sortafit/runners/architect.py` · **Prompt:** `prompts/architect.md` · **Feature doc:** [Architect Runner](features/architect-runner.md)
 
-Feeds the refined spec to Claude, which returns an implementation plan (relevant files, patterns, steps). The plan is written to the description under `## Architecture Plan (Sorta)`; on a re-plan the previous Sorta plan section is replaced, not stacked. Cards with unresolved [dependencies](features/dependency-detection.md) are skipped.
+Feeds the refined spec to Claude, which returns an implementation plan (relevant files, patterns, steps). The plan is written to the description under `## Architecture Plan (Sorta)`; on a re-plan the previous Sorta plan section is replaced in place, not stacked, and a triage section or human notes below it are kept (see "Sorta sections are replaced in place" above). Cards with unresolved [dependencies](features/dependency-detection.md) are skipped.
 
 When the bounce runner sends a card back here (`RUNNER_BOUNCE_TO_ARCHITECT`, used for logic-level review rejections), the latest code review is passed to Claude as `{{REVIEW_FEEDBACK}}` so the new plan addresses it.
 
@@ -110,7 +115,7 @@ Prompt placeholders: `{{CARD_KEY}}`, `{{CARD_TITLE}}`, `{{CARD_DESCRIPTION}}`, `
 
 **File:** `sortafit/runners/triage.py` · **Prompt:** `prompts/triage.md`
 
-Picks up cards matching `RUNNER_TRIAGE_FILTER_TYPE` (case-insensitive). Claude gets the bug report and the human comments, searches the target repo, and returns severity, likely root cause, affected files, and a suggested fix. The report is written under `## Triage Analysis (Sorta)` (replacing an earlier Sorta triage section), `Bug triaged by Sorta.Fit ...` is added as a comment, and the card moves to `RUNNER_TRIAGE_TO`.
+Picks up cards matching `RUNNER_TRIAGE_FILTER_TYPE` (case-insensitive). Claude gets the bug report and the human comments, searches the target repo, and returns severity, likely root cause, affected files, and a suggested fix. The report is written under `## Triage Analysis (Sorta)` (replacing an earlier Sorta triage section in place — an architecture plan or human notes after it are kept), `Bug triaged by Sorta.Fit ...` is added as a comment, and the card moves to `RUNNER_TRIAGE_TO`.
 
 ```
 To Do --> [filter by type] --> [Claude triages] --> Refined
@@ -136,14 +141,14 @@ For each card:
 1. Resolves the card's target repo (multi-repo: from its `repo:` label). All per-card state — repo, branch, worktree — is local to that card, so parallel workers never touch each other's repo.
 2. Skips cards parked by a deterministic failure, fails loudly if the repo grants no `Write`/`Edit` (see [Write-permission precheck](#write-permission-precheck)), and skips cards blocked by [dependencies](features/dependency-detection.md).
 3. If a `code:pre-pr` [approval gate](features/approval-gates.md) has a stored request, decides from it without running Claude (see below).
-4. Fetches the base branch and creates the branch `claude/{ISSUE_KEY}-{slug}` (multi-repo: `claude/{repo}/{ISSUE_KEY}-{slug}`) and a worktree in `<target repo>/.worktrees/{ISSUE_KEY}`. The worktree gets the target's `.claude/settings.local.json` and `.claude/agents/`, then `SETUP_CMD` (or `npm ci`) runs.
+4. Fetches the base branch and creates the branch `claude/{ISSUE_KEY}-{slug}` (multi-repo: `claude/{repo}/{ISSUE_KEY}-{slug}`) and a worktree in `<target repo>/.worktrees/{ISSUE_KEY}`. Fetches and pushes are serialized per repository, so parallel workers on the same repo never collide on a ref update. The worktree gets the target's `.claude/settings.local.json` and `.claude/agents/`, then `SETUP_CMD` (or `npm ci`) runs.
 5. Records the worktree `HEAD`, then runs Claude:
    - **First attempt:** `code.md` with the spec and human comments.
    - **Rework after a bounce:** the bounce comment's `<!-- sortafit-retry-category: X -->` marker selects `code_retry_base.md` + `retry_sections/X.md` (with `SMART_RETRY=true`, the default). The latest review feedback (the full `Code Review —` comment, plus the bounce note) goes in `{{REVIEW_FEEDBACK}}`, and human comments — including `---` answers — go in `{{CARD_COMMENTS}}`. With `SMART_RETRY=false` the same feedback goes into `code.md`. The marker and feedback are read from the unfiltered comment thread; a bounce that was already reworked (a later `PR opened:` / `PR updated:` comment) is ignored.
-6. Requires **new** commits on top of the recorded `HEAD`. Commits from an earlier attempt do not count. A first attempt with no commits fails with a comment; a rework with no new commits fails deterministically (`no_new_commits`).
+6. Requires **new** commits on top of the recorded `HEAD`. If Claude added none but the branch has earlier commits that never shipped — not on `origin/<branch>` yet (the push failed, Claude timed out after committing, a dry-run cycle), or pushed but with no open PR (PR creation failed) — those commits continue through steps 7–9 instead. A first attempt with no commits fails with a comment; a rework with no new commits on a branch that is already shipped (on origin, PR open) fails deterministically (`no_new_commits`). A run stopped by `CLAUDE_TIMEOUT_MINUTES` fails deterministically (`timeout`).
 7. Runs the guardrails: protected paths (`GIT_PROTECTED_PATHS`) and [diff size limits](features/diff-size-limits.md). A violation is deterministic (`guardrail`); nothing is pushed.
 8. Applies the `code:pre-pr` approval gate, if configured (nothing is pushed while approval is pending).
-9. Pushes the branch, then opens a PR (`PR opened: <url> — Sorta.Fit <time>`) or updates the existing one (`PR updated: <url> — Rework pushed by Sorta.Fit <time>`). If no PR URL comes back, the card fails and stays in its lane.
+9. Pushes the branch, then opens a PR (`PR opened: <url> — Sorta.Fit <time>`) or updates the existing one (`PR updated: <url> — Rework pushed by Sorta.Fit <time>`). If no PR URL comes back, the card fails and stays in its lane (the next cycle ships the existing commits). A failed push is reported once, not every cycle.
 10. If GitHub reports the PR as conflicting, merges the base branch in the worktree and runs `resolve_conflicts.md`. Claude only stages its resolution; the runner checks that no unmerged files and no conflict markers remain, commits the merge, and pushes it. Anything else is aborted and left for the bounce runner.
 11. Moves the card to `RUNNER_CODE_TO`. The worktree is removed in every case, including unexpected errors.
 
@@ -151,7 +156,7 @@ For each card:
 Agent --> [worktree + Claude codes] --> guardrails --> (approval) --> push --> PR --> QA
 ```
 
-**Approval gate fast path (`code:pre-pr`).** The request records the commit Claude produced (`head_sha`). While it is pending the card is skipped without re-running Claude. Once approved, the runner pushes exactly that commit and opens or updates the PR — Claude is not run again. If the branch has moved since the request, a fresh approval is requested for the new commit instead. The approval is cleared once the PR is open. A rejection fails the card on every cycle until a human replies on the card after the rejection notice; the reply re-opens the card, Claude re-implements with that reply in `{{CARD_COMMENTS}}`, and a new approval is requested.
+**Approval gate fast path (`code:pre-pr`).** The request records the commit Claude produced (`head_sha`). While it is pending the card is skipped without re-running Claude. Once approved, the runner pushes exactly that commit and opens or updates the PR — Claude is not run again. If the branch has moved since the request, a fresh approval is requested for the new commit instead. If the push is rejected as non-fast-forward (someone pushed to the PR branch after the approval), the approval is discarded and the card takes the normal path in the same cycle: the worktree setup merges `origin/<branch>`, the guardrails run, and a fresh approval is requested for the synced commit. Other push failures keep the approval, fail the card, and are reported on the card once. The fast path only ever pushes `claude/...` branches; a record naming any other branch is refused and discarded (deterministic `guardrail` failure). The approval is cleared once the PR is open. A rejection fails the card on the cycle that posts the rejection notice; later cycles skip it (no Claude run, no repeated "picked up" notice) until a human replies on the card after the notice; the reply re-opens the card, Claude re-implements with that reply in `{{CARD_COMMENTS}}`, and a new approval is requested.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -254,7 +259,7 @@ QA --> [PR rejected?] --no--> skip
 
 **File:** `sortafit/runners/merge.py` · **Feature doc:** [Merge Runner](features/merge-runner.md)
 
-For each card with an approved PR: applies the `merge:pre-merge` [approval gate](features/approval-gates.md) if configured, merges with `MERGE_STRATEGY`, comments `Merged by Sorta.Fit ...`, clears the card's stored approvals, moves the card to `RUNNER_MERGE_TO`, retargets child PRs in dependency chains, and opens a promotion PR to `GIT_RELEASE_BRANCH` when set. A failed merge is reported on the card once (not every cycle) and the card stays put.
+For each card with an approved PR: applies the `merge:pre-merge` [approval gate](features/approval-gates.md) if configured, merges with `MERGE_STRATEGY`, comments `Merged by Sorta.Fit ...`, clears the card's stored approvals, moves the card to `RUNNER_MERGE_TO`, retargets child PRs in dependency chains, and opens a promotion PR to `GIT_RELEASE_BRANCH` when set. A failed merge is reported on the card once (not every cycle) and the card stays put. A rejected `pre-merge` approval fails the card once (the cycle that posts the rejection notice); after that the card is skipped until a human replies on the card or the rejection is overridden with `sortafit approve`.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -272,12 +277,12 @@ For each card in `RUNNER_DOCUMENTER_FROM` that has not been documented yet:
 
 1. Resolves the target repo, runs the same deterministic-failure guard, write-permission precheck, and dependency checks as the code runner.
 2. Creates `claude/{ISSUE_KEY}-docs-{slug}` (multi-repo: `claude/{repo}/{ISSUE_KEY}-docs-{slug}`) and a worktree, installs dependencies.
-3. Runs Claude with `documenter.md`; Claude creates or updates docs under `{DOCS_DIR}/features/` (organized by feature, not by card) and commits without pushing.
+3. Runs Claude with `documenter.md`; Claude creates or updates docs under `{DOCS_DIR}/features/` (organized by feature, not by card) and commits without pushing. A run stopped by `CLAUDE_TIMEOUT_MINUTES` fails deterministically (`timeout`).
 4. No commits: comments `Sorta.Fit: no documentation changes needed ...` and moves the card.
 5. Otherwise runs the guardrails (deterministic on violation), pushes, opens the docs PR (`Docs PR opened: <url> -- Sorta.Fit <time>`), and moves the card. If the PR cannot be opened the card fails and stays in its lane so the next cycle retries.
 6. Removes the worktree in every case.
 
-**Lanes where documented cards stay.** The default routing keeps cards in the same lane (`RUNNER_DOCUMENTER_FROM == RUNNER_DOCUMENTER_TO`), so documented cards pile up at the front of it. The runner therefore reads its lane through a filter that hides cards already documented (`Docs PR opened` or `no documentation changes needed` on the card). Those card IDs are remembered in `.sorta/documenter-done.json` so later cycles skip them without an API call. Up to 20 pages of `MAX_CARDS_DOCUMENTER` cards are scanned per cycle. Deleting the file is safe; it is rebuilt from the card comments.
+**Lanes where documented cards stay.** The default routing keeps cards in the same lane (`RUNNER_DOCUMENTER_FROM == RUNNER_DOCUMENTER_TO`), so documented cards pile up at the front of it. The runner therefore reads its lane through a filter that hides cards already documented (`Docs PR opened` or `no documentation changes needed` on the card). Those card IDs are remembered in `.sorta/documenter-done.json` so later cycles skip them without an API call. Entries are scoped as `<BOARD_ADAPTER>:<BOARD_PROJECT_KEY>:<issue id>`, so an id remembered for another board or project never hides a card; bare-id entries from older versions are ignored (each such card is re-checked once from its comments) and dropped on the next save. Up to 20 pages of `MAX_CARDS_DOCUMENTER` cards are scanned per cycle. Deleting the file is safe; it is rebuilt from the card comments.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -296,7 +301,7 @@ Like the code runner, the documenter supports [parallel card processing](feature
 
 **File:** `sortafit/runners/release_notes.py` (function `release_notes(since, output_file="", config=None, repo_path="")`)
 
-Not part of the polling loop and does not touch the board. It collects the non-merge commits since a tag, date, or SHA in the target repo (`git log` is bounded by a timeout), asks Claude to group them into New Features / Improvements / Bug Fixes / Breaking Changes, and prints the notes. Claude runs with the BYOK key (`ANTHROPIC_API_KEY`) when one is configured, and `RUNNER_RELEASE_NOTES_AGENT` (or `CLAUDE_AGENT`) as the agent.
+Not part of the polling loop and does not touch the board. It collects the non-merge commits since a tag, date, or SHA in the target repo (`git log` is bounded by a timeout), asks Claude to group them into New Features / Improvements / Bug Fixes / Breaking Changes, and prints the notes. Claude runs with the BYOK key (`ANTHROPIC_API_KEY`) when one is configured, and `RUNNER_RELEASE_NOTES_AGENT` (or `CLAUDE_AGENT`) as the agent. Because it runs in the real target repo (no worktree), it gets the same read-only restrictions as refine/architect/triage/review — no `Write`/`Edit`, no branch- or history-changing git commands — and the `CLAUDE_TIMEOUT_MINUTES` limit.
 
 ```bash
 # Print to the terminal

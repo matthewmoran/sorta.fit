@@ -27,13 +27,19 @@ from sortafit.comment_thread import CommentCollector, last_bot_comment_matches
 from sortafit.deps import has_label_blockers
 from sortafit.events import log_event
 from sortafit.runners.base import BaseRunner, ClaudeRateLimited
-from sortafit.runners.code import fail_worktree_setup
+from sortafit.runners.code import (
+    claude_timed_out,
+    fail_claude_timeout,
+    fail_worktree_setup,
+)
 from sortafit.runner_lib import (
     WorktreeSetupError,
     enforce_diff_limits,
     enforce_protected_paths,
+    fetch_base_branch,
     is_deterministically_blocked,
     missing_write_permissions,
+    repo_git_lock,
     resolve_chain_base,
     resolve_repo_label_and_path,
     setup_worktree,
@@ -143,14 +149,34 @@ class DocumenterRunner(BaseRunner):
     def _done_cache_path(self) -> Path:
         return Path(self.config.sorta_root) / ".sorta" / DONE_CACHE_FILE
 
-    def _load_done(self) -> set[str]:
+    def _done_key(self, issue_id) -> str:
+        """Cache key for an issue id: ``<adapter>:<project key>:<id>``.
+
+        Issue ids are only unique per board/project (Jira ids are numeric,
+        GitHub issue numbers restart per repo), so entries are scoped; an id
+        remembered for another adapter or project never hides a card.
+        """
+        adapter = getattr(self.config, "board_adapter", "") or ""
+        project = getattr(self.config, "board_project_key", "") or ""
+        return f"{adapter}:{project}:{issue_id}"
+
+    def _load_done(self) -> tuple[set[str], bool]:
+        """Scoped entries in the cache file (any adapter/project), plus
+        whether the file held legacy entries that should be dropped.
+
+        Bare ids written before entries were scoped carry no adapter/project,
+        so they are ignored (the card is re-checked once via its comments)
+        and dropped on the next save.
+        """
         try:
             data = json.loads(self._done_cache_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return set()
+            return set(), False
         if not isinstance(data, list):
-            return set()
-        return {str(item) for item in data}
+            return set(), False
+        entries = {str(item) for item in data}
+        scoped = {item for item in entries if ":" in item}
+        return scoped, scoped != entries
 
     def _save_done(self, done: set[str]) -> None:
         path = self._done_cache_path()
@@ -181,7 +207,7 @@ class DocumenterRunner(BaseRunner):
         """
         page_size = max(1, page_size)
         need = page_size * max(1, self.config.max_skip_retries)
-        done = self._load_done()
+        done, had_legacy = self._load_done()
         before = len(done)
         pending: list = []
         offset = 0
@@ -194,16 +220,17 @@ class DocumenterRunner(BaseRunner):
             if not ids:
                 break
             for issue_id in ids:
-                if str(issue_id) in done:
+                key = self._done_key(issue_id)
+                if key in done:
                     continue
                 if self._card_is_documented(adapter, issue_id):
-                    done.add(str(issue_id))
+                    done.add(key)
                     continue
                 pending.append(issue_id)
             if len(pending) >= need or len(ids) < page_size:
                 break
             offset += page_size
-        if len(done) != before:
+        if len(done) != before or had_legacy:
             self._save_done(done)
         return pending
 
@@ -325,13 +352,10 @@ class DocumenterRunner(BaseRunner):
         # Per-card fetch of origin/<base_branch> — runs after the dep
         # gates so cards that get skipped don't pay for a fetch, and
         # against the resolved repo so multi-repo cards refresh the
-        # right remote before ``setup_worktree`` branches off.
+        # right remote before ``setup_worktree`` branches off. Serialized per
+        # repository so parallel workers never collide on the ref update.
         log_info(f"Fetching latest {self.config.git_base_branch}...")
-        fetch_result = subprocess.run(
-            ["git", "-C", repo_root, "fetch", "origin",
-             self.config.git_base_branch],
-            capture_output=True, text=True, encoding="utf-8",
-        )
+        fetch_result = fetch_base_branch(repo_root, self.config.git_base_branch)
         if fetch_result.returncode != 0:
             log_warn(
                 f"Could not fetch origin/{self.config.git_base_branch} "
@@ -445,10 +469,16 @@ class DocumenterRunner(BaseRunner):
                 self._fail_deterministic(issue_key, detail)
             return "failed"
 
+        stderr = get_last_stderr() if rc != 0 else ""
+        if claude_timed_out(rc, stderr):
+            # Killed by CLAUDE_TIMEOUT_MINUTES: the next cycle would hit the
+            # same limit, so park the card until the operator raises it.
+            return fail_claude_timeout(self, issue_key, stderr)
+
         if rc != 0:
             log_error(f"Claude failed for {issue_key}")
             self._last_failure_detail = (
-                get_last_stderr().strip() or f"Claude exited {rc}"
+                (stderr or "").strip() or f"Claude exited {rc}"
             )
             if self.config.dry_run:
                 self._dry_run_log(issue_key, "add_comment",
@@ -500,11 +530,13 @@ class DocumenterRunner(BaseRunner):
         if self._guardrails_block(issue_key, repo_root, f"origin/{effective_base}", branch_name):
             return "failed"
 
-        # Push branch to remote
-        push_result = subprocess.run(
-            ["git", "-C", worktree, "push", "-u", "origin", branch_name],
-            capture_output=True, text=True, encoding="utf-8",
-        )
+        # Push branch to remote (``push -u`` updates the shared
+        # remote-tracking ref and config, so hold the per-repo lock).
+        with repo_git_lock(repo_root):
+            push_result = subprocess.run(
+                ["git", "-C", worktree, "push", "-u", "origin", branch_name],
+                capture_output=True, text=True, encoding="utf-8",
+            )
         if push_result.returncode != 0:
             log_error(f"Failed to push branch {branch_name} for {issue_key}")
             self._last_failure_detail = f"push of {branch_name} failed"

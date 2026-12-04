@@ -12,6 +12,8 @@ replaced, never stacked, and the latest review feedback is handed to Claude.
 """
 from __future__ import annotations
 
+import re
+
 from sortafit.comment_thread import (
     ARCHITECTED_MARKER,
     BOUNCE_PREFIXES,
@@ -25,22 +27,166 @@ from sortafit.utils import log_error, log_info, log_step, log_warn
 ARCH_PLAN_HEADING = "## Architecture Plan (Sorta)"
 NO_REVIEW_FEEDBACK = "None -- this card has not been bounced back from code review."
 
+# Markdown structure used to find a Sorta section's own span.
+_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_HEADING_RE = re.compile(r"^(\s{0,3})(#{1,6})(?=[ \t]|$)")
+_RULE_RE = re.compile(r"^\s{0,3}-{3,}\s*$")
+_SORTA_HEADING_RE = re.compile(r"^\s{0,3}#{1,2}[ \t].*\(Sorta\)\s*$")
+
+# Headings inside a Sorta section are nested at least this deep, so the next
+# ``#``/``##`` heading after the section always belongs to someone else.
+_SECTION_BODY_MIN_LEVEL = 3
+
+
+def _heading_levels(lines: list[str]) -> dict[int, int]:
+    """``{line index: heading level}`` for ATX headings outside code fences."""
+    levels: dict[int, int] = {}
+    fence = ""
+    for i, line in enumerate(lines):
+        fence_match = _FENCE_RE.match(line)
+        if fence:
+            if fence_match and fence_match.group(1)[0] == fence[0] \
+                    and len(fence_match.group(1)) >= len(fence):
+                fence = ""
+            continue
+        if fence_match:
+            fence = fence_match.group(1)
+            continue
+        heading = _HEADING_RE.match(line)
+        if heading:
+            levels[i] = len(heading.group(2))
+    return levels
+
+
+def _nest_headings(content: str) -> str:
+    """Shift ``content``'s headings so the shallowest is level 3.
+
+    Claude's plan/triage output uses ``##`` sub-headings; nesting them under
+    the ``## ... (Sorta)`` heading keeps the section's end unambiguous (the
+    next ``#``/``##`` heading) and is valid markdown structure.
+    """
+    lines = content.split("\n")
+    levels = _heading_levels(lines)
+    if not levels:
+        return content
+    shift = _SECTION_BODY_MIN_LEVEL - min(levels.values())
+    if shift <= 0:
+        return content
+    for i, level in levels.items():
+        new_level = min(6, level + shift)
+        lines[i] = _HEADING_RE.sub(
+            lambda m, n=new_level: f"{m.group(1)}{'#' * n}", lines[i], count=1,
+        )
+    return "\n".join(lines)
+
+
+def _section_span(lines: list[str], heading_idx: int) -> tuple[int, int]:
+    """``(start, end)`` line indexes of the Sorta section at ``heading_idx``.
+
+    The section runs from its heading (and the ``---`` rule Sorta puts in
+    front of it) up to the next ``#``/``##`` heading -- a human's section or
+    another Sorta section, together with a ``---`` rule directly above it --
+    or the end of the text. Sections written before sub-headings were
+    nested start straight with a ``##`` sub-heading; those run to the next
+    Sorta section or ``#`` heading instead (their old extent).
+    """
+    levels = _heading_levels(lines)
+    following = sorted(i for i in levels if i > heading_idx)
+    first_body = next(
+        (i for i in range(heading_idx + 1, len(lines)) if lines[i].strip()), None,
+    )
+    legacy = (
+        first_body is not None
+        and levels.get(first_body, 99) <= 2
+        and not _SORTA_HEADING_RE.match(lines[first_body])
+    )
+
+    end = len(lines)
+    for i in following:
+        if legacy:
+            if levels[i] == 1 or _SORTA_HEADING_RE.match(lines[i]):
+                end = i
+                break
+        elif levels[i] <= 2:
+            end = i
+            break
+
+    if end < len(lines):
+        # A ``---`` rule directly above the next heading belongs to it.
+        j = end - 1
+        while j > heading_idx and not lines[j].strip():
+            j -= 1
+        if j > heading_idx and _RULE_RE.match(lines[j]):
+            end = j
+
+    start = heading_idx
+    j = heading_idx - 1
+    while j >= 0 and not lines[j].strip():
+        j -= 1
+    if j >= 0 and _RULE_RE.match(lines[j]):
+        start = j
+    return start, end
+
 
 def with_sorta_section(description: str, heading: str, content: str) -> str:
     """Return ``description`` with its Sorta-owned section set to ``content``.
 
-    The section starts at ``heading`` (plus the ``---`` rule Sorta puts in
-    front of it) and runs to the end of the description, because Sorta
-    always appends it last. An existing section is replaced; otherwise the
+    The section is ``---`` + ``heading`` + ``content`` (whose own headings
+    are nested below the Sorta heading). An existing section is replaced in
+    place -- only its own span (see ``_section_span``), so another Sorta
+    section or a human's ``#``/``##`` section after it is kept. Otherwise the
     section is appended.
     """
     base = description or ""
-    idx = base.find(heading)
-    if idx != -1:
-        base = base[:idx].rstrip()
-        if base.endswith("---"):
-            base = base[:-3].rstrip()
-    return f"{base}\n\n---\n{heading}\n{content}"
+    body = _nest_headings(content or "")
+    section = f"---\n{heading}\n{body}"
+    lines = base.split("\n")
+    levels = _heading_levels(lines)
+    heading_idx = next(
+        (i for i in sorted(levels) if lines[i].strip() == heading.strip()), None,
+    )
+    if heading_idx is None:
+        before, after = base.rstrip(), ""
+    else:
+        start, end = _section_span(lines, heading_idx)
+        before = "\n".join(lines[:start]).rstrip()
+        after = "\n".join(lines[end:]).strip("\n")
+    parts = [before] if before else []
+    parts.append(section)
+    if after.strip():
+        parts.append(after)
+    return "\n\n".join(parts)
+
+
+def retry_stranded_transition(runner: BaseRunner, issue_key: str, verb: str) -> str:
+    """Finish an already-done card that is still in the runner's source lane.
+
+    The description/comment were written on an earlier cycle but the move to
+    ``RUNNER_<NAME>_TO`` failed (``runner_transition`` raises), so the
+    "already done" guard would otherwise skip the card forever. Retries just
+    the transition -- no Claude run. Returns ``"success"`` / ``"failed"``, or
+    ``"skipped"`` when there is nothing to retry: no target lane, a target
+    equal to the source lane, or no ``TRANSITION_TO_<id>`` mapping (the card
+    is meant to stay put).
+    """
+    target = runner.to_status
+    if not target or target == runner.from_status:
+        return "skipped"
+    safe_status = re.sub(r"[^a-zA-Z0-9_]", "_", target)
+    transitions = getattr(runner.config, "adapter_transitions", None) or {}
+    if not transitions.get(f"TRANSITION_TO_{safe_status}"):
+        return "skipped"
+    log_info(
+        f"{issue_key} was already {verb} but is still in its source lane; "
+        f"retrying the move to {target} (no Claude run)."
+    )
+    try:
+        runner._transition(issue_key, verb)
+    except Exception as exc:  # noqa: BLE001 — reported as a card failure
+        runner._last_failure_category = "transition"
+        runner._last_failure_detail = f"transition to {target} failed: {exc}"
+        return "failed"
+    return "success"
 
 
 def fresh_description(adapter, issue_key: str, fallback: str) -> str:
@@ -90,11 +236,13 @@ class ArchitectRunner(BaseRunner):
             and already_done(full_comments, ARCHITECTED_MARKER,
                              reopen_prefixes=BOUNCE_PREFIXES)
         ):
-            log_info(
-                f"Skipping {issue_key}: already architected and nothing new since "
-                f"(add a comment, e.g. a `---` note, to re-plan)."
-            )
-            return "skipped"
+            outcome = retry_stranded_transition(self, issue_key, "architected")
+            if outcome == "skipped":
+                log_info(
+                    f"Skipping {issue_key}: already architected and nothing new "
+                    f"since (add a comment, e.g. a `---` note, to re-plan)."
+                )
+            return outcome
 
         # Dependency check
         if self._check_dependencies(issue_key):
