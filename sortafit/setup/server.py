@@ -3,6 +3,12 @@
 Zero-dependency Python HTTP server (stdlib only) that serves the setup wizard
 SPA and provides JSON API endpoints for config management, board connection
 testing, and board discovery.
+
+The server binds to loopback only and additionally rejects any request whose
+``Host`` header is not a loopback name (DNS-rebinding defence). Pages that
+carry the session token are sent with anti-framing / no-sniff / no-store
+headers, secrets are never returned by ``/api/load-config``, and in
+dashboard-only mode only the read-only dashboard endpoints are registered.
 """
 import collections
 import http.server
@@ -16,10 +22,11 @@ import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse, urlencode
+from urllib.parse import quote, unquote, urlparse, urlencode
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
@@ -27,6 +34,7 @@ from sortafit.dashboard_view import (
     derive_dashboard_state as _derive_dashboard_state,
     tail_jsonl as _tail_jsonl,
 )
+from sortafit.utils import configure_utf8_stdio
 
 
 # ── MIME types ──────────────────────────────────────────────────────────
@@ -125,11 +133,39 @@ def _open_browser(url: str) -> None:
         pass  # User can open manually
 
 
-def _quote_env_value(v: str) -> str:
-    """Quote a value if it contains whitespace, #, or =."""
-    if re.search(r"[\s#=]", str(v)):
-        return f'"{v}"'
-    return str(v)
+# Characters a single-line ``KEY=value`` entry cannot hold. A line break would
+# start a new assignment (e.g. ``SETUP_CMD``, which the runner executes).
+_FORBIDDEN_VALUE_CHARS = ("\r", "\n", "\x00")
+
+# Values containing any of these are written quoted.
+_ENV_VALUE_NEEDS_QUOTES = re.compile(r"""[\s#="'`$\\]""")
+
+
+def _has_forbidden_chars(text: str) -> bool:
+    """True if ``text`` contains a line break or NUL character."""
+    return any(ch in text for ch in _FORBIDDEN_VALUE_CHARS)
+
+
+def _quote_env_value(v) -> str:
+    """Render ``v`` for a ``KEY=value`` line so it parses back unchanged.
+
+    The runtime parser (``sortafit.config.parse_env_file``) removes one pair
+    of outer quotes and treats `` # ...`` after a closing quote as a comment,
+    so a quoted value is only safe if it has no inner ``<quote><space>#``.
+    Double quotes are preferred, single quotes are the fallback.
+
+    Raises ``ValueError`` for values containing CR, LF or NUL (they would
+    inject extra assignments) or that no quoting can represent.
+    """
+    text = str(v)
+    if _has_forbidden_chars(text):
+        raise ValueError("contains a line break or NUL character")
+    if not text or not _ENV_VALUE_NEEDS_QUOTES.search(text):
+        return text
+    for quote_char in ('"', "'"):
+        if not re.search(re.escape(quote_char) + r"\s+#", text):
+            return f"{quote_char}{text}{quote_char}"
+    raise ValueError("cannot be stored: it contains both '\" #' and \"' #\"")
 
 
 def _safe_int(val, default: int, lo: int = 0, hi: int = 500) -> int:
@@ -143,69 +179,201 @@ def _safe_int(val, default: int, lo: int = 0, hi: int = 500) -> int:
 # ── .env parsing (standalone — avoids circular import risk) ─────────────
 
 def _parse_env_file(path: Path) -> dict[str, str]:
-    """Parse a .env file into a dict. Matches bash loader behavior."""
-    env: dict[str, str] = {}
+    """Parse a .env file into a dict ({} if it doesn't exist).
+
+    Uses the runtime parser so the wizard reads exactly what the runner
+    reads (quotes, inline comments, BOM, CRLF).
+    """
     if not path.exists():
-        return env
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        key, sep, value = line.partition("=")
-        if not sep:
-            continue
-        key = key.strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-            value = value[1:-1]
-        elif len(value) >= 2 and value[0] == "'" and value[-1] == "'":
-            value = value[1:-1]
-        env[key] = value
-    return env
+        return {}
+    from sortafit.config import parse_env_file
+    return parse_env_file(path)
 
 
 def _parse_adapter_config(config_path: Path) -> tuple[list[dict], list[dict]]:
-    """Parse adapter .config.sh for STATUS_* and TRANSITION_TO_* entries."""
+    """Parse adapter .config.sh for STATUS_* and TRANSITION_TO_* entries.
+
+    Same assignment syntax as .env, parsed by the same runtime parser.
+    Returns ids exactly as written (sanitized); see ``_load_board_statuses``
+    for the real board ids.
+    """
     statuses: list[dict] = []
     transitions: list[dict] = []
-    if not config_path.exists():
-        return statuses, transitions
-    for line in config_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    for key, value in _parse_env_file(config_path).items():
+        if not value:
             continue
-        m = re.match(r'^STATUS_([^=]+)=["\']?(.+?)["\']?$', line)
-        if m:
-            statuses.append({"id": m.group(1), "name": m.group(2)})
-            continue
-        m = re.match(r"^TRANSITION_TO_([^=]+)=(.+)$", line)
-        if m:
-            transitions.append({"statusId": m.group(1), "transitionId": m.group(2)})
+        if key.startswith("STATUS_") and len(key) > len("STATUS_"):
+            statuses.append({"id": key[len("STATUS_"):], "name": value})
+        elif key.startswith("TRANSITION_TO_") and len(key) > len("TRANSITION_TO_"):
+            transitions.append({
+                "statusId": key[len("TRANSITION_TO_"):],
+                "transitionId": value,
+            })
     return statuses, transitions
+
+
+# Adapter names become part of a file path (adapters/<name>.config.sh).
+_ADAPTER_NAME_RE = re.compile(r"[a-z][a-z0-9-]*")
+
+
+def _sanitize_status_id(status_id: str) -> str:
+    """Map a board status id to its adapter-config key suffix.
+
+    Mirrors the wizard JS and ``runner_lib`` (``TRANSITION_TO_<safe id>``):
+    every character outside ``[A-Za-z0-9_]`` becomes ``_``.
+    """
+    return re.sub(r"[^a-zA-Z0-9_]", "_", status_id)
+
+
+def _load_board_statuses(
+    sorta_root: Path, env: dict[str, str],
+) -> tuple[list[dict], list[dict]]:
+    """Read the adapter config and restore the real board status ids.
+
+    The adapter config is keyed by *sanitized* ids (``STATUS_status_todo``),
+    while lane routing in ``.env`` holds the real ids (``status:todo`` for a
+    GitHub label, a hyphenated UUID for Linear). The real id is recovered
+    from transition values (GitHub/Linear store the real id there) and from
+    the lane-routing values themselves, so a reload hands the wizard the same
+    ids it saved. Jira's numeric ids are unaffected.
+    """
+    adapter = env.get("BOARD_ADAPTER", "jira") or "jira"
+    if not _ADAPTER_NAME_RE.fullmatch(adapter):
+        return [], []
+    statuses, transitions = _parse_adapter_config(
+        sorta_root / "adapters" / f"{adapter}.config.sh",
+    )
+
+    known = {s["id"] for s in statuses} | {t["statusId"] for t in transitions}
+    real_ids: dict[str, str] = {}
+
+    def consider(candidate: str) -> None:
+        candidate = candidate.strip()
+        if not candidate:
+            return
+        key = _sanitize_status_id(candidate)
+        if key != candidate and key in known:
+            real_ids.setdefault(key, candidate)
+
+    for t in transitions:
+        consider(t["transitionId"])
+    for key, value in env.items():
+        if key.startswith("RUNNER_") and not key.endswith(("_AGENT", "_FILTER_TYPE")):
+            consider(value)
+    for part in env.get("DEPS_DONE_STATUSES", "").split(","):
+        consider(part)
+
+    statuses = [
+        {"id": real_ids.get(s["id"], s["id"]), "name": s["name"]} for s in statuses
+    ]
+    transitions = [
+        {
+            "statusId": real_ids.get(t["statusId"], t["statusId"]),
+            "transitionId": t["transitionId"],
+        }
+        for t in transitions
+    ]
+    return statuses, transitions
+
+
+# ── Secrets ─────────────────────────────────────────────────────────────
+
+# Stand-in returned by /api/load-config for every saved secret. Sending it
+# back (to save-config, test-connection, discover-board or
+# test-anthropic-key) means "use the value already saved in .env".
+SECRET_MASK = "__SORTAFIT_SAVED_SECRET__"
+
+SECRET_ENV_KEYS = frozenset({
+    "BOARD_API_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "SLACK_WEBHOOK_URL",
+    "TEAMS_WEBHOOK_URL",
+    "SORTA_TEAM_SERVER_TOKEN",
+    "CLOUD_COMPANION_TOKEN",
+})
+
+# Catch-all for secrets added later (e.g. TEAM_SERVER_TOKENS). Paths such as
+# GH_APP_PRIVATE_KEY_PATH are not secrets and stay visible.
+_SECRET_KEY_PATTERN = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|WEBHOOK")
+
+
+def _is_secret_key(key: str) -> bool:
+    """True if the .env value for ``key`` must never leave the server."""
+    return key in SECRET_ENV_KEYS or bool(_SECRET_KEY_PATTERN.search(key))
+
+
+def _mask_secrets(env: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Replace every non-empty secret value with :data:`SECRET_MASK`."""
+    masked: dict[str, str] = {}
+    masked_keys: list[str] = []
+    for key, value in env.items():
+        if value and _is_secret_key(key):
+            masked[key] = SECRET_MASK
+            masked_keys.append(key)
+        else:
+            masked[key] = value
+    return masked, sorted(masked_keys)
+
+
+def _resolve_secret(value, env_key: str, sorta_root: Path) -> str:
+    """Return ``value``, or the saved ``env_key`` from .env if it is the mask."""
+    text = "" if value is None else str(value)
+    if text == SECRET_MASK:
+        return _parse_env_file(sorta_root / ".env").get(env_key, "")
+    return text
 
 
 # ── Runner process management ───────────────────────────────────────────
 
+# The runner launched by "Start Runner". Liveness comes from the Popen
+# handle (``poll()``), never from the PID: a PID can be reused on Windows and
+# an exited child still has one on POSIX. Guarded by ``_runner_lock`` because
+# the server handles requests on multiple threads.
 _runner_process: subprocess.Popen | None = None
-_runner_pid: int | None = None
+_runner_lock = threading.Lock()
 
 
-def _is_process_running(pid: int | None) -> bool:
-    """Check if a process with the given PID is still running."""
-    if pid is None:
+def _runner_alive_locked() -> bool:
+    """True if the tracked runner is still running. Caller holds the lock.
+
+    Forgets (and thereby reaps) a runner that has exited.
+    """
+    global _runner_process
+    proc = _runner_process
+    if proc is None:
         return False
-    try:
-        if platform.system() == "Windows":
-            result = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}"],
-                capture_output=True, text=True, encoding="utf-8",
-            )
-            return str(pid) in result.stdout
-        else:
-            os.kill(pid, 0)
-            return True
-    except (OSError, ProcessLookupError):
-        return False
+    if proc.poll() is None:
+        return True
+    _runner_process = None
+    return False
+
+
+def _runner_status() -> tuple[bool, int | None]:
+    """Return ``(running, pid)`` for the tracked runner."""
+    with _runner_lock:
+        if _runner_alive_locked():
+            return True, _runner_process.pid
+        return False, None
+
+
+def _stop_runner_process(timeout: float = 10.0) -> bool:
+    """Terminate the tracked runner and wait for it to exit.
+
+    Returns True if a running runner was stopped, False if none was running.
+    """
+    global _runner_process
+    with _runner_lock:
+        if not _runner_alive_locked():
+            return False
+        proc = _runner_process
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        _runner_process = None
+        return True
 
 
 # ── Multi-repo helpers (SF-40) ─────────────────────────────────────────
@@ -312,17 +480,21 @@ def _parse_target_repos(raw: str) -> list[dict]:
 # ── API Handlers ────────────────────────────────────────────────────────
 
 def _handle_load_config(body: dict, sorta_root: Path) -> tuple[int, dict]:
-    """GET /api/load-config — read .env and adapter config."""
-    env_path = sorta_root / ".env"
-    env = _parse_env_file(env_path)
+    """POST /api/load-config — read .env and adapter config.
 
-    adapter = env.get("BOARD_ADAPTER", "jira")
-    config_path = sorta_root / "adapters" / f"{adapter}.config.sh"
-    statuses, transitions = _parse_adapter_config(config_path)
+    Secret values are replaced with :data:`SECRET_MASK` (listed in
+    ``maskedKeys``); the wizard sends the mask back to mean "keep the saved
+    value". Status ids are returned as the real board ids.
+    """
+    env = _parse_env_file(sorta_root / ".env")
+    statuses, transitions = _load_board_statuses(sorta_root, env)
+    masked_env, masked_keys = _mask_secrets(env)
 
     return 200, {
         "success": True,
-        "env": env,
+        "env": masked_env,
+        "secretMask": SECRET_MASK,
+        "maskedKeys": masked_keys,
         "statuses": statuses,
         "transitions": transitions,
     }
@@ -521,11 +693,14 @@ def _handle_check_dependencies(body: dict, sorta_root: Path) -> tuple[int, dict]
 
 
 def _handle_test_connection(body: dict, sorta_root: Path) -> tuple[int, dict]:
-    """POST /api/test-connection — verify board credentials."""
+    """POST /api/test-connection — verify board credentials.
+
+    A ``token`` equal to :data:`SECRET_MASK` means "the token saved in .env".
+    """
     adapter = body.get("adapter", "")
     domain = body.get("domain", "")
     email = body.get("email", "")
-    token = body.get("token", "")
+    token = _resolve_secret(body.get("token", ""), "BOARD_API_TOKEN", sorta_root)
     project_key = body.get("projectKey", "")
 
     if not adapter or not domain or (not token and adapter != "github-issues"):
@@ -635,9 +810,12 @@ def _handle_test_anthropic_key(body: dict, sorta_root: Path) -> tuple[int, dict]
 
     Delegates to sortafit.byok.validate_anthropic_key so the wizard and the
     polling loop share identical validation logic.  The key is never echoed
-    back in the response or logged.
+    back in the response or logged. :data:`SECRET_MASK` means "the key saved
+    in .env".
     """
     api_key = body.get("apiKey", "")
+    if isinstance(api_key, str):
+        api_key = _resolve_secret(api_key, "ANTHROPIC_API_KEY", sorta_root)
     if not isinstance(api_key, str) or not api_key.strip():
         return 200, {"success": False, "message": "API key is empty"}
 
@@ -657,12 +835,24 @@ def _handle_test_anthropic_key(body: dict, sorta_root: Path) -> tuple[int, dict]
         return 200, {"success": False, "message": "Validation request failed"}
 
 
+# Safety caps for discovery loops (far above any real board).
+_JIRA_MAX_STATUS_PROBES = 200
+_GITHUB_LABELS_PER_PAGE = 100
+_GITHUB_MAX_LABEL_PAGES = 50
+
+
 def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
-    """POST /api/discover-board — fetch statuses and transitions from the board."""
+    """POST /api/discover-board — fetch statuses and transitions from the board.
+
+    Successful responses carry a ``warnings`` list (possibly empty) for
+    anything discovery could not find, e.g. a Jira status no issue can
+    currently transition into. A ``token`` equal to :data:`SECRET_MASK`
+    means "the token saved in .env".
+    """
     adapter = body.get("adapter", "")
     domain = body.get("domain", "")
     email = body.get("email", "")
-    token = body.get("token", "")
+    token = _resolve_secret(body.get("token", ""), "BOARD_API_TOKEN", sorta_root)
     project_key = body.get("projectKey", "")
 
     if not adapter or not domain or not project_key or (not token and adapter != "github-issues"):
@@ -681,7 +871,6 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
 
         try:
             # 1. Fetch project statuses
-            from urllib.parse import quote
             status_code, status_data = _https_request(
                 "GET", domain,
                 f"/rest/api/3/project/{quote(project_key, safe='')}/statuses",
@@ -703,9 +892,14 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
                         status_map[s["id"]] = {"id": s["id"], "name": s["name"]}
             statuses = list(status_map.values())
 
-            # 2. Fetch transitions by finding issues in each status
+            # 2. Discover transitions. Jira only lists the transitions available
+            # to a specific issue, so probe one issue in every status (not just
+            # the first few) and record each target status it can move to.
+            # Stop early once every status has a known way in.
             transition_map: dict[str, dict] = {}
-            for status_entry in statuses[:10]:
+            for status_entry in statuses[:_JIRA_MAX_STATUS_PROBES]:
+                if all(s["id"] in transition_map for s in statuses):
+                    break
                 try:
                     search_payload = json.dumps({
                         "jql": f"project={project_key} AND status={status_entry['id']} ORDER BY rank ASC",
@@ -719,39 +913,49 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
                         },
                         body=search_payload,
                     )
-                    if (
-                        s_code == 200
-                        and isinstance(s_data, dict)
-                        and s_data.get("issues")
-                        and len(s_data["issues"]) > 0
-                    ):
-                        issue_id = s_data["issues"][0]["id"]
-                        # Get issue key
-                        i_code, i_data = _https_request(
-                            "GET", domain, f"/rest/api/3/issue/{issue_id}",
-                            headers=jira_headers,
-                        )
-                        issue_key = i_data.get("key", issue_id) if i_code == 200 and isinstance(i_data, dict) else issue_id
-                        # Get transitions
-                        t_code, t_data = _https_request(
-                            "GET", domain, f"/rest/api/3/issue/{issue_key}/transitions",
-                            headers=jira_headers,
-                        )
-                        if t_code == 200 and isinstance(t_data, dict):
-                            for t in t_data.get("transitions", []):
-                                to_id = t.get("to", {}).get("id") if t.get("to") else None
-                                if to_id and to_id not in transition_map:
-                                    transition_map[to_id] = {
-                                        "id": t["id"],
-                                        "name": t["name"],
-                                        "toName": t.get("to", {}).get("name", "unknown"),
-                                        "toId": to_id,
-                                    }
+                    issues = s_data.get("issues") if s_code == 200 and isinstance(s_data, dict) else None
+                    if not issues:
+                        continue  # No issue sits in this status
+                    issue_ref = issues[0].get("key") or issues[0].get("id")
+                    if not issue_ref:
+                        continue
+                    # The transitions endpoint accepts an issue id or key.
+                    t_code, t_data = _https_request(
+                        "GET", domain,
+                        f"/rest/api/3/issue/{quote(str(issue_ref), safe='')}/transitions",
+                        headers=jira_headers,
+                    )
+                    if t_code == 200 and isinstance(t_data, dict):
+                        for t in t_data.get("transitions", []):
+                            to_id = t.get("to", {}).get("id") if t.get("to") else None
+                            if to_id and to_id not in transition_map:
+                                transition_map[to_id] = {
+                                    "id": t["id"],
+                                    "name": t["name"],
+                                    "toName": t.get("to", {}).get("name", "unknown"),
+                                    "toId": to_id,
+                                }
                 except Exception:
                     continue  # Next status
 
             transitions = list(transition_map.values())
-            return 200, {"success": True, "statuses": statuses, "transitions": transitions}
+            warnings: list[str] = []
+            unreachable = [s["name"] for s in statuses if s["id"] not in transition_map]
+            if unreachable:
+                warnings.append(
+                    "Couldn't discover how to move cards into: "
+                    + ", ".join(unreachable)
+                    + ". Jira only reports transitions from an existing issue, so a "
+                    "status that no current issue can move into is missed. Runners "
+                    "can't move cards into these lanes until it is discovered: put an "
+                    "issue in a status that leads there and run Discover Board again."
+                )
+            return 200, {
+                "success": True,
+                "statuses": statuses,
+                "transitions": transitions,
+                "warnings": warnings,
+            }
 
         except Exception as e:
             return 200, {"success": False, "message": f"Discovery failed: {e}"}
@@ -759,9 +963,11 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
     elif adapter == "linear":
         linear_host = domain or "api.linear.app"
         try:
+            # Connections default to 50 nodes; ask for more so large
+            # workflows are not truncated.
             team_query = (
                 "query($teamKey: String!) { teams(filter: { key: { eq: $teamKey } }) "
-                "{ nodes { id states { nodes { id name type } } } } }"
+                "{ nodes { id states(first: 250) { nodes { id name type } } } } }"
             )
             payload = json.dumps({
                 "query": team_query,
@@ -791,7 +997,12 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
                 {"id": s["id"], "name": s["name"], "toName": s["name"], "toId": s["id"]}
                 for s in states
             ]
-            return 200, {"success": True, "statuses": statuses, "transitions": transitions}
+            return 200, {
+                "success": True,
+                "statuses": statuses,
+                "transitions": transitions,
+                "warnings": [],
+            }
         except Exception as e:
             return 200, {"success": False, "message": f"Discovery failed: {e}"}
 
@@ -808,19 +1019,37 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
             gh_headers["Authorization"] = f"token {token}"
 
         try:
-            status_code, data = _https_request(
-                "GET", gh_host,
-                f"{gh_prefix}/repos/{project_key}/labels?per_page=100",
-                headers=gh_headers,
-            )
-            if status_code != 200:
-                msg = data.get("message", "") if isinstance(data, dict) else ""
-                if not msg:
-                    msg = f"HTTP {status_code}"
-                return 200, {"success": False, "message": f"Discovery failed: {msg}"}
+            # Labels are paginated; read every page so status labels beyond
+            # the first 100 are not silently dropped.
+            labels: list = []
+            warnings: list[str] = []
+            for page in range(1, _GITHUB_MAX_LABEL_PAGES + 1):
+                status_code, data = _https_request(
+                    "GET", gh_host,
+                    f"{gh_prefix}/repos/{project_key}/labels"
+                    f"?per_page={_GITHUB_LABELS_PER_PAGE}&page={page}",
+                    headers=gh_headers,
+                )
+                if status_code != 200:
+                    if page == 1:
+                        msg = data.get("message", "") if isinstance(data, dict) else ""
+                        if not msg:
+                            msg = f"HTTP {status_code}"
+                        return 200, {"success": False, "message": f"Discovery failed: {msg}"}
+                    warnings.append(
+                        f"Stopped reading labels at page {page} (HTTP {status_code}); "
+                        "some status labels may be missing."
+                    )
+                    break
+                batch = data if isinstance(data, list) else []
+                labels.extend(batch)
+                if len(batch) < _GITHUB_LABELS_PER_PAGE:
+                    break
 
-            labels = data if isinstance(data, list) else []
-            status_labels = [l for l in labels if l.get("name", "").startswith("status:")]
+            status_labels = [
+                l for l in labels
+                if isinstance(l, dict) and l.get("name", "").startswith("status:")
+            ]
 
             if not status_labels:
                 return 200, {
@@ -845,7 +1074,12 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
                 }
                 for l in status_labels
             ]
-            return 200, {"success": True, "statuses": statuses, "transitions": transitions}
+            return 200, {
+                "success": True,
+                "statuses": statuses,
+                "transitions": transitions,
+                "warnings": warnings,
+            }
         except Exception as e:
             return 200, {"success": False, "message": f"Discovery failed: {e}"}
 
@@ -853,18 +1087,142 @@ def _handle_discover_board(body: dict, sorta_root: Path) -> tuple[int, dict]:
         return 400, {"success": False, "message": f'Adapter "{adapter}" is not yet supported for discovery'}
 
 
+# .env keys: UPPERCASE letters, digits, underscores (matched with fullmatch so
+# a trailing newline cannot slip through ``$``).
+_ENV_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+
+# Adapter config keys: STATUS_<id> / TRANSITION_TO_<id>, where <id> is the
+# sanitized board id (lowercase is common: GitHub labels, Linear UUIDs).
+_ADAPTER_CONFIG_KEY_RE = re.compile(r"(?:STATUS|TRANSITION_TO)_[A-Za-z0-9_]+")
+
+# Settings that must be whole numbers / non-negative decimals.
+_INT_ENV_KEYS = frozenset({
+    "POLL_INTERVAL_ACTIVE",
+    "POLL_INTERVAL_IDLE",
+    "MAX_CONCURRENT_CARDS",
+    "MAX_BOUNCES",
+    "BYOK_BUDGET_ALERT_PCT",
+})
+_DECIMAL_ENV_KEYS = frozenset({"BYOK_BUDGET_USD_MONTHLY"})
+
+
+def _is_int_env_key(key: str) -> bool:
+    """True for settings that must hold a whole number."""
+    return key in _INT_ENV_KEYS or key.startswith("MAX_CARDS_")
+
+
+def _coerce_payload_value(key: str, value) -> tuple[str | None, str]:
+    """Turn a JSON scalar into the string written to disk."""
+    if value is None:
+        return "", ""
+    if isinstance(value, bool):
+        return ("true" if value else "false"), ""
+    if isinstance(value, (int, float, str)):
+        return str(value), ""
+    return None, f"Value for {key} must be a string"
+
+
+def _validate_env_payload(
+    raw_env: dict, existing: dict[str, str],
+) -> tuple[dict[str, str] | None, str]:
+    """Validate the wizard's env payload. Returns ``(cleaned, error)``.
+
+    Rejects malformed keys, values with line breaks/NUL and non-numeric
+    numeric settings. A value equal to :data:`SECRET_MASK` is replaced with
+    the value already saved in .env (or empty if there is none).
+    """
+    cleaned: dict[str, str] = {}
+    for key, value in raw_env.items():
+        if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
+            return None, (
+                f"Invalid setting name {key!r}: use UPPERCASE letters, digits "
+                "and underscores"
+            )
+        text, error = _coerce_payload_value(key, value)
+        if error:
+            return None, error
+        if text == SECRET_MASK:
+            text = existing.get(key, "")
+        if _has_forbidden_chars(text):
+            return None, (
+                f"Value for {key} contains a line break or NUL character, "
+                "which a .env file cannot hold"
+            )
+        stripped = text.strip()
+        if stripped and _is_int_env_key(key):
+            if not re.fullmatch(r"[0-9]+", stripped):
+                return None, f"{key} must be a whole number (got {text!r})"
+            text = stripped
+        elif stripped and key in _DECIMAL_ENV_KEYS:
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", stripped):
+                return None, f"{key} must be a non-negative number (got {text!r})"
+            text = stripped
+        try:
+            _quote_env_value(text)
+        except ValueError as exc:
+            return None, f"Value for {key} {exc}"
+        cleaned[key] = text
+    return cleaned, ""
+
+
+def _validate_adapter_config(raw: dict) -> tuple[list[tuple[str, str]] | None, str]:
+    """Validate ``adapterConfig`` entries. Returns ``(entries, error)``."""
+    entries: list[tuple[str, str]] = []
+    for key, value in raw.items():
+        if not isinstance(key, str) or not _ADAPTER_CONFIG_KEY_RE.fullmatch(key):
+            return None, (
+                f"Invalid adapter config key {key!r}: expected STATUS_<id> or "
+                "TRANSITION_TO_<id> using letters, digits and underscores"
+            )
+        text, error = _coerce_payload_value(key, value)
+        if error:
+            return None, error
+        try:
+            _quote_env_value(text)
+        except ValueError as exc:
+            return None, f"Value for {key} {exc}"
+        entries.append((key, text))
+    return entries, ""
+
+
 def _handle_save_config(body: dict, sorta_root: Path) -> tuple[int, dict]:
-    """POST /api/save-config — write .env and adapter config files."""
-    env = body.get("env", {})
-    adapter_config = body.get("adapterConfig", {})
+    """POST /api/save-config — write .env and adapter config files.
+
+    Everything is validated before anything is written: keys must be
+    ``UPPERCASE_WITH_UNDERSCORES`` (adapter config: ``STATUS_*`` /
+    ``TRANSITION_TO_*``), values may not contain line breaks or NUL, and
+    numeric settings must be numbers — so a payload cannot smuggle an extra
+    assignment (such as ``SETUP_CMD``) into either file. Values are quoted
+    so they read back unchanged. :data:`SECRET_MASK` keeps the saved secret,
+    and template settings the payload leaves out keep their current value.
+    """
+    raw_env = body.get("env", {})
+    raw_adapter_config = body.get("adapterConfig") or {}
     adapter = body.get("adapter", "")
 
-    if not env or not adapter:
+    if not raw_env or not adapter:
         return 400, {"success": False, "message": "Missing required fields: env, adapter"}
+    if not isinstance(raw_env, dict) or not isinstance(raw_adapter_config, dict):
+        return 400, {
+            "success": False,
+            "message": "env and adapterConfig must be JSON objects",
+        }
 
     # Validate adapter name to prevent path traversal
-    if not re.match(r"^[a-z][a-z0-9-]*$", adapter):
+    if not isinstance(adapter, str) or not _ADAPTER_NAME_RE.fullmatch(adapter):
         return 400, {"success": False, "message": "Invalid adapter name"}
+
+    from sortafit.config import parse_env_file
+
+    env_path = sorta_root / ".env"
+    existing = parse_env_file(env_path) if env_path.exists() else {}
+
+    env, error = _validate_env_payload(raw_env, existing)
+    if error:
+        return 400, {"success": False, "message": error}
+    adapter_entries, error = _validate_adapter_config(raw_adapter_config)
+    if error:
+        return 400, {"success": False, "message": error}
 
     # ── Multi-repo registry validation ─────────────────────────────────
     # Validate the registry up front so a malformed payload never lands
@@ -921,8 +1279,13 @@ def _handle_save_config(body: dict, sorta_root: Path) -> tuple[int, dict]:
             "message": "DEFAULT_REPO is set but TARGET_REPOS is empty",
         }
 
+    def v(key: str, default: str = "") -> str:
+        """Payload value, else the value already in .env, else ``default``."""
+        if key in env:
+            return env[key]
+        return existing.get(key, default)
+
     try:
-        e = env
         q = _quote_env_value
         today = date.today().isoformat()
 
@@ -934,18 +1297,18 @@ def _handle_save_config(body: dict, sorta_root: Path) -> tuple[int, dict]:
 # Board Connection
 # =============================================================================
 
-BOARD_ADAPTER={q(e.get('BOARD_ADAPTER', ''))}
-BOARD_DOMAIN={q(e.get('BOARD_DOMAIN', ''))}
-BOARD_API_TOKEN={q(e.get('BOARD_API_TOKEN', ''))}
-BOARD_PROJECT_KEY={q(e.get('BOARD_PROJECT_KEY', ''))}
-BOARD_EMAIL={q(e.get('BOARD_EMAIL', ''))}
+BOARD_ADAPTER={q(v('BOARD_ADAPTER'))}
+BOARD_DOMAIN={q(v('BOARD_DOMAIN'))}
+BOARD_API_TOKEN={q(v('BOARD_API_TOKEN'))}
+BOARD_PROJECT_KEY={q(v('BOARD_PROJECT_KEY'))}
+BOARD_EMAIL={q(v('BOARD_EMAIL'))}
 
 # =============================================================================
 # Target Repository
 # =============================================================================
 
 # Absolute path to the repository sorta.fit operates on
-{('TARGET_REPO=' + q(e['TARGET_REPO'])) if e.get('TARGET_REPO') else '# TARGET_REPO='}
+{('TARGET_REPO=' + q(v('TARGET_REPO'))) if v('TARGET_REPO') else '# TARGET_REPO='}
 
 # =============================================================================
 # Multi-Repo Registry
@@ -960,39 +1323,42 @@ BOARD_EMAIL={q(e.get('BOARD_EMAIL', ''))}
 # Git
 # =============================================================================
 
-GIT_BASE_BRANCH={q(e.get('GIT_BASE_BRANCH', 'main'))}
-GIT_RELEASE_BRANCH={q(e.get('GIT_RELEASE_BRANCH', ''))}
+GIT_BASE_BRANCH={q(v('GIT_BASE_BRANCH', 'main'))}
+GIT_RELEASE_BRANCH={q(v('GIT_RELEASE_BRANCH'))}
 
 # =============================================================================
 # Runner Behavior
 # =============================================================================
 
-# Seconds between polling cycles
-POLL_INTERVAL={e.get('POLL_INTERVAL', '3600')}
+# Seconds to wait after a cycle that found work / found nothing
+POLL_INTERVAL_ACTIVE={q(v('POLL_INTERVAL_ACTIVE', '300'))}
+POLL_INTERVAL_IDLE={q(v('POLL_INTERVAL_IDLE', '900'))}
+# POLL_INTERVAL=  (legacy single interval, superseded by the two settings above)
 
 # Maximum cards per cycle for each runner
-MAX_CARDS_REFINE={e.get('MAX_CARDS_REFINE', '5')}
-MAX_CARDS_ARCHITECT={e.get('MAX_CARDS_ARCHITECT', '5')}
-MAX_CARDS_CODE={e.get('MAX_CARDS_CODE', '2')}
-MAX_CARDS_REVIEW={e.get('MAX_CARDS_REVIEW', '10')}
-MAX_CARDS_TRIAGE={e.get('MAX_CARDS_TRIAGE', '5')}
-MAX_CARDS_BOUNCE={e.get('MAX_CARDS_BOUNCE', '10')}
-MAX_CARDS_MERGE={e.get('MAX_CARDS_MERGE', '10')}
+MAX_CARDS_REFINE={q(v('MAX_CARDS_REFINE', '5'))}
+MAX_CARDS_ARCHITECT={q(v('MAX_CARDS_ARCHITECT', '5'))}
+MAX_CARDS_CODE={q(v('MAX_CARDS_CODE', '2'))}
+MAX_CARDS_REVIEW={q(v('MAX_CARDS_REVIEW', '10'))}
+MAX_CARDS_TRIAGE={q(v('MAX_CARDS_TRIAGE', '5'))}
+MAX_CARDS_BOUNCE={q(v('MAX_CARDS_BOUNCE', '10'))}
+MAX_CARDS_MERGE={q(v('MAX_CARDS_MERGE', '10'))}
+MAX_CARDS_DOCUMENTER={q(v('MAX_CARDS_DOCUMENTER', '5'))}
 
 # Parallel card processing (cards processed concurrently by worktree runners)
-MAX_CONCURRENT_CARDS={e.get('MAX_CONCURRENT_CARDS', '1')}
+MAX_CONCURRENT_CARDS={q(v('MAX_CONCURRENT_CARDS', '1'))}
 
 # Merge strategy: merge, squash, or rebase
-MERGE_STRATEGY={e.get('MERGE_STRATEGY', 'merge')}
+MERGE_STRATEGY={q(v('MERGE_STRATEGY', 'merge'))}
 
 # Comma-separated list of runners to run
-RUNNERS_ENABLED={e.get('RUNNERS_ENABLED', 'refine,code')}
+RUNNERS_ENABLED={q(v('RUNNERS_ENABLED', 'refine,code'))}
 
 # =============================================================================
 # Claude Agent Configuration
 # =============================================================================
 
-CLAUDE_AGENT={e.get('CLAUDE_AGENT', '')}
+CLAUDE_AGENT={q(v('CLAUDE_AGENT'))}
 
 # =============================================================================
 # BYOK -- Claude API Key (optional)
@@ -1000,54 +1366,59 @@ CLAUDE_AGENT={e.get('CLAUDE_AGENT', '')}
 
 # When set, sorta.fit authenticates the Claude CLI using this API key
 # instead of the user's Claude Code subscription. Never commit this value.
-ANTHROPIC_API_KEY={q(e.get('ANTHROPIC_API_KEY', ''))}
+ANTHROPIC_API_KEY={q(v('ANTHROPIC_API_KEY'))}
+
+# Monthly spend budget in USD for API-key usage (0 disables budget alerts)
+BYOK_BUDGET_USD_MONTHLY={q(v('BYOK_BUDGET_USD_MONTHLY', '0'))}
+# Alert once this percentage of the monthly budget has been spent
+BYOK_BUDGET_ALERT_PCT={q(v('BYOK_BUDGET_ALERT_PCT', '80'))}
 
 # =============================================================================
 # Runner Lane Routing (status IDs from your board)
 # =============================================================================
 
-RUNNER_REFINE_FROM={e.get('RUNNER_REFINE_FROM', '')}
-RUNNER_REFINE_TO={e.get('RUNNER_REFINE_TO', '')}
-RUNNER_REFINE_AGENT={e.get('RUNNER_REFINE_AGENT', '')}
+RUNNER_REFINE_FROM={q(v('RUNNER_REFINE_FROM'))}
+RUNNER_REFINE_TO={q(v('RUNNER_REFINE_TO'))}
+RUNNER_REFINE_AGENT={q(v('RUNNER_REFINE_AGENT'))}
 
-RUNNER_ARCHITECT_FROM={e.get('RUNNER_ARCHITECT_FROM', '')}
-RUNNER_ARCHITECT_TO={e.get('RUNNER_ARCHITECT_TO', '')}
-RUNNER_ARCHITECT_AGENT={e.get('RUNNER_ARCHITECT_AGENT', '')}
+RUNNER_ARCHITECT_FROM={q(v('RUNNER_ARCHITECT_FROM'))}
+RUNNER_ARCHITECT_TO={q(v('RUNNER_ARCHITECT_TO'))}
+RUNNER_ARCHITECT_AGENT={q(v('RUNNER_ARCHITECT_AGENT'))}
 
-RUNNER_CODE_FROM={e.get('RUNNER_CODE_FROM', '')}
-RUNNER_CODE_TO={e.get('RUNNER_CODE_TO', '')}
-RUNNER_CODE_AGENT={e.get('RUNNER_CODE_AGENT', '')}
+RUNNER_CODE_FROM={q(v('RUNNER_CODE_FROM'))}
+RUNNER_CODE_TO={q(v('RUNNER_CODE_TO'))}
+RUNNER_CODE_AGENT={q(v('RUNNER_CODE_AGENT'))}
 
-RUNNER_REVIEW_FROM={e.get('RUNNER_REVIEW_FROM', '')}
-RUNNER_REVIEW_TO={e.get('RUNNER_REVIEW_TO', '')}
-RUNNER_REVIEW_AGENT={e.get('RUNNER_REVIEW_AGENT', '')}
+RUNNER_REVIEW_FROM={q(v('RUNNER_REVIEW_FROM'))}
+RUNNER_REVIEW_TO={q(v('RUNNER_REVIEW_TO'))}
+RUNNER_REVIEW_AGENT={q(v('RUNNER_REVIEW_AGENT'))}
 
-RUNNER_TRIAGE_FROM={e.get('RUNNER_TRIAGE_FROM', '')}
-RUNNER_TRIAGE_TO={e.get('RUNNER_TRIAGE_TO', '')}
-RUNNER_TRIAGE_AGENT={e.get('RUNNER_TRIAGE_AGENT', '')}
+RUNNER_TRIAGE_FROM={q(v('RUNNER_TRIAGE_FROM'))}
+RUNNER_TRIAGE_TO={q(v('RUNNER_TRIAGE_TO'))}
+RUNNER_TRIAGE_AGENT={q(v('RUNNER_TRIAGE_AGENT'))}
 
-RUNNER_BOUNCE_FROM={e.get('RUNNER_BOUNCE_FROM', '')}
-RUNNER_BOUNCE_TO={e.get('RUNNER_BOUNCE_TO', '')}
+RUNNER_BOUNCE_FROM={q(v('RUNNER_BOUNCE_FROM'))}
+RUNNER_BOUNCE_TO={q(v('RUNNER_BOUNCE_TO'))}
 
-RUNNER_MERGE_FROM={e.get('RUNNER_MERGE_FROM', '')}
-RUNNER_MERGE_TO={e.get('RUNNER_MERGE_TO', '')}
+RUNNER_MERGE_FROM={q(v('RUNNER_MERGE_FROM'))}
+RUNNER_MERGE_TO={q(v('RUNNER_MERGE_TO'))}
 
-RUNNER_DOCUMENTER_FROM={e.get('RUNNER_DOCUMENTER_FROM', '')}
-RUNNER_DOCUMENTER_TO={e.get('RUNNER_DOCUMENTER_TO', '')}
-RUNNER_DOCUMENTER_AGENT={e.get('RUNNER_DOCUMENTER_AGENT', '')}
+RUNNER_DOCUMENTER_FROM={q(v('RUNNER_DOCUMENTER_FROM'))}
+RUNNER_DOCUMENTER_TO={q(v('RUNNER_DOCUMENTER_TO'))}
+RUNNER_DOCUMENTER_AGENT={q(v('RUNNER_DOCUMENTER_AGENT'))}
 
-MAX_BOUNCES={e.get('MAX_BOUNCES', '3')}
+MAX_BOUNCES={q(v('MAX_BOUNCES', '3'))}
 
-RUNNER_REVIEW_TO_REJECTED={e.get('RUNNER_REVIEW_TO_REJECTED', '')}
+RUNNER_REVIEW_TO_REJECTED={q(v('RUNNER_REVIEW_TO_REJECTED'))}
 
 # =============================================================================
 # Dependency Detection
 # =============================================================================
 
-DEPS_CHECK_ENABLED={e.get('DEPS_CHECK_ENABLED', 'false')}
-DEPS_DONE_STATUSES={e.get('DEPS_DONE_STATUSES', '')}
-DEPS_COMMENT_MODE={e.get('DEPS_COMMENT_MODE', 'first')}
-DEPS_CHECK_PARENTS={e.get('DEPS_CHECK_PARENTS', 'false')}
+DEPS_CHECK_ENABLED={q(v('DEPS_CHECK_ENABLED', 'false'))}
+DEPS_DONE_STATUSES={q(v('DEPS_DONE_STATUSES'))}
+DEPS_COMMENT_MODE={q(v('DEPS_COMMENT_MODE', 'first'))}
+DEPS_CHECK_PARENTS={q(v('DEPS_CHECK_PARENTS', 'false'))}
 """
 
         # Preserve keys from existing .env that the wizard doesn't manage.
@@ -1055,7 +1426,6 @@ DEPS_CHECK_PARENTS={e.get('DEPS_CHECK_PARENTS', 'false')}
         # so that an empty wizard payload (e.g. an empty TARGET_REPOS)
         # truly drops the value instead of leaking it back through the
         # "preserved keys" pass at the bottom.
-        env_path = sorta_root / ".env"
         managed_keys = set()
         for line in env_content.splitlines():
             stripped = line.strip()
@@ -1065,20 +1435,18 @@ DEPS_CHECK_PARENTS={e.get('DEPS_CHECK_PARENTS', 'false')}
                 placeholder = stripped.lstrip("#").strip()
                 if "=" in placeholder:
                     key = placeholder.split("=", 1)[0].strip()
-                    if key and re.match(r"^[A-Z][A-Z0-9_]*$", key):
+                    if key and _ENV_KEY_RE.fullmatch(key):
                         managed_keys.add(key)
                 continue
             key = stripped.split("=", 1)[0].strip()
             if key:
                 managed_keys.add(key)
 
-        preserved_lines = []
-        if env_path.exists():
-            from sortafit.config import parse_env_file
-            existing = parse_env_file(env_path)
-            for key, value in existing.items():
-                if key not in managed_keys:
-                    preserved_lines.append(f"{key}={_quote_env_value(value)}")
+        preserved_lines = [
+            f"{key}={_quote_env_value(value)}"
+            for key, value in existing.items()
+            if key not in managed_keys
+        ]
 
         if preserved_lines:
             env_content += "\n# =============================================================================\n"
@@ -1089,17 +1457,15 @@ DEPS_CHECK_PARENTS={e.get('DEPS_CHECK_PARENTS', 'false')}
         env_path.write_text(env_content, encoding="utf-8")
 
         # Write adapter config if provided
-        if adapter_config:
+        if adapter_entries:
             status_entries = []
             trans_entries = []
-            for key, value in adapter_config.items():
-                formatted = f"{key}={_quote_env_value(str(value))}"
+            for key, value in adapter_entries:
+                formatted = f"{key}={_quote_env_value(value)}"
                 if key.startswith("STATUS_"):
                     status_entries.append(formatted)
-                elif key.startswith("TRANSITION_TO_"):
-                    trans_entries.append(formatted)
                 else:
-                    status_entries.append(formatted)
+                    trans_entries.append(formatted)
 
             config_lines = [
                 "#!/usr/bin/env bash",
@@ -1117,55 +1483,62 @@ DEPS_CHECK_PARENTS={e.get('DEPS_CHECK_PARENTS', 'false')}
             config_path = sorta_root / "adapters" / f"{adapter}.config.sh"
             config_path.write_text("\n".join(config_lines), encoding="utf-8")
 
-        return 200, {"success": True, "message": "Configuration saved"}
+        response: dict = {"success": True, "message": "Configuration saved"}
+        ignored = sorted(k for k in env if k not in managed_keys)
+        if ignored:
+            response["warning"] = (
+                "These settings are not managed by the wizard and were not saved: "
+                + ", ".join(ignored)
+            )
+        return 200, response
     except Exception as e:
         return 500, {"success": False, "message": f"Failed to save config: {e}"}
 
 
 def _handle_start_runner(body: dict, sorta_root: Path) -> tuple[int, dict]:
-    """POST /api/start-runner — start the polling loop."""
-    global _runner_process, _runner_pid
+    """POST /api/start-runner — start the polling loop.
 
-    if _runner_pid and _is_process_running(_runner_pid):
-        return 200, {"success": True, "pid": _runner_pid, "message": "Runner is already active"}
+    The runner's stdout/stderr go to ``runner.log``; the server's own handle
+    on that file is closed as soon as the child has inherited it. The child
+    runs with ``PYTHONIOENCODING=utf-8`` because Claude output (emoji,
+    arrows) would otherwise crash logging when stdout is a file on Windows.
+    """
+    global _runner_process
 
-    try:
-        cwd = str(sorta_root)
+    with _runner_lock:
+        if _runner_alive_locked():
+            return 200, {
+                "success": True,
+                "pid": _runner_process.pid,
+                "message": "Runner is already active",
+            }
 
-        # Find Python executable
-        python_cmd = sys.executable or "python"
+        try:
+            python_cmd = sys.executable or "python"
+            child_env = dict(os.environ)
+            child_env["PYTHONIOENCODING"] = "utf-8"
 
-        log_path = sorta_root / "runner.log"
-        log_fd = open(log_path, "a")  # noqa: SIM115
-
-        _runner_process = subprocess.Popen(
-            [python_cmd, "-m", "sortafit"],
-            cwd=cwd,
-            stdout=log_fd,
-            stderr=log_fd,
-            stdin=subprocess.DEVNULL,
-        )
-
-        _runner_pid = _runner_process.pid
-        return 200, {"success": True, "pid": _runner_pid}
-    except Exception as e:
-        return 500, {"success": False, "message": f"Failed to start runner: {e}"}
+            log_path = sorta_root / "runner.log"
+            with open(log_path, "ab") as log_fd:
+                proc = subprocess.Popen(
+                    [python_cmd, "-m", "sortafit"],
+                    cwd=str(sorta_root),
+                    stdout=log_fd,
+                    stderr=log_fd,
+                    stdin=subprocess.DEVNULL,
+                    env=child_env,
+                )
+            _runner_process = proc
+            return 200, {"success": True, "pid": proc.pid}
+        except Exception as e:
+            return 500, {"success": False, "message": f"Failed to start runner: {e}"}
 
 
 def _handle_stop_runner(body: dict, sorta_root: Path) -> tuple[int, dict]:
     """POST /api/stop-runner — stop the polling loop."""
-    global _runner_process, _runner_pid
-
-    if not _runner_pid or not _is_process_running(_runner_pid):
-        _runner_process = None
-        _runner_pid = None
-        return 200, {"success": True, "message": "Runner is not active"}
-
     try:
-        if _runner_process:
-            _runner_process.terminate()
-        _runner_process = None
-        _runner_pid = None
+        if not _stop_runner_process():
+            return 200, {"success": True, "message": "Runner is not active"}
         return 200, {"success": True, "message": "Runner stopped"}
     except Exception as e:
         return 500, {"success": False, "message": f"Failed to stop runner: {e}"}
@@ -1173,13 +1546,8 @@ def _handle_stop_runner(body: dict, sorta_root: Path) -> tuple[int, dict]:
 
 def _handle_runner_status(body: dict, sorta_root: Path) -> tuple[int, dict]:
     """POST /api/runner-status — check if the runner is running."""
-    global _runner_process, _runner_pid
-
-    running = _is_process_running(_runner_pid)
-    if not running:
-        _runner_process = None
-        _runner_pid = None
-    return 200, {"running": running, "pid": _runner_pid}
+    running, pid = _runner_status()
+    return 200, {"running": running, "pid": pid}
 
 
 def _handle_logs(body: dict, sorta_root: Path) -> tuple[int, dict]:
@@ -1238,19 +1606,15 @@ def _handle_dashboard(body: dict, sorta_root: Path) -> tuple[int, dict]:
     dashboard = _derive_dashboard_state(events, sorta_root)
 
     # Runner process status
-    running = _is_process_running(_runner_pid)
-    if not running:
-        global _runner_process
-        _runner_process = None
+    running, pid = _runner_status()
 
     # Enabled runners and lane routing from .env
     env_path = sorta_root / ".env"
     env = _parse_env_file(env_path)
-    adapter = env.get("BOARD_ADAPTER", "jira")
 
-    # Resolve status IDs to names via adapter config
-    config_path = sorta_root / "adapters" / f"{adapter}.config.sh"
-    statuses_list, _ = _parse_adapter_config(config_path)
+    # Resolve status IDs to names via adapter config (real board ids, so
+    # GitHub labels / Linear UUIDs in RUNNER_*_FROM resolve too)
+    statuses_list, _ = _load_board_statuses(sorta_root, env)
     status_names: dict[str, str] = {s["id"]: s["name"] for s in statuses_list}
 
     runners_enabled_str = env.get("RUNNERS_ENABLED", "")
@@ -1272,7 +1636,7 @@ def _handle_dashboard(body: dict, sorta_root: Path) -> tuple[int, dict]:
 
     return 200, {
         "running": running,
-        "pid": _runner_pid if running else None,
+        "pid": pid,
         "rate_limited": dashboard["rate_limited"],
         "last_poll_time": dashboard["last_poll_time"],
         "active_runner": dashboard["active_runner"],
@@ -2412,13 +2776,21 @@ def _handle_byok_usage(body: dict, sorta_root: Path) -> tuple[int, dict]:
 
     Loads config per request. Returns 403 when
     ``byok_usage_tracking_enabled`` is False
-    (``BYOK_USAGE_TRACKING_ENABLED=false`` in .env).
+    (``BYOK_USAGE_TRACKING_ENABLED=false`` in .env). Before Sorta.Fit is
+    configured (no or incomplete .env) it returns 200 with
+    ``configured: false`` and empty rollups, so a fresh install's dashboard
+    makes no failing request; the dashboard keeps the tab hidden.
     """
     try:
         from sortafit.config import load_config
         cfg = load_config(sorta_root=sorta_root)
-    except Exception as exc:
-        return 500, {"success": False, "error": f"Failed to load config: {exc}"}
+    except Exception:
+        return 200, {
+            "success": True,
+            "configured": False,
+            "message": "Sorta.Fit is not configured yet — run the setup wizard.",
+            **_derive_byok_usage_state([], None),
+        }
 
     if not getattr(cfg, "byok_usage_tracking_enabled", False):
         return 403, {
@@ -2429,7 +2801,7 @@ def _handle_byok_usage(body: dict, sorta_root: Path) -> tuple[int, dict]:
     events_path = sorta_root / ".sorta" / "events.jsonl"
     events = _tail_jsonl(events_path, max_lines=5000)
     state = _derive_byok_usage_state(events, cfg)
-    return 200, {"success": True, **state}
+    return 200, {"success": True, "configured": True, **state}
 
 
 # ── Route table ─────────────────────────────────────────────────────────
@@ -2455,8 +2827,94 @@ API_ROUTES = {
     "/api/byok-usage": _handle_byok_usage,
 }
 
+# Dashboard-only mode (``sortafit --dashboard``) serves just the read-only
+# endpoints setup/dashboard.html calls — no config reads/writes, no runner
+# control, no outbound validation calls.
+DASHBOARD_API_ROUTES = {
+    route: API_ROUTES[route]
+    for route in (
+        "/api/dashboard",
+        "/api/events",
+        "/api/logs",
+        "/api/analytics",
+        "/api/team-analytics",
+        "/api/byok-usage",
+        "/api/prompt-history",
+        "/api/prompt-version",
+    )
+}
+
 
 # ── HTTP Handler ────────────────────────────────────────────────────────
+
+# Host names a browser uses for this loopback-only server. Anything else is
+# a DNS-rebinding attempt (attacker domain resolving to 127.0.0.1).
+_ALLOWED_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "[::1]"})
+
+# Request bodies above this are refused with 413.
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+# How much of an oversized body is read and discarded so the 413 reply can
+# be delivered (closing a socket with unread data resets it on Windows).
+_MAX_DISCARD_BYTES = 8 * 1024 * 1024
+
+# Sent with the pages that carry the session token. Inline <script>/<style>
+# and inline handlers stay allowed (the pages are self-contained); framing,
+# plugins, <base> and cross-origin fetches are not.
+_CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+
+
+def _host_header_allowed(host_header: str | None, server_port: int) -> bool:
+    """True if ``host_header`` names this loopback server.
+
+    Accepts ``localhost``, ``127.0.0.1`` and ``[::1]``, with no port or with
+    the server's own port.
+    """
+    if not host_header:
+        return False
+    host = host_header.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        if end == -1:
+            return False
+        name, rest = host[: end + 1], host[end + 1:]
+    else:
+        name, sep, port = host.partition(":")
+        rest = sep + port
+    if name not in _ALLOWED_HOSTNAMES:
+        return False
+    if not rest:
+        return True
+    if not rest.startswith(":") or not re.fullmatch(r"[0-9]{1,5}", rest[1:]):
+        return False
+    return int(rest[1:]) == server_port
+
+
+def _parse_json_object(raw: bytes) -> tuple[dict | None, str]:
+    """Parse a request body as a JSON object. Empty body -> ``{}``."""
+    if not raw.strip():
+        return {}, ""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "Request body is not valid JSON"
+    if not isinstance(data, dict):
+        return None, "Request body must be a JSON object"
+    return data, ""
+
+
+class _RequestAborted(Exception):
+    """The client stalled or disconnected while sending the request body."""
+
 
 class SetupHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler for the setup wizard."""
@@ -2467,22 +2925,90 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
     session_token: str = ""
     dashboard_only: bool = False
 
+    # Socket timeout so a stalled client can't pin a worker thread forever.
+    timeout = 60
+
     def log_message(self, format: str, *args: object) -> None:
         """Cleaner log output."""
         sys.stderr.write(f"[Setup] {args[0]}\n")
+
+    def _api_routes(self) -> dict:
+        return DASHBOARD_API_ROUTES if self.dashboard_only else API_ROUTES
+
+    def _host_ok(self) -> bool:
+        """DNS-rebinding guard: exactly one Host header, naming loopback."""
+        hosts = self.headers.get_all("Host") or []
+        return len(hosts) == 1 and _host_header_allowed(
+            hosts[0], self.server.server_address[1],
+        )
+
+    def _send_common_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+
+    def _send_page_security_headers(self) -> None:
+        self.send_header("Content-Security-Policy", _CONTENT_SECURITY_POLICY)
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+
+    def _write_body(self, body: bytes) -> None:
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Client went away
 
     def _send_json(self, data: dict, status: int = 200) -> None:
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._send_common_headers()
         self.end_headers()
-        self.wfile.write(body)
+        self._write_body(body)
 
-    def _read_body(self) -> dict:
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
-        return json.loads(raw) if raw else {}
+    def _read_request_body(self) -> tuple[bytes, tuple[int, str] | None]:
+        """Read the whole request body before any reply is sent.
+
+        Replying without consuming the body makes Windows reset the
+        connection, so the client may never see the response. Returns
+        ``(raw, None)`` or ``(b"", (status, message))`` for a body that must
+        be refused; raises :class:`_RequestAborted` if the client stalls or
+        disconnects mid-body.
+        """
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            self.close_connection = True
+            return b"", (411, "Chunked request bodies are not supported; send Content-Length")
+
+        raw_length = (self.headers.get("Content-Length") or "").strip()
+        if not raw_length:
+            return b"", None
+        if not re.fullmatch(r"[0-9]+", raw_length):
+            self.close_connection = True
+            return b"", (400, "Invalid Content-Length header")
+        length = int(raw_length)
+
+        try:
+            if length > MAX_REQUEST_BODY_BYTES:
+                remaining = length
+                discarded = 0
+                while remaining > 0 and discarded < _MAX_DISCARD_BYTES:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    discarded += len(chunk)
+                if remaining > 0:
+                    self.close_connection = True
+                return b"", (
+                    413,
+                    f"Request body too large (limit {MAX_REQUEST_BODY_BYTES} bytes)",
+                )
+            raw = self.rfile.read(length) if length else b""
+        except (TimeoutError, OSError) as exc:
+            raise _RequestAborted() from exc
+        if len(raw) < length:
+            raise _RequestAborted()
+        return raw, None
 
     def _require_auth(self) -> bool:
         """Validate X-Session-Token header (constant-time comparison)."""
@@ -2491,11 +3017,15 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
             return False
         return secrets.compare_digest(token, self.session_token)
 
-    def _serve_index_html(self) -> None:
-        """Serve index.html with session token injected."""
-        html_path = self.setup_dir / "index.html"
+    def _serve_token_page(self, filename: str) -> None:
+        """Serve an HTML page with the session token injected.
+
+        The token makes these pages sensitive: they may not be framed
+        (clickjacking), sniffed, cached or leak a Referer.
+        """
+        html_path = self.setup_dir / filename
         if not html_path.exists():
-            self._send_json({"error": "index.html not found"}, 500)
+            self._send_json({"error": f"{filename} not found"}, 500)
             return
 
         html = html_path.read_text(encoding="utf-8")
@@ -2505,25 +3035,18 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._send_common_headers()
+        self._send_page_security_headers()
         self.end_headers()
-        self.wfile.write(body)
+        self._write_body(body)
+
+    def _serve_index_html(self) -> None:
+        """Serve index.html with session token injected."""
+        self._serve_token_page("index.html")
 
     def _serve_dashboard_html(self) -> None:
         """Serve dashboard.html with session token injected."""
-        html_path = self.setup_dir / "dashboard.html"
-        if not html_path.exists():
-            self._send_json({"error": "dashboard.html not found"}, 500)
-            return
-
-        html = html_path.read_text(encoding="utf-8")
-        injected = html.replace("{{SESSION_TOKEN}}", self.session_token)
-        body = injected.encode("utf-8")
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._serve_token_page("dashboard.html")
 
     def _serve_static(self, file_path: Path) -> None:
         """Serve a static file with appropriate content type."""
@@ -2538,18 +3061,39 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self._send_common_headers()
+        if content_type.startswith("text/html"):
+            self._send_page_security_headers()
         self.end_headers()
-        self.wfile.write(body)
+        self._write_body(body)
+
+    def _reject_host(self) -> None:
+        self._send_json({"error": "Forbidden: unexpected Host header"}, 403)
 
     def do_OPTIONS(self) -> None:
-        """Handle CORS preflight."""
+        """Handle CORS preflight (no CORS headers: cross-origin calls stay blocked)."""
+        if not self._host_ok():
+            self._reject_host()
+            return
         self.send_response(204)
+        self._send_common_headers()
         self.end_headers()
 
     def do_GET(self) -> None:
         """Handle GET requests — static files only."""
+        if not self._host_ok():
+            self._reject_host()
+            return
+
         parsed = urlparse(self.path)
         pathname = parsed.path
+
+        # Refuse any ``..`` segment (plain or percent-encoded, / or \) before
+        # routing, so no route ever sees a traversal path.
+        segments = unquote(pathname).replace("\\", "/").split("/")
+        if ".." in segments:
+            self._send_json({"error": "Forbidden"}, 403)
+            return
 
         if pathname.startswith("/api/"):
             self._send_json({"error": "Method not allowed — use POST"}, 405)
@@ -2560,6 +3104,7 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
             if self.dashboard_only:
                 self.send_response(302)
                 self.send_header("Location", "/dashboard")
+                self._send_common_headers()
                 self.end_headers()
                 return
             self._serve_index_html()
@@ -2584,7 +3129,26 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
         self._serve_static(file_path)
 
     def do_POST(self) -> None:
-        """Handle POST requests — API endpoints."""
+        """Handle POST requests — API endpoints.
+
+        The body is read (bounded) before any reply so every response —
+        including 401/403/404 — reaches the client.
+        """
+        try:
+            raw, body_error = self._read_request_body()
+        except _RequestAborted:
+            self.close_connection = True
+            return
+
+        if not self._host_ok():
+            self._reject_host()
+            return
+
+        if body_error:
+            status, message = body_error
+            self._send_json({"error": message}, status)
+            return
+
         parsed = urlparse(self.path)
         pathname = parsed.path
 
@@ -2597,18 +3161,35 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
             self._send_json({"error": "Unauthorized — provide X-Session-Token header"}, 401)
             return
 
-        handler = API_ROUTES.get(pathname)
+        handler = self._api_routes().get(pathname)
         if not handler:
             self._send_json({"error": f"Unknown API endpoint: {pathname}"}, 404)
             return
 
+        body, parse_error = _parse_json_object(raw)
+        if parse_error:
+            self._send_json({"error": parse_error}, 400)
+            return
+
         try:
-            body = self._read_body()
             status, data = handler(body, self.sorta_root)
             self._send_json(data, status)
         except Exception as e:
             sys.stderr.write(f"[Setup] Error in {pathname}: {e}\n")
             self._send_json({"error": str(e)}, 500)
+
+
+class _SetupHTTPServer(http.server.ThreadingHTTPServer):
+    """Threaded server: a slow board-discovery call must not block the
+    dashboard poll or Stop Runner. Worker threads are daemons so Ctrl+C
+    never hangs on an in-flight request."""
+
+    daemon_threads = True
+
+
+def create_server(address: tuple[str, int]) -> http.server.ThreadingHTTPServer:
+    """Create the (threaded) setup/dashboard server bound to ``address``."""
+    return _SetupHTTPServer(address, SetupHandler)
 
 
 # ── Server entry point ─────────────────────────────────────────────────
@@ -2617,9 +3198,14 @@ def main(dashboard_only: bool = False) -> None:
     """Start the setup wizard HTTP server.
 
     Args:
-        dashboard_only: When True, serves only the dashboard and API routes
-                        (no setup wizard). Used by ``sortafit --dashboard``.
+        dashboard_only: When True, serves only the dashboard page and its
+                        read-only API routes (no setup wizard, no config or
+                        runner-control endpoints). Used by ``sortafit --dashboard``.
     """
+    # The ``sortafit-setup`` entry point lands here directly; make stdout and
+    # stderr UTF-8 before anything prints (Windows defaults to cp1252).
+    configure_utf8_stdio()
+
     port = int(os.environ.get("SETUP_PORT", "3456"))
 
     # Determine paths — sorta_root is the project root (parent of sortafit/)
@@ -2656,7 +3242,7 @@ def main(dashboard_only: bool = False) -> None:
     SetupHandler.dashboard_only = dashboard_only
 
     try:
-        server = http.server.HTTPServer(("127.0.0.1", port), SetupHandler)
+        server = create_server(("127.0.0.1", port))
     except OSError as e:
         if e.errno == 10048 or "Address already in use" in str(e):  # EADDRINUSE
             print(f"\nERROR: Port {port} is already in use.", file=sys.stderr)
@@ -2692,12 +3278,10 @@ def main(dashboard_only: bool = False) -> None:
         print("\nShutting down...")
         server.server_close()
         # Stop runner if running
-        if _runner_pid and _is_process_running(_runner_pid):
-            try:
-                if _runner_process:
-                    _runner_process.terminate()
-            except Exception:
-                pass
+        try:
+            _stop_runner_process()
+        except Exception:
+            pass
         sys.exit(0)
 
 

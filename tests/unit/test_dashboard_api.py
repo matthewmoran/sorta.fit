@@ -328,11 +328,14 @@ class TestHandleEvents:
         assert data["total"] == 0
 
     def test_limit_capped_at_max(self, tmp_path):
-        events = [_make_event("cycle_started", cycle_id=f"c-{i}") for i in range(10)]
+        # More events than the 500 cap so the cap (not the data) limits the page.
+        events = [_make_event("cycle_started", cycle_id=f"c-{i}") for i in range(600)]
         self._write_events(tmp_path, events)
         status, data = _handle_events({"limit": 9999}, tmp_path)
         assert status == 200
-        assert len(data["events"]) == 10
+        assert data["limit"] == 500
+        assert len(data["events"]) == 500
+        assert data["total"] == 600
 
 
 # ── _compute_analytics ───────────────────────────────────────────────
@@ -748,17 +751,38 @@ class TestHandleAnalytics:
         assert journey["card_key"] == "SF-42"
         assert journey["total_events"] == 2
 
-    def test_cycle_limit_clamping(self, tmp_path):
-        events = [
-            _make_ts_event("cycle_started", "2026-04-10T10:00:00Z", cycle_id="c-1"),
-            _make_ts_event("cycle_completed", "2026-04-10T10:00:30Z", cycle_id="c-1", outcome="completed"),
-        ]
-        self._write_events(tmp_path, events)
-        status, data = _handle_analytics({"cycle_limit": 5000}, tmp_path)
-        assert status == 200
+    def test_cycle_limit_clamping(self, tmp_path, monkeypatch):
+        import sortafit.setup.server as server_mod
 
+        events = []
+        for i in range(3):
+            events.append(_make_ts_event(
+                "cycle_started", f"2026-04-10T1{i}:00:00Z", cycle_id=f"c-{i}",
+            ))
+            events.append(_make_ts_event(
+                "cycle_completed", f"2026-04-10T1{i}:00:30Z", cycle_id=f"c-{i}",
+                outcome="completed",
+            ))
+        self._write_events(tmp_path, events)
+
+        # Below the floor: clamped to 1, so only the newest cycle is counted.
         status, data = _handle_analytics({"cycle_limit": -5}, tmp_path)
         assert status == 200
+        assert data["analytics"]["cycle_efficiency"]["total_cycles"] == 1
+
+        # Above the ceiling: the computation receives the 1000 maximum.
+        seen = []
+        real_compute = server_mod._compute_analytics
+
+        def spy(events, card_key="", cycle_limit=100):
+            seen.append(cycle_limit)
+            return real_compute(events, card_key=card_key, cycle_limit=cycle_limit)
+
+        monkeypatch.setattr(server_mod, "_compute_analytics", spy)
+        status, data = _handle_analytics({"cycle_limit": 5000}, tmp_path)
+        assert status == 200
+        assert seen == [1000]
+        assert data["analytics"]["cycle_efficiency"]["total_cycles"] == 3
 
     def test_missing_events_file(self, tmp_path):
         status, data = _handle_analytics({}, tmp_path)
@@ -973,12 +997,30 @@ class TestHandleByokUsage:
         status, data = _handle_byok_usage({}, tmp_path)
         assert status == 200
         assert data["success"] is True
+        assert data["configured"] is True
         assert "total_spend_usd" in data
         assert "cost_per_card" in data
         assert "cost_per_runner" in data
         assert "daily_totals" in data
         assert "weekly_totals" in data
         assert "budget" in data
+
+    def test_fresh_install_without_config_is_a_clean_200(self, tmp_path):
+        """A new user's dashboard must not log a failed request (was a 500)."""
+        status, data = _handle_byok_usage({}, tmp_path)
+        assert status == 200
+        assert data["success"] is True
+        assert data["configured"] is False
+        assert data["total_spend_usd"] == 0.0
+        assert data["cost_per_card"] == []
+        assert data["cost_per_runner"] == {}
+        assert data["budget"]["alert_state"] == "disabled"
+
+    def test_dashboard_page_hides_tab_when_not_configured(self):
+        html = (
+            Path(__file__).resolve().parents[2] / "setup" / "dashboard.html"
+        ).read_text(encoding="utf-8")
+        assert "configured === false" in html
 
 
 # ── _compute_team_analytics (SF-50) ────────────────────────────────────

@@ -357,11 +357,14 @@ class TestHandleEventsEnhanced:
         assert data["total"] == 0
 
     def test_limit_capped_at_max(self, tmp_path):
-        events = [_make_event("cycle_started", cycle_id=f"c-{i}") for i in range(10)]
+        # More events than the 500 cap so the cap (not the data) limits the page.
+        events = [_make_event("cycle_started", cycle_id=f"c-{i}") for i in range(600)]
         _write_events(tmp_path, events)
         status, data = _handle_events({"limit": 9999}, tmp_path)
         assert status == 200
-        assert len(data["events"]) == 10
+        assert data["limit"] == 500
+        assert len(data["events"]) == 500
+        assert data["total"] == 600
 
     def test_truncated_flag_in_response(self, tmp_path):
         events = [

@@ -13,19 +13,19 @@
 }
 
 :root {
-  --bg: #0d1117;
-  --card: #161b22;
-  --border: #30363d;
-  --text: #e6edf3;
-  --text-muted: #8b949e;
-  --accent: #58a6ff;
-  --accent-hover: #79b8ff;
+  --bg: #0a0a0b;
+  --card: #141416;
+  --border: #2a2a2e;
+  --text: #e4e4e7;
+  --text-muted: #a1a1aa;
+  --accent: #a78bfa;
+  --accent-hover: #c4b5fd;
   --success: #3fb950;
   --error: #f85149;
   --warning: #d29922;
-  --hover-bg: #1c2129;
-  --input-bg: #0d1117;
-  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  --hover-bg: #1c1c20;
+  --input-bg: #0a0a0b;
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
 }
 
 body {
@@ -243,7 +243,7 @@ h1 {
 }
 
 .badge-runner {
-  background: rgba(88, 166, 255, 0.15);
+  background: rgba(167, 139, 250, 0.15);
   color: var(--accent);
 }
 
@@ -286,7 +286,7 @@ h1 {
 .event-data-expanded {
   display: none;
   padding: 8px 12px 8px 24px;
-  background: #0d1117;
+  background: var(--bg);
   border-bottom: 1px solid var(--border);
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
   font-size: 0.8rem;
@@ -569,7 +569,7 @@ h1 {
 </head>
 <body>
 <div class="container">
-  <h1>Sorta.Fit Dashboard</h1>
+  <h1>sorta<span style="color:var(--accent)">.fit</span> dashboard</h1>
   <p class="subtitle">Runner status and automation overview</p>
 
   <div class="tab-bar">
@@ -816,6 +816,13 @@ h1 {
       return r.json();
     }).then(function(data) {
       if (!data) return;
+      if (data.configured === false) {
+        // Fresh install: nothing to show until Sorta.Fit is configured.
+        const tab = document.getElementById('tab-byok');
+        if (tab) tab.style.display = 'none';
+        switchTab('analytics');
+        return;
+      }
       renderByokUsage(data);
     }).catch(function(err) {
       container.innerHTML = '<div class="status-msg">Failed to load usage: '
@@ -838,7 +845,7 @@ h1 {
         + '</div>';
       if (b.limit_usd > 0) {
         html += '<div style="font-size:.75rem;color:var(--text-muted)">'
-          + (b.pct_used || 0).toFixed(1) + '% used — alert at '
+          + (b.pct_used || 0).toFixed(1) + '% used, alert at '
           + b.alert_threshold_pct + '% (' + escapeHtml(b.alert_state) + ')</div>';
       }
       html += '</div>';
@@ -876,13 +883,16 @@ h1 {
     container.innerHTML = html;
   }
 
-  // Show the BYOK tab unless usage tracking is disabled in .env.
+  // Show the BYOK tab unless usage tracking is disabled in .env (403) or
+  // Sorta.Fit isn't configured yet (200 with configured === false).
   fetch('/api/byok-usage', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Session-Token': TOKEN },
     body: JSON.stringify({})
   }).then(function(r) {
-    if (r.ok) {
+    return r.ok ? r.json() : null;
+  }).then(function(data) {
+    if (data && data.configured !== false) {
       const tab = document.getElementById('tab-byok');
       if (tab) tab.style.display = '';
     }
@@ -1241,7 +1251,7 @@ h1 {
 
     if (meta.insufficient_data) {
       html += '<div class="analytics-panel"><div class="analytics-muted">'
-        + 'Not enough data to compute team analytics yet — at least one merged PR is required.'
+        + 'Not enough data for team analytics yet. At least one merged PR is needed.'
         + '</div></div>';
     }
     if (meta.truncated) {
@@ -1339,7 +1349,7 @@ h1 {
     // Cost per sprint (Claude wall-clock time)
     html += '<div class="analytics-panel"><h4>Claude Time per Sprint</h4>';
     if (meta.no_cost_data) {
-      html += '<div class="analytics-muted">No cost data — claude_completed events are missing duration_s.</div>';
+      html += '<div class="analytics-muted">No cost data: claude_completed events are missing duration_s.</div>';
     }
     var cps2 = a.cost_per_sprint || [];
     if (cps2.length) {

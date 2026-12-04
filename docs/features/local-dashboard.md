@@ -12,7 +12,7 @@ The **runner log viewer** (`/dashboard/logs`) provides a filterable, paginated v
 
 ### Key characteristics
 
-- **Same server, no new dependencies** -- reuses the existing stdlib `http.server` infrastructure; no frameworks or external packages
+- **Same server, no new dependencies** -- reuses the existing stdlib `http.server` infrastructure (a threaded server, so a slow board discovery never blocks the dashboard poll or Stop Runner); no frameworks or external packages
 - **Event-driven** -- reads from the append-only `.sorta/events.jsonl` log; no database or in-memory state
 - **Server-side derivation** -- active runner, cards in progress, and cycle summaries are computed in Python and returned as structured JSON
 - **Polling-based** -- 5-second `setInterval` matching the existing setup wizard pattern; no SSE or WebSocket
@@ -66,14 +66,25 @@ The dashboard displays the following information, refreshed automatically every 
 
 The dashboard preserves the start/stop controls from the setup wizard:
 
-- **Start Runner** / **Start in Background** -- launch the polling loop (shown when stopped)
-- **Stop Runner** -- terminate the polling loop (shown when running)
+- **Start Runner** -- launch the polling loop (shown when stopped). The runner's output goes to `runner.log`; it runs with `PYTHONIOENCODING=utf-8` so Claude output containing emoji or arrows can't crash logging on Windows.
+- **Stop Runner** -- terminate the polling loop and wait for it to exit (shown when running)
 - **Refresh** -- manually fetch the latest dashboard state
 - **View Logs** -- open the log viewer modal
 
-### Authentication
+Runner status comes from the launched process handle, not its PID, so a runner that has exited is never reported as running (PIDs are reused on Windows, and an exited child still has one on POSIX).
 
-The session token is injected into the HTML via a `<meta>` tag and made available to JavaScript as `window.SESSION_TOKEN`. All `POST /api/*` calls require this token in the `X-Session-Token` header. This happens automatically — no user action is needed.
+### Authentication and security
+
+The session token is injected into the HTML via a `<meta name="session-token">` tag, which the page's JavaScript reads. All `POST /api/*` calls require this token in the `X-Session-Token` header. This happens automatically — no user action is needed.
+
+Because the pages carry the token, the server also defends the token and the `.env` it manages:
+
+- **Loopback `Host` only** -- the server binds to `127.0.0.1`, and every request whose `Host` header is not `localhost`, `127.0.0.1` or `[::1]` (with no port or the server's own port) gets `403`. This blocks DNS rebinding, where an attacker's domain resolves to `127.0.0.1` so their page can read yours.
+- **No framing, sniffing or caching** -- the wizard and dashboard pages are sent with `Content-Security-Policy` (`frame-ancestors 'none'`, same-origin `connect-src`; inline scripts and styles stay allowed), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+- **Secrets never leave the server** -- `/api/load-config` replaces every saved secret (`BOARD_API_TOKEN`, `ANTHROPIC_API_KEY`, Slack/Teams webhook URLs, `SORTA_TEAM_SERVER_TOKEN`, `CLOUD_COMPANION_TOKEN`, and any other `*TOKEN*`/`*SECRET*`/`*API_KEY*`/`*WEBHOOK*` key) with a placeholder (`secretMask` in the response; the masked keys are listed in `maskedKeys`). The wizard shows those fields as "Saved" and sends the placeholder back to mean "keep the saved value"; `save-config`, `test-connection`, `discover-board` and `test-anthropic-key` substitute the saved value. Leaving a saved field blank keeps it; the BYOK key has a **Remove saved key** button.
+- **No `.env` injection** -- `save-config` rejects (`400`) any setting name that isn't `UPPERCASE_WITH_UNDERSCORES`, any adapter-config key that isn't `STATUS_<id>` / `TRANSITION_TO_<id>`, any value containing a line break or NUL, and non-numeric values for numeric settings (`POLL_INTERVAL_*`, `MAX_CARDS_*`, `MAX_CONCURRENT_CARDS`, `MAX_BOUNCES`, `BYOK_BUDGET_*`). Values are quoted so they read back exactly. Template settings the wizard doesn't send (for example `MERGE_STRATEGY`) keep their current value instead of resetting to the default.
+- **Bounded request bodies** -- the body is always read before replying (so `401`/`404` replies are never lost to a connection reset), bodies over 1 MB get `413`, and a body that isn't a JSON object gets `400`.
+- **Dashboard-only mode** -- `python dashboard.py` / `python -m sortafit --dashboard` registers only the read-only endpoints the dashboard page calls (`/api/dashboard`, `/api/events`, `/api/logs`, `/api/analytics`, `/api/team-analytics`, `/api/byok-usage`, `/api/prompt-history`, `/api/prompt-version`). Config reads and writes, runner start/stop and the wizard's validation endpoints return `404`.
 
 ## API
 
@@ -356,15 +367,15 @@ The dashboard also uses these existing endpoints:
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/runner-status` | POST | Runner process status (preserved for backward compatibility) |
-| `/api/start-runner` | POST | Start the polling loop |
-| `/api/stop-runner` | POST | Stop the polling loop |
+| `/api/runner-status` | POST | Runner process status (preserved for backward compatibility; wizard mode only) |
+| `/api/start-runner` | POST | Start the polling loop (wizard mode only) |
+| `/api/stop-runner` | POST | Stop the polling loop (wizard mode only) |
 | `/api/prompt-history` | POST | List [prompt versions](prompt-versioning.md) for a runner |
 | `/api/prompt-version` | POST | Get content of a specific [prompt version](prompt-versioning.md) |
-| `/api/byok-usage` | POST | [BYOK cost rollups](byok-usage-tracking.md#post-apibyok-usage) for the Usage & Cost tab. Returns 403 when `BYOK_USAGE_TRACKING_ENABLED` is off. |
+| `/api/byok-usage` | POST | [BYOK cost rollups](byok-usage-tracking.md#post-apibyok-usage) for the Usage & Cost tab. Returns 403 when `BYOK_USAGE_TRACKING_ENABLED` is off. Before Sorta.Fit is configured it returns 200 with `"configured": false` and empty rollups, and the tab stays hidden. |
 | `/api/team-analytics` | POST | [Team analytics](team-analytics.md) sprint-level KPIs for the Team Analytics tab. Returns 403 when `TEAM_ANALYTICS_ENABLED` is off. |
 
-All endpoints require the `X-Session-Token` header.
+All endpoints require the `X-Session-Token` header and a loopback `Host` header (see [Authentication and security](#authentication-and-security)).
 
 ## Architecture
 
@@ -385,7 +396,11 @@ POST /api/team-analytics → _handle_team_analytics() # Sprint KPI API (403 when
 POST /api/*            → API_ROUTES dispatch        # Other API endpoints
 GET /api/*             → 405 (POST only)
 GET /other             → static file serving with traversal protection
+any path with ".."     → 403 (plain or percent-encoded, / or \)
+any non-loopback Host  → 403
 ```
+
+In dashboard-only mode, `POST /api/*` dispatches through `DASHBOARD_API_ROUTES` (the read-only subset listed above) and `GET /` redirects to `/dashboard`. The server is created by `create_server()`, a `ThreadingHTTPServer` with daemon worker threads; the runner process handle is guarded by a lock.
 
 All `/dashboard/*` sub-paths serve `dashboard.html`. The JavaScript detects the URL path to determine the initial view (e.g., `/dashboard/logs` opens the Raw Logs tab). This keeps the server simple and allows new dashboard views without server changes.
 
